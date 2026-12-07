@@ -3,34 +3,79 @@ import logging
 from typing import Any
 
 from aiogram import Bot
-from aiogram.enums import ButtonStyle
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup
+
+from app.emojis import ce, ce_id, plural_ru, strip_custom_emoji_from_markup
 
 logger = logging.getLogger(__name__)
 
 
-def build_delivery_keyboard(item: dict[str, Any]) -> InlineKeyboardMarkup:
+def _deliv_btn(
+    text: str,
+    emoji_key: str = "",
+    fallback: str = "",
+    use_ce: bool = True,
+    **kwargs: Any,
+) -> InlineKeyboardButton:
+    cid = ce_id(emoji_key, enabled=use_ce) if emoji_key else None
+    if cid:
+        return InlineKeyboardButton(text=text, icon_custom_emoji_id=cid, **kwargs)
+    return InlineKeyboardButton(text=f"{fallback} {text}".strip(), **kwargs)
+
+
+def build_delivery_keyboard(
+    item: dict[str, Any],
+    copy_payload: str = "",
+    use_ce: bool = True,
+) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
 
-    snippet = (item.get("copy_snippet") or "").strip()
-    if snippet:
-        # Telegram CopyTextButton принимает от 1 до 256 символов
+    snippet = (copy_payload or item.get("copy_snippet") or "").strip()
+    if snippet and len(snippet) <= 256:
         rows.append(
             [
-                InlineKeyboardButton(
-                    text="📋 Скопировать промпт / код",
-                    copy_text=CopyTextButton(text=snippet[:256]),
-                    style=ButtonStyle.PRIMARY,
+                _deliv_btn(
+                    text="Скопировать товар",
+                    emoji_key="link",
+                    fallback="📋",
+                    use_ce=use_ce,
+                    copy_text=CopyTextButton(text=snippet),
                 )
             ]
         )
 
-    back_target = "nav:shop" if item.get("is_paid") else "nav:guides"
+    if (item.get("instruction_text") or "").strip():
+        rows.append(
+            [
+                _deliv_btn(
+                    text="Инструкция",
+                    emoji_key="folder",
+                    fallback="📁",
+                    use_ce=use_ce,
+                    callback_data=f"item:instr:{item['id']}",
+                )
+            ]
+        )
+
     rows.append(
         [
-            InlineKeyboardButton(text="⬅️ В каталог", callback_data=back_target),
-            InlineKeyboardButton(text="🏠 Главное меню", callback_data="nav:home"),
+            _deliv_btn(
+                text="Помощь по заказу",
+                emoji_key="chat",
+                fallback="💬",
+                use_ce=use_ce,
+                callback_data="nav:support",
+            )
+        ]
+    )
+
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="↩️ Главное меню",
+                callback_data="nav:home",
+            )
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -48,35 +93,99 @@ async def _safe_send_html(
             text=text,
             parse_mode="HTML",
             reply_markup=reply_markup,
-            disable_web_page_preview=False,
+            disable_web_page_preview=True,
         )
-    except TelegramBadRequest:
-        await bot.send_message(
-            chat_id=chat_id,
-            text=text,
-            reply_markup=reply_markup,
-            disable_web_page_preview=False,
-        )
+    except TelegramBadRequest as exc:
+        if "CUSTOM_EMOJI" in str(exc).upper():
+            await bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                parse_mode="HTML",
+                reply_markup=strip_custom_emoji_from_markup(reply_markup),
+                disable_web_page_preview=True,
+            )
+        else:
+            await bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                reply_markup=strip_custom_emoji_from_markup(reply_markup),
+                disable_web_page_preview=True,
+            )
 
 
 async def deliver_item_content(
-    bot: Bot, chat_id: int, item: dict[str, Any]
+    bot: Bot,
+    chat_id: int,
+    item: dict[str, Any],
+    order_code: str = "",
+    delivered_keys: list[str] | None = None,
+    payment_kind: str = "free",
+    bonus_earned: int = 0,
+    bonus_spent: int = 0,
+    use_ce: bool = True,
 ) -> None:
-    """Отправляет открытый гайд или купленный продукт пользователю."""
+    """
+    Красивая выдача заказа/материала в стиле SubStore (Скрин 7 низ):
+    поддерживает уникальные ключи со склада, обычные файлы и ссылки.
+    """
     title = html.escape(item.get("title", "Материал"))
     body = (item.get("content_text") or "").strip()
     file_id = (item.get("file_id") or "").strip()
     file_type = (item.get("file_type") or "").strip()
-    markup = build_delivery_keyboard(item)
+    keys_list = [k.strip() for k in (delivered_keys or []) if k.strip()]
 
-    header = f"🎁 <b>{title}</b>"
-    full_text = f"{header}\n\n{body}" if body else header
+    code_suffix = f" | <code>#{html.escape(order_code)}</code>" if order_code else ""
+
+    if payment_kind == "bonus":
+        top_title = f"{ce('check_box', use_ce)} <b>Обмен успешно выполнен!</b>"
+    elif payment_kind in ("stars", "cryptobot", "balance", "manual", "trc20", "bep20", "binance_uid"):
+        top_title = f"{ce('check_box', use_ce)} <b>Заказ успешно оплачен!</b>"
+    else:
+        top_title = f"{ce('gift', use_ce)} <b>Ваш материал готов!</b>"
+
+    lines = [
+        top_title,
+        "",
+        f"📦 <b>{title}</b>{code_suffix}",
+    ]
+
+    copy_target = ""
+    if keys_list:
+        joined = "\n".join(keys_list)
+        copy_target = keys_list[0] if len(keys_list) == 1 else joined[:256]
+        lines.append("")
+        lines.append(f"{ce('green_dot', use_ce)} <b>Ваш товар для копирования:</b>")
+        lines.append(f"<code>{html.escape(joined)}</code>")
+    elif body:
+        lines.append("")
+        lines.append(body)
+        if not item.get("copy_snippet") and len(body) <= 256 and "<" not in body:
+            copy_target = body
+
+    if payment_kind != "free":
+        lines.append("")
+        lines.append(f"<i>Спасибо, что выбрали нас</i> {ce('party', use_ce)}")
+
+    if bonus_earned > 0:
+        lines.append("")
+        lines.append(
+            f"{ce('star', use_ce)} <b>Бонус за покупку: +{bonus_earned} начислен.</b>"
+        )
+    elif bonus_spent > 0:
+        b_word = plural_ru(bonus_spent, ("бонус", "бонуса", "бонусов"))
+        lines.append("")
+        lines.append(
+            f"{ce('star', use_ce)} <b>Списано с бонусного баланса: {bonus_spent} {b_word}.</b>"
+        )
+
+    full_text = "\n".join(lines)
+    markup = build_delivery_keyboard(item, copy_payload=copy_target, use_ce=use_ce)
 
     if not file_id:
         await _safe_send_html(bot, chat_id, full_text[:4096], reply_markup=markup)
         return
 
-    caption = full_text if len(full_text) <= 1024 else header
+    caption = full_text if len(full_text) <= 1024 else f"{top_title}\n\n📦 <b>{title}</b>{code_suffix}"
     attach_markup = markup if len(full_text) <= 1024 else None
 
     try:
@@ -113,12 +222,11 @@ async def deliver_item_content(
                 reply_markup=attach_markup,
             )
     except TelegramBadRequest:
-        # Фоллбэк без HTML-разметки, если в тексте встретился незакрытый тег
         await bot.send_document(
             chat_id=chat_id,
             document=file_id,
             caption=item.get("title", "Материал")[:1024],
-            reply_markup=attach_markup,
+            reply_markup=strip_custom_emoji_from_markup(attach_markup),
         )
 
     if len(full_text) > 1024:

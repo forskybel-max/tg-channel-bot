@@ -20,7 +20,7 @@ from aiogram.types import (
 
 from app.config import Config
 from app.database import Database
-from app.emojis import ce, strip_custom_emoji_from_markup
+from app.emojis import ce, fmt_usd, plural_ru, strip_custom_emoji_from_markup
 from app.keyboards import (
     build_bonus_system_kb,
     build_cancel_kb,
@@ -34,6 +34,7 @@ from app.keyboards import (
     format_price_badge,
 )
 from app.services.delivery import deliver_item_content
+from app.services.payment_gateways import parse_bulk_discounts
 from app.services.subscription import check_user_subscription
 
 logger = logging.getLogger(__name__)
@@ -68,7 +69,7 @@ def _build_progress_bar(current: int, target: int) -> tuple[str, int]:
 
 
 async def notify_referrer_if_needed(bot: Bot, db: Database, user_id: int) -> None:
-    """Если новый пользователь пришел по рефке и подписался на канал — начисляет +1 звезду и шлет пуш."""
+    """Начисляет бонус рефереру после подписки друга и отправляет уведомление (Скрин 5 — исправлено!)."""
     reward = await db.process_referral_join(user_id)
     if not reward:
         return
@@ -87,12 +88,12 @@ async def notify_referrer_if_needed(bot: Bot, db: Database, user_id: int) -> Non
     star_word = (
         "бонусная звезда начислена"
         if bonus == 1
-        else "бонусных звёзд начислено"
+        else f"{plural_ru(bonus, ('бонусная звезда начислена', 'бонусные звезды начислены', 'бонусных звёзд начислено'))}"
     )
     msg_text = (
         f"{ce('rocket', use_ce)} <b>Приглашение успешно!</b>\n\n"
         f"{ce('check_box', use_ce)} Твой друг {friend_label} присоединился к боту\n\n"
-        f"{ce('news_star', use_ce)} <b>+{bonus} {star_word}</b>"
+        f"{ce('star', use_ce)} <b>+{bonus} {star_word}</b>"
     )
     try:
         await bot.send_message(
@@ -343,29 +344,71 @@ def format_item_card_text(
     has_access: bool,
     user_bonus: int = 0,
 ) -> str:
+    """Аккуратная карточка товара/гайда в стиле Скрина 8 с единой золотой звездой."""
     use_ce = settings.get("use_custom_emoji", "1") == "1"
-    icon = (
-        ce("diamond", use_ce)
-        if item.get("is_paid")
-        else ce("grad_cap", use_ce)
-    )
+    star_ic = ce("star", use_ce)
+    icon = ce("diamond", use_ce) if item.get("is_paid") else ce("grad_cap", use_ce)
     title = html.escape(item.get("title", "Материал"))
     desc = (item.get("description") or "").strip()
-
-    if has_access:
-        status_line = f"{ce('check', use_ce)} <b>Доступ открыт</b>"
-    elif not item.get("is_paid") and int(item.get("price_bonus_stars") or 0) <= 0:
-        status_line = f"{ce('free', use_ce)} <b>Доступно бесплатно</b>"
-    else:
-        badge = format_price_badge(item, settings)
-        status_line = f"{ce('star', use_ce)} <b>Стоимость:</b> {badge}"
-        if int(item.get("price_bonus_stars") or 0) > 0:
-            status_line += f"\n{ce('dizzy_star', use_ce)} <b>Ваши бонусы:</b> {user_bonus} ⭐️"
+    instr = (item.get("instruction_text") or "").strip()
+    is_keys = item.get("stock_mode") == "keys"
+    stock_cnt = int(item.get("stock_count") or 0)
 
     parts = [f"{icon} <b>{title}</b>"]
     if desc:
         parts.append(desc)
-    parts.append(status_line)
+
+    if instr and len(instr) <= 450:
+        parts.append(
+            f"<blockquote>{ce('key', use_ce)} <b>КАК ПРОИСХОДИТ ПОДКЛЮЧЕНИЕ?</b>\n{instr}</blockquote>"
+        )
+
+    parts.append("─" * 20)
+
+    if not is_keys and has_access:
+        parts.append(f"{ce('check_box', use_ce)} <b>Доступ открыт</b>")
+    elif not item.get("is_paid") and int(item.get("price_bonus_stars") or 0) <= 0:
+        parts.append(f"{ce('free', use_ce)} <b>Доступно бесплатно</b>")
+    else:
+        usd_cents = int(item.get("price_usd_cents") or 0)
+        stars_price = int(item.get("price_stars") or 0)
+        rub_price = int(item.get("price_rub") or 0)
+        bonus_price = int(item.get("price_bonus_stars") or 0)
+
+        price_lines: list[str] = []
+        if usd_cents > 0:
+            price_lines.append(f"{ce('dollar', use_ce)} <b>Стоимость: {fmt_usd(usd_cents)}</b>")
+        elif stars_price > 0:
+            price_lines.append(f"{star_ic} <b>Стоимость: {stars_price} Stars</b>")
+        elif rub_price > 0:
+            price_lines.append(f"{ce('dollar', use_ce)} <b>Стоимость: {rub_price} ₽</b>")
+
+        if bonus_price > 0:
+            b_word = plural_ru(bonus_price, ("бонус", "бонуса", "бонусов"))
+            price_lines.append(f"{star_ic} <b>За бонусы: {bonus_price} {b_word}</b>")
+            u_word = plural_ru(user_bonus, ("бонус", "бонуса", "бонусов"))
+            price_lines.append(f"{ce('coin', use_ce)} <b>Ваши бонусы: {user_bonus} {u_word}</b>")
+
+        if not price_lines:
+            price_lines.append("⏳ <b>Скоро в продаже</b>")
+
+        parts.append("\n".join(price_lines))
+
+        discounts = parse_bulk_discounts(item.get("bulk_discounts_json") or "[]")
+        if is_keys and discounts:
+            d_lines = [f"{ce('tag', use_ce)} <b>СКИДКИ ПРИ ОПТОВОЙ ПОКУПКЕ:</b>"]
+            for d in discounts:
+                d_lines.append(
+                    f"• Купите {d['min_qty']}+ → <b>{fmt_usd(d['price_cents'])}</b> каждый"
+                )
+            parts.append("\n".join(d_lines))
+
+        if is_keys:
+            if stock_cnt > 0:
+                parts.append(f"<b>В наличии: {stock_cnt} шт.</b>")
+            else:
+                parts.append(f"{ce('cross', use_ce)} <b>Нет в наличии</b>")
+
     return "\n\n".join(parts)
 
 
@@ -397,11 +440,11 @@ def setup_user_router(config: Config, db: Database) -> Router:
         if settings.get("show_profile_in_home", "1") == "1":
             u = await db.get_user(user_id)
             bonus_stars = int(u["bonus_stars"]) if u else 0
-            orders_cnt = int(u["paid_orders_count"]) if u else 0
+            bal_cents = int(u["balance_cents"]) if u else 0
             profile_block = (
-                f"{ce('id_card', use_ce)} Telegram ID: <code>{user_id}</code>\n"
-                f"{ce('money_bag', use_ce)} Покупок: <b>{orders_cnt}</b>\n"
-                f"{ce('star', use_ce)} Бонусы: <b>{bonus_stars}</b>\n\n"
+                f"{ce('id_card', use_ce)} <b>Telegram ID:</b> <code>{user_id}</code>\n"
+                f"{ce('money_bag', use_ce)} <b>Баланс:</b> {fmt_usd(bal_cents)}\n"
+                f"{ce('star', use_ce)} <b>Бонусы:</b> {bonus_stars}\n\n"
                 f"<b>Выберите раздел ниже</b> {ce('arrow_down', use_ce)}"
             )
             full_text = f"{welcome_text}\n\n{profile_block}"
@@ -466,9 +509,12 @@ def setup_user_router(config: Config, db: Database) -> Router:
         if not item or (not item.get("is_active") and user_id not in config.admin_ids):
             return False
 
+        settings = await db.get_all_settings()
+        use_ce = settings.get("use_custom_emoji", "1") == "1"
+
         if not item.get("is_paid") and int(item.get("price_bonus_stars") or 0) <= 0:
             await db.grant_access(user_id, item["id"], access_type="free")
-            await deliver_item_content(bot, chat_id, item)
+            await deliver_item_content(bot, chat_id, item, use_ce=use_ce)
             return True
 
         await show_item_card(event, bot, user_id, item)
@@ -555,13 +601,13 @@ def setup_user_router(config: Config, db: Database) -> Router:
 
         if section == "guides":
             header = f"{ce('grad_cap', use_ce)} <b>Бесплатные гайды и база знаний</b>"
-            sub_line = "Выберите нужный раздел или гайд из списка ниже:"
+            sub_line = "Выберите нужный раздел или гайд из списка ниже"
             empty_hint = (
                 "Здесь пока нет опубликованных гайдов. Скоро добавим свежие материалы!"
             )
         else:
             header = f"{ce('cart', use_ce)} <b>Каталог</b>"
-            sub_line = "Выберите из списка то, что вам нужно:"
+            sub_line = "Выберите из списка то, что вам нужно"
             empty_hint = "Товары в каталоге сейчас пополняются. Загляните чуть позже!"
 
         if not categories and not uncat_items:
@@ -624,6 +670,7 @@ def setup_user_router(config: Config, db: Database) -> Router:
         bot_uname = await get_bot_username(bot)
         ref_link = f"https://t.me/{bot_uname}?start=ref_{uid}"
 
+        bal_cents = int(u["balance_cents"]) if u else 0
         bonus_stars = int(u["bonus_stars"]) if u else 0
         refs_cnt = int(u["referrals_count"]) if u else 0
         orders_cnt = int(u["paid_orders_count"]) if u else 0
@@ -631,15 +678,22 @@ def setup_user_router(config: Config, db: Database) -> Router:
 
         text = (
             f"{ce('shield', use_ce)} <b>Личный профиль</b>\n\n"
-            f"{ce('id_card', use_ce)} Telegram ID: <code>{uid}</code>\n"
-            f"👤 Username: {html.escape(uname_str)}\n"
-            f"{ce('money_bag', use_ce)} Покупок: <b>{orders_cnt}</b>\n"
-            f"{ce('star', use_ce)} Бонусы: <b>{bonus_stars}</b>\n"
-            f"{ce('users', use_ce)} Приглашено друзей: <b>{refs_cnt}</b>\n"
-            f"{ce('gift', use_ce)} Открыто материалов: <b>{len(owned)}</b>\n\n"
+            f"{ce('id_card', use_ce)} <b>Telegram ID:</b> <code>{uid}</code>\n"
+            f"{ce('user', use_ce)} <b>Username:</b> {html.escape(uname_str)}\n"
+            f"{ce('money_bag', use_ce)} <b>Баланс:</b> {fmt_usd(bal_cents)}\n"
+            f"{ce('star', use_ce)} <b>Бонусы:</b> {bonus_stars}\n"
+            f"{ce('users', use_ce)} <b>Приглашено друзей:</b> {refs_cnt}\n"
+            f"{ce('gift', use_ce)} <b>Покупок / материалов:</b> {orders_cnt} / {len(owned)}\n\n"
             f"{ce('link', use_ce)} <b>Твоя ссылка:</b>\n{ref_link}"
         )
-        await render_screen(call, text, build_profile_kb(use_ce=use_ce))
+        await render_screen(
+            call,
+            text,
+            build_profile_kb(
+                use_ce=use_ce,
+                enable_balance=(settings.get("enable_balance", "1") == "1"),
+            ),
+        )
 
     @router.callback_query(F.data == "nav:bonuses")
     async def cb_bonuses(call: CallbackQuery, bot: Bot) -> None:
@@ -661,7 +715,7 @@ def setup_user_router(config: Config, db: Database) -> Router:
         s_rep = settings.get("self_repeat_buy_bonus", "5")
         banner_id = settings.get("bonus_banner_photo_id", "").strip()
 
-        star_ic = ce("news_star", use_ce)
+        star_ic = ce("star", use_ce)
         text = (
             f"<b>Приглашай друзей — получай звёзды</b> {ce('laptop', use_ce)}\n\n"
             f"{ce('pink_bags', use_ce)} <b>Покупай сам</b>\n"
@@ -675,7 +729,7 @@ def setup_user_router(config: Config, db: Database) -> Router:
             f"{ce('link', use_ce)} <b>Твоя ссылка:</b>\n"
             f"{ref_link}\n"
             f"{'─' * 22}\n"
-            f"👤 <b>Приглашено друзей: {refs_cnt}</b>\n"
+            f"{ce('user', use_ce)} <b>Приглашено друзей: {refs_cnt}</b>\n"
             f"{star_ic} <b>Твой баланс: {bonus_stars}</b>"
         )
         await render_screen(
@@ -695,7 +749,7 @@ def setup_user_router(config: Config, db: Database) -> Router:
         bonus_stars = int(u["bonus_stars"]) if u else 0
         items = await db.get_bonus_exchange_items()
 
-        dizzy = ce("dizzy_star", use_ce)
+        star_ic = ce("star", use_ce)
         if items:
             reward_lines = [f"{ce('gift', use_ce)} <b>ДОСТУПНЫЕ НАГРАДЫ:</b>"]
             costs: list[int] = []
@@ -703,7 +757,7 @@ def setup_user_router(config: Config, db: Database) -> Router:
                 c = int(it.get("price_bonus_stars") or 0)
                 costs.append(c)
                 reward_lines.append(
-                    f"▪ <b>{c}</b> {dizzy} — <i>{html.escape(it['title'])}</i>"
+                    f"▪ <b>{c}</b> {star_ic} — <i>{html.escape(it['title'])}</i>"
                 )
             quote_block = "<blockquote>" + "\n".join(reward_lines) + "</blockquote>"
             higher_costs = [c for c in costs if c > bonus_stars]
@@ -723,7 +777,7 @@ def setup_user_router(config: Config, db: Database) -> Router:
             f"{quote_block}\n\n"
             "<b>Заглядывай чаще:</b> будем добавлять новые награды и обновлять предложения\n"
             f"{'─' * 22}\n"
-            f"{dizzy} <b>Ваш баланс: {bonus_stars} / {target_cost} бонусов</b>\n"
+            f"{star_ic} <b>Ваш баланс: {bonus_stars} / {target_cost} бонусов</b>\n"
             f"<code>{bar_str}</code> {pct}%"
         )
 
@@ -759,9 +813,13 @@ def setup_user_router(config: Config, db: Database) -> Router:
                 amt = int(tx["amount"])
                 sign = f"+{amt}" if amt > 0 else str(amt)
                 r_label = reason_labels.get(tx["reason"], tx["reason"])
-                dt = tx["created_at"].strftime("%d.%m %H:%M") if tx.get("created_at") else ""
+                dt = (
+                    tx["created_at"].strftime("%d.%m %H:%M")
+                    if tx.get("created_at")
+                    else ""
+                )
                 lines.append(
-                    f"▪ <code>{dt}</code> — <b>{sign}</b> {ce('news_star', use_ce)} ({r_label})"
+                    f"▪ <code>{dt}</code> — <b>{sign}</b> {ce('star', use_ce)} ({r_label})"
                 )
             body = "\n".join(lines)
 
@@ -797,6 +855,58 @@ def setup_user_router(config: Config, db: Database) -> Router:
         await call.answer()
         await show_item_card(call, bot, call.from_user.id, item)
 
+    @router.callback_query(F.data.startswith("item:instr:"))
+    async def cb_item_instr(call: CallbackQuery) -> None:
+        raw_id = (call.data or "").split(":")[-1]
+        if not raw_id.isdigit() or not call.message:
+            await call.answer()
+            return
+        item = await db.get_item(int(raw_id))
+        if not item or not (item.get("instruction_text") or "").strip():
+            await call.answer("Инструкция не задана", show_alert=True)
+            return
+        settings = await db.get_all_settings()
+        use_ce = settings.get("use_custom_emoji", "1") == "1"
+        await call.answer()
+        await call.message.answer(
+            f"{ce('folder', use_ce)} <b>Инструкция — {html.escape(item['title'])}</b>\n\n"
+            f"{item['instruction_text']}",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="↩️ Главное меню", callback_data="nav:home")]
+                ]
+            ),
+        )
+
+    @router.callback_query(F.data.startswith("order:view:"))
+    async def cb_order_view(call: CallbackQuery, bot: Bot) -> None:
+        raw_id = (call.data or "").split(":")[-1]
+        if not raw_id.isdigit() or not call.message:
+            await call.answer()
+            return
+        order = await db.get_order(int(raw_id))
+        if not order or order["user_id"] != call.from_user.id or order["status"] != "paid":
+            await call.answer("Заказ не найден", show_alert=True)
+            return
+        item = await db.get_item(int(order["item_id"])) if order.get("item_id") else None
+        if not item:
+            await call.answer("Товар больше не существует", show_alert=True)
+            return
+        settings = await db.get_all_settings()
+        use_ce = settings.get("use_custom_emoji", "1") == "1"
+        keys = [k for k in (order.get("delivered_payload") or "").splitlines() if k.strip()]
+        await call.answer("Открываю заказ 📦")
+        await deliver_item_content(
+            bot,
+            call.message.chat.id,
+            item,
+            order_code=order.get("order_code") or str(order["id"]),
+            delivered_keys=keys,
+            payment_kind=order.get("payment_method", "stars"),
+            use_ce=use_ce,
+        )
+
     @router.callback_query(F.data.startswith("item:claim:"))
     async def cb_item_claim(call: CallbackQuery, bot: Bot) -> None:
         raw_id = (call.data or "").split(":")[-1]
@@ -813,9 +923,11 @@ def setup_user_router(config: Config, db: Database) -> Router:
             await show_item_card(call, bot, call.from_user.id, item)
             return
 
+        settings = await db.get_all_settings()
+        use_ce = settings.get("use_custom_emoji", "1") == "1"
         await call.answer("Готово! Отправляю материал 🎁")
         await db.grant_access(call.from_user.id, item["id"], access_type="free")
-        await deliver_item_content(bot, call.message.chat.id, item)
+        await deliver_item_content(bot, call.message.chat.id, item, use_ce=use_ce)
 
     @router.callback_query(F.data.startswith("item:open:"))
     async def cb_item_open(call: CallbackQuery, bot: Bot) -> None:
@@ -834,8 +946,10 @@ def setup_user_router(config: Config, db: Database) -> Router:
             await call.answer("У вас нет доступа к этому материалу", show_alert=True)
             return
 
+        settings = await db.get_all_settings()
+        use_ce = settings.get("use_custom_emoji", "1") == "1"
         await call.answer("Отправляю материал 📂")
-        await deliver_item_content(bot, call.message.chat.id, item)
+        await deliver_item_content(bot, call.message.chat.id, item, use_ce=use_ce)
 
     @router.callback_query(F.data == "nav:my_items")
     async def cb_my_items(call: CallbackQuery) -> None:
@@ -843,18 +957,22 @@ def setup_user_router(config: Config, db: Database) -> Router:
         settings = await db.get_all_settings()
         use_ce = settings.get("use_custom_emoji", "1") == "1"
         items = await db.get_user_items(call.from_user.id)
-        if not items:
+        orders = await db.get_user_paid_orders(call.from_user.id, limit=15)
+        has_any = bool(items) or any(o.get("delivered_payload") for o in orders)
+        if not has_any:
             text = (
-                f"{ce('gift', use_ce)} <b>Мои материалы и покупки</b>\n\n"
+                f"{ce('gift', use_ce)} <b>Мои покупки и материалы</b>\n\n"
                 "У вас пока нет открытых гайдов или покупок.\n"
                 "Загляните в раздел <b>«БЕСПЛАТНЫЕ ГАЙДЫ»</b> или <b>«Каталог»</b>!"
             )
         else:
             text = (
-                f"{ce('gift', use_ce)} <b>Мои материалы ({len(items)})</b>\n\n"
-                f"Нажмите на любой материал, чтобы открыть его снова {ce('arrow_down', use_ce)}"
+                f"{ce('gift', use_ce)} <b>Мои покупки и материалы</b>\n\n"
+                f"Нажмите на заказ или материал, чтобы открыть его снова {ce('arrow_down', use_ce)}"
             )
-        await render_screen(call, text, build_my_items_kb(items, use_ce=use_ce))
+        await render_screen(
+            call, text, build_my_items_kb(items, orders, use_ce=use_ce)
+        )
 
     @router.callback_query(F.data == "nav:info")
     async def cb_info(call: CallbackQuery) -> None:
@@ -863,17 +981,8 @@ def setup_user_router(config: Config, db: Database) -> Router:
         info_text = settings.get("info_text", "ℹ️ Информация скоро появится.")
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
-                [
-                    InlineKeyboardButton(
-                        text="💬 Поддержка",
-                        callback_data="nav:support",
-                    )
-                ],
-                [
-                    InlineKeyboardButton(
-                        text="↩️ Главное меню", callback_data="nav:home"
-                    )
-                ],
+                [InlineKeyboardButton(text="💬 Поддержка", callback_data="nav:support")],
+                [InlineKeyboardButton(text="↩️ Главное меню", callback_data="nav:home")],
             ]
         )
         await render_screen(call, info_text, kb)
@@ -885,9 +994,9 @@ def setup_user_router(config: Config, db: Database) -> Router:
         settings = await db.get_all_settings()
         use_ce = settings.get("use_custom_emoji", "1") == "1"
         text = (
-            f"{ce('chat', use_ce)} <b>Поддержка и сотрудничество</b>\n\n"
-            "Напишите ваш вопрос, предложение или запрос одним сообщением "
-            "(можно прикрепить фото или файл) — я сразу передам его автору:"
+            f"{ce('chat', use_ce)} <b>Поддержка и помощь по заказам</b>\n\n"
+            "Напишите ваш вопрос, номер заказа или предложение одним сообщением "
+            "(можно прикрепить скриншот) — я сразу передам его автору:"
         )
         await render_screen(call, text, build_cancel_kb("nav:home"))
 
@@ -934,12 +1043,7 @@ def setup_user_router(config: Config, db: Database) -> Router:
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(
                 inline_keyboard=[
-                    [
-                        InlineKeyboardButton(
-                            text="↩️ Главное меню",
-                            callback_data="nav:home",
-                        )
-                    ]
+                    [InlineKeyboardButton(text="↩️ Главное меню", callback_data="nav:home")]
                 ]
             ),
         )

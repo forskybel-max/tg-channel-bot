@@ -1,4 +1,6 @@
+import secrets
 import ssl
+import string
 import time
 from typing import Any
 from urllib.parse import urlparse
@@ -12,16 +14,26 @@ ALLOWED_ITEM_FIELDS = {
     "description",
     "cover_photo_id",
     "content_text",
+    "instruction_text",
     "file_id",
     "file_type",
     "copy_snippet",
+    "stock_mode",
     "is_paid",
+    "price_usd_cents",
     "price_rub",
     "price_stars",
     "price_bonus_stars",
+    "bulk_discounts_json",
     "is_active",
     "sort_order",
 }
+
+ORDER_CODE_ALPHABET = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+
+
+def generate_order_code(length: int = 4) -> str:
+    return "".join(secrets.choice(ORDER_CODE_ALPHABET) for _ in range(length))
 
 
 class Database:
@@ -82,6 +94,7 @@ class Database:
                     source_param TEXT DEFAULT '',
                     referred_by BIGINT REFERENCES users(user_id) ON DELETE SET NULL,
                     ref_rewarded BOOLEAN NOT NULL DEFAULT FALSE,
+                    balance_cents INTEGER NOT NULL DEFAULT 0,
                     bonus_stars INTEGER NOT NULL DEFAULT 0,
                     referrals_count INTEGER NOT NULL DEFAULT 0,
                     paid_orders_count INTEGER NOT NULL DEFAULT 0,
@@ -93,6 +106,7 @@ class Database:
                 ALTER TABLE users
                     ADD COLUMN IF NOT EXISTS referred_by BIGINT REFERENCES users(user_id) ON DELETE SET NULL,
                     ADD COLUMN IF NOT EXISTS ref_rewarded BOOLEAN NOT NULL DEFAULT FALSE,
+                    ADD COLUMN IF NOT EXISTS balance_cents INTEGER NOT NULL DEFAULT 0,
                     ADD COLUMN IF NOT EXISTS bonus_stars INTEGER NOT NULL DEFAULT 0,
                     ADD COLUMN IF NOT EXISTS referrals_count INTEGER NOT NULL DEFAULT 0,
                     ADD COLUMN IF NOT EXISTS paid_orders_count INTEGER NOT NULL DEFAULT 0;
@@ -112,13 +126,17 @@ class Database:
                     description TEXT NOT NULL DEFAULT '',
                     cover_photo_id TEXT NOT NULL DEFAULT '',
                     content_text TEXT NOT NULL DEFAULT '',
+                    instruction_text TEXT NOT NULL DEFAULT '',
                     file_id TEXT NOT NULL DEFAULT '',
                     file_type TEXT NOT NULL DEFAULT '',
                     copy_snippet TEXT NOT NULL DEFAULT '',
+                    stock_mode TEXT NOT NULL DEFAULT 'unlimited',
                     is_paid BOOLEAN NOT NULL DEFAULT FALSE,
+                    price_usd_cents INTEGER NOT NULL DEFAULT 0,
                     price_rub INTEGER NOT NULL DEFAULT 0,
                     price_stars INTEGER NOT NULL DEFAULT 0,
                     price_bonus_stars INTEGER NOT NULL DEFAULT 0,
+                    bulk_discounts_json TEXT NOT NULL DEFAULT '[]',
                     claims_count INTEGER NOT NULL DEFAULT 0,
                     is_active BOOLEAN NOT NULL DEFAULT TRUE,
                     sort_order INTEGER NOT NULL DEFAULT 0,
@@ -126,7 +144,11 @@ class Database:
                 );
 
                 ALTER TABLE items
-                    ADD COLUMN IF NOT EXISTS price_bonus_stars INTEGER NOT NULL DEFAULT 0;
+                    ADD COLUMN IF NOT EXISTS stock_mode TEXT NOT NULL DEFAULT 'unlimited',
+                    ADD COLUMN IF NOT EXISTS price_usd_cents INTEGER NOT NULL DEFAULT 0,
+                    ADD COLUMN IF NOT EXISTS instruction_text TEXT NOT NULL DEFAULT '',
+                    ADD COLUMN IF NOT EXISTS price_bonus_stars INTEGER NOT NULL DEFAULT 0,
+                    ADD COLUMN IF NOT EXISTS bulk_discounts_json TEXT NOT NULL DEFAULT '[]';
 
                 CREATE TABLE IF NOT EXISTS user_items (
                     user_id BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
@@ -138,18 +160,41 @@ class Database:
 
                 CREATE TABLE IF NOT EXISTS orders (
                     id SERIAL PRIMARY KEY,
+                    order_code TEXT NOT NULL DEFAULT '',
+                    order_type TEXT NOT NULL DEFAULT 'item',
                     user_id BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
-                    item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+                    item_id INTEGER REFERENCES items(id) ON DELETE CASCADE,
+                    quantity INTEGER NOT NULL DEFAULT 1,
                     payment_method TEXT NOT NULL,
                     amount INTEGER NOT NULL,
                     currency TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'pending',
+                    external_invoice_id TEXT NOT NULL DEFAULT '',
+                    delivered_payload TEXT NOT NULL DEFAULT '',
                     receipt_file_id TEXT NOT NULL DEFAULT '',
                     receipt_file_type TEXT NOT NULL DEFAULT '',
                     receipt_note TEXT NOT NULL DEFAULT '',
                     reviewed_by BIGINT,
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+
+                ALTER TABLE orders
+                    ADD COLUMN IF NOT EXISTS order_code TEXT NOT NULL DEFAULT '',
+                    ADD COLUMN IF NOT EXISTS order_type TEXT NOT NULL DEFAULT 'item',
+                    ADD COLUMN IF NOT EXISTS quantity INTEGER NOT NULL DEFAULT 1,
+                    ADD COLUMN IF NOT EXISTS external_invoice_id TEXT NOT NULL DEFAULT '',
+                    ADD COLUMN IF NOT EXISTS delivered_payload TEXT NOT NULL DEFAULT '';
+
+                CREATE TABLE IF NOT EXISTS item_stock (
+                    id SERIAL PRIMARY KEY,
+                    item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+                    payload TEXT NOT NULL,
+                    is_sold BOOLEAN NOT NULL DEFAULT FALSE,
+                    sold_to_user_id BIGINT REFERENCES users(user_id) ON DELETE SET NULL,
+                    order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    sold_at TIMESTAMPTZ
                 );
 
                 CREATE TABLE IF NOT EXISTS bonus_transactions (
@@ -165,9 +210,12 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_items_category_id ON items(category_id);
                 CREATE INDEX IF NOT EXISTS idx_items_paid_active ON items(is_paid, is_active, sort_order);
                 CREATE INDEX IF NOT EXISTS idx_items_bonus_stars ON items(price_bonus_stars) WHERE is_active = TRUE AND price_bonus_stars > 0;
+                CREATE INDEX IF NOT EXISTS idx_item_stock_avail ON item_stock(item_id, id) WHERE is_sold = FALSE;
+                CREATE INDEX IF NOT EXISTS idx_item_stock_order ON item_stock(order_id);
                 CREATE INDEX IF NOT EXISTS idx_user_items_item_id ON user_items(item_id);
                 CREATE INDEX IF NOT EXISTS idx_orders_user_id ON orders(user_id);
                 CREATE INDEX IF NOT EXISTS idx_orders_item_id ON orders(item_id);
+                CREATE INDEX IF NOT EXISTS idx_orders_code ON orders(order_code);
                 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_bonus_tx_user_id ON bonus_transactions(user_id, created_at DESC);
 
@@ -175,6 +223,7 @@ class Database:
                 ALTER TABLE users ENABLE ROW LEVEL SECURITY;
                 ALTER TABLE categories ENABLE ROW LEVEL SECURITY;
                 ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+                ALTER TABLE item_stock ENABLE ROW LEVEL SECURITY;
                 ALTER TABLE user_items ENABLE ROW LEVEL SECURITY;
                 ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
                 ALTER TABLE bonus_transactions ENABLE ROW LEVEL SECURITY;
@@ -193,12 +242,24 @@ class Database:
                 "show_profile_in_home": "1",
                 "use_custom_emoji": "1",
                 "enable_stars": "1",
+                "enable_balance": "1",
+                "enable_cryptobot": "0",
+                "cryptobot_token": "",
+                "cryptobot_testnet": "0",
+                "enable_trc20": "0",
+                "trc20_address": "",
+                "enable_bep20": "0",
+                "bep20_address": "",
+                "enable_binance_uid": "0",
+                "binance_uid": "",
                 "enable_manual_pay": "0",
                 "payment_requisites": "",
                 "payment_instructions": (
-                    "Переведите точную сумму по реквизитам ниже, затем нажмите "
+                    "Переведите точную сумму по реквизитам выше, затем нажмите "
                     "<b>«✅ Я оплатил»</b> и отправьте скриншот чека."
                 ),
+                "stars_per_usd": "55",
+                "rub_per_usd": "95",
                 "ref_join_bonus": "1",
                 "ref_first_buy_bonus": "15",
                 "ref_repeat_buy_bonus": "5",
@@ -243,7 +304,7 @@ class Database:
         )
         self._settings_cache = None
 
-    # --- Пользователи, Профиль и Реферальная система ---
+    # --- Пользователи, Баланс, Профиль и Рефералка ---
 
     async def upsert_user(
         self,
@@ -289,11 +350,21 @@ class Database:
         row = await pool.fetchrow("SELECT * FROM users WHERE user_id = $1", user_id)
         return dict(row) if row else None
 
+    async def adjust_user_balance(self, user_id: int, delta_cents: int) -> int | None:
+        pool = self._require_pool()
+        new_bal = await pool.fetchval(
+            """
+            UPDATE users
+            SET balance_cents = GREATEST(0, balance_cents + $2)
+            WHERE user_id = $1
+            RETURNING balance_cents
+            """,
+            user_id,
+            int(delta_cents),
+        )
+        return int(new_bal) if new_bal is not None else None
+
     async def process_referral_join(self, user_id: int) -> dict[str, Any] | None:
-        """
-        Начисляет бонус рефереру после того, как приглашенный друг прошел подписку на канал.
-        Срабатывает строго 1 раз для каждого нового реферала.
-        """
         pool = self._require_pool()
         settings = await self.get_all_settings()
         try:
@@ -352,11 +423,6 @@ class Database:
                 }
 
     async def process_purchase_bonuses(self, buyer_id: int) -> dict[str, Any]:
-        """
-        Начисляет бонусные звёзды при покупке платного товара:
-        1) Рефереру (повышенный бонус за 1-ю покупку друга и бонус за следующие).
-        2) Самому покупателю (кэшбэк за 1-ю и следующие покупки) + другу при повторной покупке.
-        """
         pool = self._require_pool()
         settings = await self.get_all_settings()
 
@@ -436,51 +502,111 @@ class Database:
                 }
 
     async def spend_bonus_for_item(
-        self, user_id: int, item_id: int
-    ) -> tuple[bool, str]:
-        """Покупка товара за накопленные бонусные звёзды."""
+        self, user_id: int, item_id: int, quantity: int = 1
+    ) -> tuple[bool, str, dict[str, Any] | None]:
+        """
+        Обмен бонусных звёзд на товар (поддерживает и безлимитные, и штучный склад ключей!).
+        Возвращает (ok, status_msg, order_info).
+        """
+        qty = max(1, int(quantity))
         pool = self._require_pool()
         async with pool.acquire() as conn:
             async with conn.transaction():
-                already = await conn.fetchval(
-                    "SELECT 1 FROM user_items WHERE user_id = $1 AND item_id = $2",
-                    user_id,
-                    item_id,
-                )
-                if already:
-                    return False, "already_owned"
-
                 item = await conn.fetchrow(
-                    "SELECT id, title, price_bonus_stars, is_active FROM items WHERE id = $1",
+                    "SELECT * FROM items WHERE id = $1",
                     item_id,
                 )
                 if not item or not item["is_active"]:
-                    return False, "unavailable"
+                    return False, "unavailable", None
 
-                cost = int(item["price_bonus_stars"] or 0)
-                if cost <= 0:
-                    return False, "not_for_bonus"
+                is_keys = item["stock_mode"] == "keys"
+                if not is_keys:
+                    already = await conn.fetchval(
+                        "SELECT 1 FROM user_items WHERE user_id = $1 AND item_id = $2",
+                        user_id,
+                        item_id,
+                    )
+                    if already:
+                        return False, "already_owned", None
+                    qty = 1
+
+                unit_cost = int(item["price_bonus_stars"] or 0)
+                if unit_cost <= 0:
+                    return False, "not_for_bonus", None
+                total_cost = unit_cost * qty
 
                 u = await conn.fetchrow(
                     "SELECT bonus_stars FROM users WHERE user_id = $1 FOR UPDATE",
                     user_id,
                 )
                 balance = int(u["bonus_stars"]) if u else 0
-                if balance < cost:
-                    return False, f"insufficient:{balance}:{cost}"
+                if balance < total_cost:
+                    return False, f"insufficient:{balance}:{total_cost}", None
+
+                claimed_keys: list[str] = []
+                if is_keys:
+                    stock_rows = await conn.fetch(
+                        """
+                        SELECT id, payload FROM item_stock
+                        WHERE item_id = $1 AND is_sold = FALSE
+                        ORDER BY id ASC
+                        LIMIT $2
+                        FOR UPDATE SKIP LOCKED
+                        """,
+                        item_id,
+                        qty,
+                    )
+                    if len(stock_rows) < qty:
+                        return False, f"out_of_stock:{len(stock_rows)}", None
+                    claimed_keys = [r["payload"] for r in stock_rows]
+                    stock_ids = [r["id"] for r in stock_rows]
+                else:
+                    stock_ids = []
+
+                order_code = generate_order_code()
+                delivered_str = "\n".join(claimed_keys)
+                order_id = await conn.fetchval(
+                    """
+                    INSERT INTO orders (
+                        order_code, order_type, user_id, item_id, quantity,
+                        payment_method, amount, currency, status,
+                        delivered_payload, receipt_note
+                    )
+                    VALUES ($1, 'item', $2, $3, $4, 'bonus', $5, 'BONUS', 'paid', $6, 'Bonus exchange')
+                    RETURNING id
+                    """,
+                    order_code,
+                    user_id,
+                    item_id,
+                    qty,
+                    total_cost,
+                    delivered_str,
+                )
+
+                if stock_ids:
+                    await conn.execute(
+                        """
+                        UPDATE item_stock
+                        SET is_sold = TRUE, sold_to_user_id = $2, order_id = $3, sold_at = NOW()
+                        WHERE id = ANY($1::int[])
+                        """,
+                        stock_ids,
+                        user_id,
+                        order_id,
+                    )
 
                 await conn.execute(
                     "UPDATE users SET bonus_stars = bonus_stars - $2 WHERE user_id = $1",
                     user_id,
-                    cost,
+                    total_cost,
                 )
                 await conn.execute(
                     """
-                    INSERT INTO bonus_transactions (user_id, amount, reason, related_user_id)
-                    VALUES ($1, $2, 'spend_bonus', NULL)
+                    INSERT INTO bonus_transactions (user_id, amount, reason)
+                    VALUES ($1, $2, 'spend_bonus')
                     """,
                     user_id,
-                    -cost,
+                    -total_cost,
                 )
                 await conn.execute(
                     """
@@ -492,21 +618,123 @@ class Database:
                     item_id,
                 )
                 await conn.execute(
-                    "UPDATE items SET claims_count = claims_count + 1 WHERE id = $1",
+                    "UPDATE items SET claims_count = claims_count + $2 WHERE id = $1",
                     item_id,
+                    qty,
+                )
+                return (
+                    True,
+                    "ok",
+                    {
+                        "order_id": int(order_id),
+                        "order_code": order_code,
+                        "total_cost": total_cost,
+                        "keys": claimed_keys,
+                    },
+                )
+
+    async def pay_with_balance(
+        self, user_id: int, item_id: int, quantity: int, total_usd_cents: int
+    ) -> tuple[bool, str, dict[str, Any] | None]:
+        """Мгновенная покупка товара с внутреннего баланса пользователя (USD центы)."""
+        qty = max(1, int(quantity))
+        cost_cents = max(1, int(total_usd_cents))
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                item = await conn.fetchrow("SELECT * FROM items WHERE id = $1", item_id)
+                if not item or not item["is_active"]:
+                    return False, "unavailable", None
+
+                is_keys = item["stock_mode"] == "keys"
+                if not is_keys:
+                    qty = 1
+
+                u = await conn.fetchrow(
+                    "SELECT balance_cents FROM users WHERE user_id = $1 FOR UPDATE",
+                    user_id,
+                )
+                bal = int(u["balance_cents"]) if u else 0
+                if bal < cost_cents:
+                    return False, f"insufficient:{bal}:{cost_cents}", None
+
+                claimed_keys: list[str] = []
+                stock_ids: list[int] = []
+                if is_keys:
+                    stock_rows = await conn.fetch(
+                        """
+                        SELECT id, payload FROM item_stock
+                        WHERE item_id = $1 AND is_sold = FALSE
+                        ORDER BY id ASC
+                        LIMIT $2
+                        FOR UPDATE SKIP LOCKED
+                        """,
+                        item_id,
+                        qty,
+                    )
+                    if len(stock_rows) < qty:
+                        return False, f"out_of_stock:{len(stock_rows)}", None
+                    claimed_keys = [r["payload"] for r in stock_rows]
+                    stock_ids = [r["id"] for r in stock_rows]
+
+                order_code = generate_order_code()
+                delivered_str = "\n".join(claimed_keys)
+                order_id = await conn.fetchval(
+                    """
+                    INSERT INTO orders (
+                        order_code, order_type, user_id, item_id, quantity,
+                        payment_method, amount, currency, status,
+                        delivered_payload, receipt_note
+                    )
+                    VALUES ($1, 'item', $2, $3, $4, 'balance', $5, 'USD_CENTS', 'paid', $6, 'Paid from balance')
+                    RETURNING id
+                    """,
+                    order_code,
+                    user_id,
+                    item_id,
+                    qty,
+                    cost_cents,
+                    delivered_str,
+                )
+                if stock_ids:
+                    await conn.execute(
+                        """
+                        UPDATE item_stock
+                        SET is_sold = TRUE, sold_to_user_id = $2, order_id = $3, sold_at = NOW()
+                        WHERE id = ANY($1::int[])
+                        """,
+                        stock_ids,
+                        user_id,
+                        order_id,
+                    )
+                await conn.execute(
+                    "UPDATE users SET balance_cents = balance_cents - $2 WHERE user_id = $1",
+                    user_id,
+                    cost_cents,
                 )
                 await conn.execute(
                     """
-                    INSERT INTO orders (
-                        user_id, item_id, payment_method, amount, currency, status, receipt_note
-                    )
-                    VALUES ($1, $2, 'bonus', $3, 'BONUS', 'paid', 'Paid with referral bonus stars')
+                    INSERT INTO user_items (user_id, item_id, access_type)
+                    VALUES ($1, $2, 'balance')
+                    ON CONFLICT (user_id, item_id) DO NOTHING
                     """,
                     user_id,
                     item_id,
-                    cost,
                 )
-                return True, "ok"
+                await conn.execute(
+                    "UPDATE items SET claims_count = claims_count + $2 WHERE id = $1",
+                    item_id,
+                    qty,
+                )
+                return (
+                    True,
+                    "ok",
+                    {
+                        "order_id": int(order_id),
+                        "order_code": order_code,
+                        "keys": claimed_keys,
+                    },
+                )
 
     async def adjust_user_bonus(self, user_id: int, delta: int) -> int | None:
         pool = self._require_pool()
@@ -605,7 +833,7 @@ class Database:
             )
             pending_orders = (
                 await conn.fetchval(
-                    "SELECT COUNT(*) FROM orders WHERE status = 'pending'"
+                    "SELECT COUNT(*) FROM orders WHERE status = 'pending' AND receipt_file_type != ''"
                 )
                 or 0
             )
@@ -705,7 +933,7 @@ class Database:
         pool = self._require_pool()
         await pool.execute("DELETE FROM categories WHERE id = $1", cat_id)
 
-    # --- Материалы (Гайды и Товары Каталога) ---
+    # --- Материалы и Склад (item_stock) ---
 
     async def create_item(
         self,
@@ -713,11 +941,14 @@ class Database:
         description: str = "",
         cover_photo_id: str = "",
         content_text: str = "",
+        instruction_text: str = "",
         file_id: str = "",
         file_type: str = "",
         copy_snippet: str = "",
         category_id: int | None = None,
+        stock_mode: str = "unlimited",
         is_paid: bool = False,
+        price_usd_cents: int = 0,
         price_rub: int = 0,
         price_stars: int = 0,
         price_bonus_stars: int = 0,
@@ -727,10 +958,10 @@ class Database:
             """
             INSERT INTO items (
                 category_id, title, description, cover_photo_id,
-                content_text, file_id, file_type, copy_snippet,
-                is_paid, price_rub, price_stars, price_bonus_stars, is_active
+                content_text, instruction_text, file_id, file_type, copy_snippet,
+                stock_mode, is_paid, price_usd_cents, price_rub, price_stars, price_bonus_stars, is_active
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, TRUE)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, TRUE)
             RETURNING id
             """,
             category_id,
@@ -738,10 +969,13 @@ class Database:
             description.strip(),
             cover_photo_id,
             content_text.strip(),
+            instruction_text.strip(),
             file_id,
             file_type,
             copy_snippet.strip(),
+            stock_mode,
             is_paid,
+            max(0, int(price_usd_cents)),
             max(0, int(price_rub)),
             max(0, int(price_stars)),
             max(0, int(price_bonus_stars)),
@@ -758,11 +992,56 @@ class Database:
             item_id,
         )
 
+    async def add_stock_items(self, item_id: int, payloads: list[str]) -> tuple[int, int]:
+        """Добавляет уникальные строки/ключи на склад. Возвращает (добавлено, всего_в_наличии)."""
+        clean = [p.strip() for p in payloads if p.strip()]
+        if not clean:
+            avail = await self.get_stock_count(item_id)
+            return 0, avail
+
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.executemany(
+                    "INSERT INTO item_stock (item_id, payload) VALUES ($1, $2)",
+                    [(item_id, line) for line in clean],
+                )
+                await conn.execute(
+                    "UPDATE items SET stock_mode = 'keys' WHERE id = $1",
+                    item_id,
+                )
+                avail = await conn.fetchval(
+                    "SELECT COUNT(*) FROM item_stock WHERE item_id = $1 AND is_sold = FALSE",
+                    item_id,
+                )
+                return len(clean), int(avail or 0)
+
+    async def get_stock_count(self, item_id: int) -> int:
+        pool = self._require_pool()
+        cnt = await pool.fetchval(
+            "SELECT COUNT(*) FROM item_stock WHERE item_id = $1 AND is_sold = FALSE",
+            item_id,
+        )
+        return int(cnt or 0)
+
+    async def clear_unsold_stock(self, item_id: int) -> int:
+        pool = self._require_pool()
+        res = await pool.execute(
+            "DELETE FROM item_stock WHERE item_id = $1 AND is_sold = FALSE",
+            item_id,
+        )
+        try:
+            return int(res.split()[-1])
+        except Exception:
+            return 0
+
     async def get_item(self, item_id: int) -> dict[str, Any] | None:
         pool = self._require_pool()
         row = await pool.fetchrow(
             """
-            SELECT i.*, c.title AS category_title
+            SELECT i.*,
+                   c.title AS category_title,
+                   (SELECT COUNT(*) FROM item_stock s WHERE s.item_id = i.id AND s.is_sold = FALSE) AS stock_count
             FROM items i
             LEFT JOIN categories c ON c.id = i.category_id
             WHERE i.id = $1
@@ -778,31 +1057,36 @@ class Database:
         uncategorized_only: bool = False,
     ) -> list[dict[str, Any]]:
         pool = self._require_pool()
+        base_select = """
+            SELECT i.*,
+                   (SELECT COUNT(*) FROM item_stock s WHERE s.item_id = i.id AND s.is_sold = FALSE) AS stock_count
+            FROM items i
+        """
         if category_id is not None:
             rows = await pool.fetch(
-                """
-                SELECT * FROM items
-                WHERE is_active = TRUE AND is_paid = $1 AND category_id = $2
-                ORDER BY sort_order ASC, id DESC
+                base_select
+                + """
+                WHERE i.is_active = TRUE AND i.is_paid = $1 AND i.category_id = $2
+                ORDER BY i.sort_order ASC, i.id DESC
                 """,
                 is_paid,
                 category_id,
             )
         elif uncategorized_only:
             rows = await pool.fetch(
-                """
-                SELECT * FROM items
-                WHERE is_active = TRUE AND is_paid = $1 AND category_id IS NULL
-                ORDER BY sort_order ASC, id DESC
+                base_select
+                + """
+                WHERE i.is_active = TRUE AND i.is_paid = $1 AND i.category_id IS NULL
+                ORDER BY i.sort_order ASC, i.id DESC
                 """,
                 is_paid,
             )
         else:
             rows = await pool.fetch(
-                """
-                SELECT * FROM items
-                WHERE is_active = TRUE AND is_paid = $1
-                ORDER BY sort_order ASC, id DESC
+                base_select
+                + """
+                WHERE i.is_active = TRUE AND i.is_paid = $1
+                ORDER BY i.sort_order ASC, i.id DESC
                 """,
                 is_paid,
             )
@@ -812,9 +1096,11 @@ class Database:
         pool = self._require_pool()
         rows = await pool.fetch(
             """
-            SELECT * FROM items
-            WHERE is_active = TRUE AND price_bonus_stars > 0
-            ORDER BY price_bonus_stars ASC, sort_order ASC, id DESC
+            SELECT i.*,
+                   (SELECT COUNT(*) FROM item_stock s WHERE s.item_id = i.id AND s.is_sold = FALSE) AS stock_count
+            FROM items i
+            WHERE i.is_active = TRUE AND i.price_bonus_stars > 0
+            ORDER BY i.price_bonus_stars ASC, i.sort_order ASC, i.id DESC
             """
         )
         return [dict(r) for r in rows]
@@ -823,7 +1109,9 @@ class Database:
         pool = self._require_pool()
         rows = await pool.fetch(
             """
-            SELECT i.*, c.title AS category_title
+            SELECT i.*,
+                   c.title AS category_title,
+                   (SELECT COUNT(*) FROM item_stock s WHERE s.item_id = i.id AND s.is_sold = FALSE) AS stock_count
             FROM items i
             LEFT JOIN categories c ON c.id = i.category_id
             ORDER BY i.is_paid ASC, i.sort_order ASC, i.id DESC
@@ -885,49 +1173,112 @@ class Database:
         )
         return [dict(r) for r in rows]
 
-    # --- Заказы (Stars и Полуавтомат) ---
+    async def get_user_paid_orders(
+        self, user_id: int, limit: int = 15
+    ) -> list[dict[str, Any]]:
+        pool = self._require_pool()
+        rows = await pool.fetch(
+            """
+            SELECT o.*, COALESCE(i.title, 'Пополнение баланса') AS item_title
+            FROM orders o
+            LEFT JOIN items i ON i.id = o.item_id
+            WHERE o.user_id = $1 AND o.status = 'paid'
+            ORDER BY o.created_at DESC
+            LIMIT $2
+            """,
+            user_id,
+            limit,
+        )
+        return [dict(r) for r in rows]
+
+    # --- Заказы (Stars, CryptoBot, Переводы, Баланс) ---
 
     async def create_order(
         self,
         user_id: int,
-        item_id: int,
+        item_id: int | None,
         payment_method: str,
         amount: int,
         currency: str,
         status: str = "pending",
+        quantity: int = 1,
+        order_type: str = "item",
+        external_invoice_id: str = "",
         receipt_file_id: str = "",
         receipt_file_type: str = "",
         receipt_note: str = "",
-    ) -> int:
+        order_code: str = "",
+    ) -> tuple[int, str]:
         pool = self._require_pool()
+        code = order_code or generate_order_code()
         order_id = await pool.fetchval(
             """
             INSERT INTO orders (
-                user_id, item_id, payment_method, amount, currency,
-                status, receipt_file_id, receipt_file_type, receipt_note
+                order_code, order_type, user_id, item_id, quantity,
+                payment_method, amount, currency, status,
+                external_invoice_id, receipt_file_id, receipt_file_type, receipt_note
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
             RETURNING id
             """,
+            code,
+            order_type,
             user_id,
             item_id,
+            max(1, int(quantity)),
             payment_method,
             int(amount),
             currency,
             status,
+            external_invoice_id,
             receipt_file_id,
             receipt_file_type,
             receipt_note,
         )
-        return int(order_id)
+        return int(order_id), code
+
+    async def attach_receipt_to_order(
+        self,
+        order_id: int,
+        file_id: str,
+        file_type: str,
+        note: str,
+    ) -> None:
+        pool = self._require_pool()
+        await pool.execute(
+            """
+            UPDATE orders
+            SET receipt_file_id = $2, receipt_file_type = $3, receipt_note = $4, updated_at = NOW()
+            WHERE id = $1
+            """,
+            order_id,
+            file_id,
+            file_type,
+            note,
+        )
+
+    async def cancel_order(self, order_id: int, user_id: int) -> bool:
+        pool = self._require_pool()
+        val = await pool.fetchval(
+            """
+            UPDATE orders
+            SET status = 'cancelled', updated_at = NOW()
+            WHERE id = $1 AND user_id = $2 AND status = 'pending'
+            RETURNING id
+            """,
+            order_id,
+            user_id,
+        )
+        return val is not None
 
     async def get_order(self, order_id: int) -> dict[str, Any] | None:
         pool = self._require_pool()
         row = await pool.fetchrow(
             """
-            SELECT o.*, i.title AS item_title, u.username, u.full_name
+            SELECT o.*, COALESCE(i.title, 'Пополнение баланса') AS item_title,
+                   u.username, u.full_name
             FROM orders o
-            JOIN items i ON i.id = o.item_id
+            LEFT JOIN items i ON i.id = o.item_id
             JOIN users u ON u.user_id = o.user_id
             WHERE o.id = $1
             """,
@@ -939,51 +1290,128 @@ class Database:
         pool = self._require_pool()
         rows = await pool.fetch(
             """
-            SELECT o.*, i.title AS item_title, u.username, u.full_name
+            SELECT o.*, COALESCE(i.title, 'Пополнение баланса') AS item_title,
+                   u.username, u.full_name
             FROM orders o
-            JOIN items i ON i.id = o.item_id
+            LEFT JOIN items i ON i.id = o.item_id
             JOIN users u ON u.user_id = o.user_id
-            WHERE o.status = 'pending'
+            WHERE o.status = 'pending' AND o.receipt_file_type != ''
             ORDER BY o.created_at ASC
             """
         )
         return [dict(r) for r in rows]
 
-    async def resolve_order(
-        self, order_id: int, new_status: str, admin_id: int
-    ) -> dict[str, Any] | None:
+    async def complete_order_atomically(
+        self,
+        order_id: int,
+        reviewer_id: int | None = None,
+    ) -> tuple[dict[str, Any] | None, list[str]]:
+        """
+        Атомарно переводит заказ из 'pending' -> 'paid':
+        - для order_type == 'topup' зачисляет balance_cents пользователю;
+        - для order_type == 'item' с stock_mode == 'keys' резервирует qty ключей со склада (FOR UPDATE SKIP LOCKED);
+        - открывает доступ в user_items и обновляет claims_count.
+        """
         pool = self._require_pool()
         async with pool.acquire() as conn:
             async with conn.transaction():
-                row = await conn.fetchrow(
+                order_row = await conn.fetchrow(
                     """
-                    UPDATE orders
-                    SET status = $2, reviewed_by = $3, updated_at = NOW()
+                    SELECT * FROM orders
                     WHERE id = $1 AND status = 'pending'
-                    RETURNING *
+                    FOR UPDATE
                     """,
                     order_id,
-                    new_status,
-                    admin_id,
                 )
-                if not row:
-                    return None
-                order = dict(row)
-                if new_status == "paid":
-                    inserted = await conn.fetchval(
+                if not order_row:
+                    return None, []
+
+                order = dict(order_row)
+                claimed_keys: list[str] = []
+
+                if order["order_type"] == "topup":
+                    await conn.execute(
+                        "UPDATE users SET balance_cents = balance_cents + $2 WHERE user_id = $1",
+                        order["user_id"],
+                        int(order["amount"]),
+                    )
+                elif order["item_id"] is not None:
+                    item_row = await conn.fetchrow(
+                        "SELECT stock_mode FROM items WHERE id = $1",
+                        order["item_id"],
+                    )
+                    qty = max(1, int(order.get("quantity") or 1))
+                    if item_row and item_row["stock_mode"] == "keys":
+                        stock_rows = await conn.fetch(
+                            """
+                            SELECT id, payload FROM item_stock
+                            WHERE item_id = $1 AND is_sold = FALSE
+                            ORDER BY id ASC
+                            LIMIT $2
+                            FOR UPDATE SKIP LOCKED
+                            """,
+                            order["item_id"],
+                            qty,
+                        )
+                        claimed_keys = [r["payload"] for r in stock_rows]
+                        if stock_rows:
+                            await conn.execute(
+                                """
+                                UPDATE item_stock
+                                SET is_sold = TRUE, sold_to_user_id = $2, order_id = $3, sold_at = NOW()
+                                WHERE id = ANY($1::int[])
+                                """,
+                                [r["id"] for r in stock_rows],
+                                order["user_id"],
+                                order_id,
+                            )
+
+                    await conn.execute(
                         """
                         INSERT INTO user_items (user_id, item_id, access_type)
                         VALUES ($1, $2, $3)
                         ON CONFLICT (user_id, item_id) DO NOTHING
-                        RETURNING 1
                         """,
                         order["user_id"],
                         order["item_id"],
                         order["payment_method"],
                     )
-                    if inserted:
-                        await conn.execute(
-                            "UPDATE items SET claims_count = claims_count + 1 WHERE id = $1",
-                            order["item_id"],
-                        )
-                return order
+                    await conn.execute(
+                        "UPDATE items SET claims_count = claims_count + $2 WHERE id = $1",
+                        order["item_id"],
+                        qty,
+                    )
+
+                delivered_str = "\n".join(claimed_keys)
+                await conn.execute(
+                    """
+                    UPDATE orders
+                    SET status = 'paid', reviewed_by = $2, delivered_payload = $3, updated_at = NOW()
+                    WHERE id = $1
+                    """,
+                    order_id,
+                    reviewer_id,
+                    delivered_str,
+                )
+                order["status"] = "paid"
+                order["delivered_payload"] = delivered_str
+                return order, claimed_keys
+
+    async def resolve_order(
+        self, order_id: int, new_status: str, admin_id: int
+    ) -> tuple[dict[str, Any] | None, list[str]]:
+        if new_status == "paid":
+            return await self.complete_order_atomically(order_id, reviewer_id=admin_id)
+        pool = self._require_pool()
+        row = await pool.fetchrow(
+            """
+            UPDATE orders
+            SET status = $2, reviewed_by = $3, updated_at = NOW()
+            WHERE id = $1 AND status = 'pending'
+            RETURNING *
+            """,
+            order_id,
+            new_status,
+            admin_id,
+        )
+        return (dict(row), []) if row else (None, [])

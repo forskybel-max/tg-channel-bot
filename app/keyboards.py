@@ -8,7 +8,8 @@ from aiogram.types import (
     InlineKeyboardMarkup,
 )
 
-from app.emojis import ce_id
+from app.emojis import ce_id, fmt_usd, plural_ru
+from app.services.payment_gateways import calculate_order_pricing
 
 
 def _btn(
@@ -18,7 +19,7 @@ def _btn(
     use_ce: bool = True,
     **kwargs: Any,
 ) -> InlineKeyboardButton:
-    """Создает инлайн-кнопку с кастомным анимированным эмодзи (или обычным префиксом, если отключено)."""
+    """Создает инлайн-кнопку с проверенным анимированным эмодзи (или обычным префиксом)."""
     cid = ce_id(emoji_key, enabled=use_ce) if emoji_key else None
     if cid:
         return InlineKeyboardButton(text=text, icon_custom_emoji_id=cid, **kwargs)
@@ -29,13 +30,26 @@ def _btn(
 def format_price_badge(item: dict[str, Any], settings: dict[str, str]) -> str:
     if not item.get("is_paid") and int(item.get("price_bonus_stars") or 0) <= 0:
         return "Бесплатно"
+
+    usd_cents = int(item.get("price_usd_cents") or 0)
+    stars = int(item.get("price_stars") or 0)
+    rub = int(item.get("price_rub") or 0)
+    bonus = int(item.get("price_bonus_stars") or 0)
+
     parts: list[str] = []
-    if settings.get("enable_stars", "1") == "1" and int(item.get("price_stars") or 0) > 0:
-        parts.append(f"{item['price_stars']} ⭐️")
-    if int(item.get("price_bonus_stars") or 0) > 0:
-        parts.append(f"{item['price_bonus_stars']} бон. ⭐️")
-    if settings.get("enable_manual_pay", "0") == "1" and int(item.get("price_rub") or 0) > 0:
-        parts.append(f"{item['price_rub']} ₽")
+    if usd_cents > 0:
+        parts.append(fmt_usd(usd_cents))
+    elif stars > 0:
+        parts.append(f"{stars} ⭐️")
+    elif rub > 0:
+        parts.append(f"{rub} ₽")
+
+    if bonus > 0 and not parts:
+        b_word = plural_ru(bonus, ("бонус", "бонуса", "бонусов"))
+        parts.append(f"{bonus} {b_word}")
+    elif bonus > 0:
+        parts.append(f"{bonus} бон.")
+
     return " / ".join(parts) if parts else "Скоро"
 
 
@@ -45,9 +59,6 @@ def build_main_menu_kb(
     channel_url: str = "",
     use_ce: bool = True,
 ) -> InlineKeyboardMarkup:
-    """
-    Единый аккуратный стиль кнопок как в SubStore (все кнопки в единой палитре с 3D-эмодзи из Finance/News/Topics).
-    """
     rows: list[list[InlineKeyboardButton]] = [
         [
             _btn(
@@ -123,22 +134,6 @@ def build_main_menu_kb(
         ]
     )
 
-    contact_row = [
-        _btn(
-            text="Поддержка",
-            emoji_key="chat",
-            fallback_prefix="💬",
-            use_ce=use_ce,
-            callback_data="nav:support",
-        ),
-        _btn(
-            text="О проекте",
-            emoji_key="info",
-            fallback_prefix="ℹ️",
-            use_ce=use_ce,
-            callback_data="nav:info",
-        ),
-    ]
     if channel_url:
         contact_row = [
             _btn(
@@ -154,6 +149,23 @@ def build_main_menu_kb(
                 fallback_prefix="📣",
                 use_ce=use_ce,
                 url=channel_url,
+            ),
+        ]
+    else:
+        contact_row = [
+            _btn(
+                text="Поддержка",
+                emoji_key="chat",
+                fallback_prefix="💬",
+                use_ce=use_ce,
+                callback_data="nav:support",
+            ),
+            _btn(
+                text="О проекте",
+                emoji_key="info",
+                fallback_prefix="ℹ️",
+                use_ce=use_ce,
+                callback_data="nav:info",
             ),
         ]
     rows.append(contact_row)
@@ -174,12 +186,26 @@ def build_main_menu_kb(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def build_profile_kb(use_ce: bool = True) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
+def build_profile_kb(use_ce: bool = True, enable_balance: bool = True) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    if enable_balance:
+        rows.append(
             [
                 _btn(
-                    text="Мои материалы и покупки",
+                    text="Пополнить баланс",
+                    emoji_key="dollar",
+                    fallback_prefix="💲",
+                    use_ce=use_ce,
+                    callback_data="topup:start",
+                    style=ButtonStyle.SUCCESS,
+                )
+            ]
+        )
+    rows.extend(
+        [
+            [
+                _btn(
+                    text="Мои покупки и материалы",
                     emoji_key="gift",
                     fallback_prefix="🎁",
                     use_ce=use_ce,
@@ -218,6 +244,7 @@ def build_profile_kb(use_ce: bool = True) -> InlineKeyboardMarkup:
             ],
         ]
     )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def build_bonus_system_kb(ref_link: str, use_ce: bool = True) -> InlineKeyboardMarkup:
@@ -288,13 +315,13 @@ def build_exchange_kb(
 
     for item in items:
         cost = int(item.get("price_bonus_stars") or 0)
-        can_afford = user_bonus >= cost
+        b_word = plural_ru(cost, ("бонус", "бонуса", "бонусов"))
         rows.append(
             [
                 _btn(
-                    text=f"{item['title']} • {cost} ⭐️"[:64],
-                    emoji_key="star" if can_afford else "gift",
-                    fallback_prefix="⭐️" if can_afford else "🎁",
+                    text=f"{item['title']} • {cost} {b_word}"[:64],
+                    emoji_key="star",
+                    fallback_prefix="⭐️",
                     use_ce=use_ce,
                     callback_data=f"item:view:{item['id']}",
                 )
@@ -328,8 +355,8 @@ def build_sub_gate_kb(
         [
             _btn(
                 text="Я подписался — продолжить",
-                emoji_key="check",
-                fallback_prefix="✔️",
+                emoji_key="check_box",
+                fallback_prefix="✅",
                 use_ce=use_ce,
                 callback_data=retry_callback,
                 style=ButtonStyle.SUCCESS,
@@ -366,10 +393,14 @@ def build_catalog_kb(
     for item in items:
         if item.get("is_paid"):
             badge = format_price_badge(item, settings)
+            stock_suffix = ""
+            if item.get("stock_mode") == "keys":
+                sc = int(item.get("stock_count") or 0)
+                stock_suffix = f" ({sc} шт.)" if sc > 0 else " (нет)"
             rows.append(
                 [
                     _btn(
-                        text=f"{item['title']} • {badge}"[:64],
+                        text=f"{item['title']} • {badge}{stock_suffix}"[:64],
                         emoji_key="diamond",
                         fallback_prefix="💎",
                         use_ce=use_ce,
@@ -414,10 +445,30 @@ def build_catalog_kb(
 
 
 def build_my_items_kb(
-    items: list[dict[str, Any]], use_ce: bool = True
+    items: list[dict[str, Any]],
+    orders: list[dict[str, Any]],
+    use_ce: bool = True,
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
+    # Показываем последние заказы с выданными ключами
+    for o in orders[:10]:
+        if o.get("order_type") == "item" and o.get("delivered_payload"):
+            code = o.get("order_code") or str(o["id"])
+            rows.append(
+                [
+                    _btn(
+                        text=f"#{code} • {o['item_title']} (×{o.get('quantity', 1)})"[:64],
+                        emoji_key="receipt",
+                        fallback_prefix="🧾",
+                        use_ce=use_ce,
+                        callback_data=f"order:view:{o['id']}",
+                    )
+                ]
+            )
+    # И обычные безлимитные материалы
     for item in items:
+        if item.get("stock_mode") == "keys":
+            continue
         is_paid = bool(item.get("is_paid"))
         rows.append(
             [
@@ -450,21 +501,30 @@ def build_item_card_kb(
     use_ce = settings.get("use_custom_emoji", "1") == "1"
     rows: list[list[InlineKeyboardButton]] = []
     item_id = item["id"]
+    is_keys = item.get("stock_mode") == "keys"
+    stock_count = int(item.get("stock_count") or 0)
 
-    if has_access:
+    has_money_price = (
+        int(item.get("price_usd_cents") or 0) > 0
+        or int(item.get("price_stars") or 0) > 0
+        or int(item.get("price_rub") or 0) > 0
+    )
+    bonus_cost = int(item.get("price_bonus_stars") or 0)
+
+    if not is_keys and has_access:
         rows.append(
             [
                 _btn(
                     text="Открыть материал",
-                    emoji_key="check",
-                    fallback_prefix="✔️",
+                    emoji_key="check_box",
+                    fallback_prefix="✅",
                     use_ce=use_ce,
                     callback_data=f"item:open:{item_id}",
                     style=ButtonStyle.SUCCESS,
                 )
             ]
         )
-    elif not item.get("is_paid") and int(item.get("price_bonus_stars") or 0) <= 0:
+    elif not item.get("is_paid") and bonus_cost <= 0:
         rows.append(
             [
                 _btn(
@@ -477,66 +537,79 @@ def build_item_card_kb(
                 )
             ]
         )
-    else:
-        pay_buttons_added = False
-        if (
-            settings.get("enable_stars", "1") == "1"
-            and int(item.get("price_stars") or 0) > 0
-        ):
+    elif is_keys and stock_count <= 0:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="⏳ Нет в наличии (скоро пополнение)",
+                    disabled=DisabledButton(),
+                )
+            ]
+        )
+    elif not has_money_price and bonus_cost <= 0:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="⏳ Скоро в продаже",
+                    disabled=DisabledButton(),
+                )
+            ]
+        )
+    elif is_keys:
+        # Сетка выбора количества (как на Скрине 8!)
+        presets = [1, 5, 10, 20, 30, 50, 100]
+        avail_presets = [q for q in presets if q <= stock_count]
+        if not avail_presets:
+            avail_presets = [1]
+        for idx in range(0, len(avail_presets), 3):
+            chunk = avail_presets[idx : idx + 3]
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=str(q),
+                        callback_data=f"checkout:{item_id}:{q}",
+                    )
+                    for q in chunk
+                ]
+            )
+        if stock_count > 1:
             rows.append(
                 [
                     _btn(
-                        text=f"Купить за {item['price_stars']} TG Stars",
-                        emoji_key="star",
-                        fallback_prefix="⭐️",
+                        text="Указать другое количество",
+                        emoji_key="receipt",
+                        fallback_prefix="📋",
                         use_ce=use_ce,
-                        callback_data=f"pay:stars:{item_id}",
+                        callback_data=f"checkout_custom:{item_id}",
+                    )
+                ]
+            )
+    else:
+        # Безлимитный товар (файл / курс / доступ) — сразу к оплате или обмену
+        if has_money_price:
+            rows.append(
+                [
+                    _btn(
+                        text="Купить",
+                        emoji_key="cart",
+                        fallback_prefix="🛒",
+                        use_ce=use_ce,
+                        callback_data=f"checkout:{item_id}:1",
                         style=ButtonStyle.PRIMARY,
                     )
                 ]
             )
-            pay_buttons_added = True
-
-        bonus_cost = int(item.get("price_bonus_stars") or 0)
         if bonus_cost > 0:
+            b_word = plural_ru(bonus_cost, ("бонус", "бонуса", "бонусов"))
             rows.append(
                 [
                     _btn(
-                        text=f"Обменять за {bonus_cost} бонусных ⭐️",
-                        emoji_key="exchange",
-                        fallback_prefix="💱",
+                        text=f"Обменять за {bonus_cost} {b_word}",
+                        emoji_key="star",
+                        fallback_prefix="⭐️",
                         use_ce=use_ce,
-                        callback_data=f"pay:bonus:{item_id}",
+                        callback_data=f"pay:bonus:{item_id}:1",
                         style=ButtonStyle.SUCCESS,
-                    )
-                ]
-            )
-            pay_buttons_added = True
-
-        if (
-            settings.get("enable_manual_pay", "0") == "1"
-            and int(item.get("price_rub") or 0) > 0
-        ):
-            rows.append(
-                [
-                    _btn(
-                        text=f"Оплатить переводом ({item['price_rub']} ₽)",
-                        emoji_key="id_card",
-                        fallback_prefix="💳",
-                        use_ce=use_ce,
-                        callback_data=f"pay:manual:{item_id}",
-                        style=ButtonStyle.SUCCESS,
-                    )
-                ]
-            )
-            pay_buttons_added = True
-
-        if not pay_buttons_added:
-            rows.append(
-                [
-                    InlineKeyboardButton(
-                        text="⏳ Скоро в продаже",
-                        disabled=DisabledButton(),
                     )
                 ]
             )
@@ -564,43 +637,229 @@ def build_item_card_kb(
 
     rows.append(
         [
-            InlineKeyboardButton(text="↩️ Назад", callback_data=back_callback),
-            InlineKeyboardButton(text="🏠 Главное меню", callback_data="nav:home"),
+            InlineKeyboardButton(text="↩️ К товарам", callback_data=back_callback),
+            InlineKeyboardButton(text="🏠 Меню", callback_data="nav:home"),
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def build_manual_pay_kb(item_id: int, requisites: str) -> InlineKeyboardMarkup:
+def build_checkout_kb(
+    item: dict[str, Any],
+    quantity: int,
+    settings: dict[str, str],
+    user_balance_cents: int,
+    user_bonus_stars: int,
+) -> InlineKeyboardMarkup:
+    """Сетка выбора способа оплаты в экране «⚙️ Расчёт заказа» (Скрины 7 и 8)."""
+    use_ce = settings.get("use_custom_emoji", "1") == "1"
+    item_id = item["id"]
+    pricing = calculate_order_pricing(item, quantity, settings)
     rows: list[list[InlineKeyboardButton]] = []
-    clean_req = requisites.strip()
-    if clean_req:
+
+    # 1. Прямые крипто-переводы в один ряд (TRC20 | UID | BEP20 — как на скрине 7/8)
+    crypto_direct_row: list[InlineKeyboardButton] = []
+    if settings.get("enable_trc20") == "1" and settings.get("trc20_address", "").strip():
+        crypto_direct_row.append(
+            _btn(
+                text="TRC20",
+                emoji_key="diamond",
+                fallback_prefix="🔺",
+                use_ce=use_ce,
+                callback_data=f"pay:direct:trc20:{item_id}:{quantity}",
+            )
+        )
+    if settings.get("enable_binance_uid") == "1" and settings.get("binance_uid", "").strip():
+        crypto_direct_row.append(
+            _btn(
+                text="UID",
+                emoji_key="coin",
+                fallback_prefix="🟡",
+                use_ce=use_ce,
+                callback_data=f"pay:direct:binance_uid:{item_id}:{quantity}",
+            )
+        )
+    if settings.get("enable_bep20") == "1" and settings.get("bep20_address", "").strip():
+        crypto_direct_row.append(
+            _btn(
+                text="BEP20",
+                emoji_key="diamond",
+                fallback_prefix="🟡",
+                use_ce=use_ce,
+                callback_data=f"pay:direct:bep20:{item_id}:{quantity}",
+            )
+        )
+    if crypto_direct_row:
+        rows.append(crypto_direct_row)
+
+    # 2. Авто-оплаты: Telegram Stars & CryptoBot
+    auto_row: list[InlineKeyboardButton] = []
+    if settings.get("enable_stars", "1") == "1" and pricing["total_stars"] > 0:
+        auto_row.append(
+            _btn(
+                text=f"Telegram Stars ({pricing['total_stars']})",
+                emoji_key="star",
+                fallback_prefix="⭐️",
+                use_ce=use_ce,
+                callback_data=f"pay:stars:{item_id}:{quantity}",
+            )
+        )
+    if (
+        settings.get("enable_cryptobot") == "1"
+        and settings.get("cryptobot_token", "").strip()
+        and pricing["total_usd_cents"] > 0
+    ):
+        auto_row.append(
+            _btn(
+                text="CryptoBot",
+                emoji_key="diamond",
+                fallback_prefix="💎",
+                use_ce=use_ce,
+                callback_data=f"pay:cryptobot:{item_id}:{quantity}",
+            )
+        )
+    if auto_row:
+        rows.append(auto_row)
+
+    # 3. СБП / Карта (ручные реквизиты)
+    if (
+        settings.get("enable_manual_pay") == "1"
+        and settings.get("payment_requisites", "").strip()
+        and pricing["total_rub"] > 0
+    ):
         rows.append(
             [
-                InlineKeyboardButton(
-                    text="📋 Скопировать реквизиты",
-                    copy_text=CopyTextButton(text=clean_req[:256]),
+                _btn(
+                    text=f"СБП / Карта ({pricing['total_rub']} ₽)",
+                    emoji_key="id_card",
+                    fallback_prefix="💳",
+                    use_ce=use_ce,
+                    callback_data=f"pay:direct:manual:{item_id}:{quantity}",
+                )
+            ]
+        )
+
+    # 4. Внутренний баланс
+    if settings.get("enable_balance", "1") == "1" and pricing["total_usd_cents"] > 0:
+        bal_str = fmt_usd(user_balance_cents)
+        rows.append(
+            [
+                _btn(
+                    text=f"Оплатить с баланса ({bal_str})",
+                    emoji_key="dollar",
+                    fallback_prefix="💲",
+                    use_ce=use_ce,
+                    callback_data=f"pay:balance:{item_id}:{quantity}",
+                )
+            ]
+        )
+
+    # 5. Бонусные звёзды
+    if pricing["total_bonus"] > 0:
+        b_word = plural_ru(pricing["total_bonus"], ("бонус", "бонуса", "бонусов"))
+        rows.append(
+            [
+                _btn(
+                    text=f"Оплатить бонусами ({pricing['total_bonus']} {b_word} | у вас {user_bonus_stars})",
+                    emoji_key="star",
+                    fallback_prefix="⭐️",
+                    use_ce=use_ce,
+                    callback_data=f"pay:bonus:{item_id}:{quantity}",
+                )
+            ]
+        )
+
+    back_label = (
+        "↩️ Изменить количество" if item.get("stock_mode") == "keys" else "↩️ Назад к товару"
+    )
+    rows.append([InlineKeyboardButton(text=back_label, callback_data=f"item:view:{item_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_invoice_kb(
+    order_id: int,
+    amount_copy: str,
+    address_copy: str,
+    address_label: str = "Скопировать адрес",
+    pay_url: str = "",
+    is_auto_check: bool = False,
+    use_ce: bool = True,
+) -> InlineKeyboardMarkup:
+    """Клавиатура экрана «🐖 Оплата заказа #XXXX» (Скрины 7 и 9)."""
+    rows: list[list[InlineKeyboardButton]] = []
+
+    if pay_url:
+        rows.append(
+            [
+                _btn(
+                    text="Перейти к оплате",
+                    emoji_key="diamond",
+                    fallback_prefix="💎",
+                    use_ce=use_ce,
+                    url=pay_url,
                     style=ButtonStyle.PRIMARY,
                 )
             ]
         )
+
+    copy_row: list[InlineKeyboardButton] = []
+    if amount_copy:
+        copy_row.append(
+            InlineKeyboardButton(
+                text="Скопировать сумму",
+                copy_text=CopyTextButton(text=amount_copy[:256]),
+            )
+        )
+    if address_copy:
+        copy_row.append(
+            InlineKeyboardButton(
+                text=address_label,
+                copy_text=CopyTextButton(text=address_copy[:256]),
+            )
+        )
+    if copy_row:
+        rows.append(copy_row)
+
+    if is_auto_check:
+        rows.append(
+            [
+                _btn(
+                    text="Проверить оплату",
+                    emoji_key="loop",
+                    fallback_prefix="🔄",
+                    use_ce=use_ce,
+                    callback_data=f"pay:check:{order_id}",
+                )
+            ]
+        )
+    else:
+        rows.append(
+            [
+                _btn(
+                    text="Я оплатил (отправить чек)",
+                    emoji_key="check_box",
+                    fallback_prefix="✅",
+                    use_ce=use_ce,
+                    callback_data=f"pay:receipt:{order_id}",
+                    style=ButtonStyle.SUCCESS,
+                )
+            ]
+        )
+
     rows.append(
         [
-            InlineKeyboardButton(
-                text="✅ Я оплатил (отправить чек)",
-                callback_data=f"pay:manual_proof:{item_id}",
-                style=ButtonStyle.SUCCESS,
+            _btn(
+                text="Отменить счёт",
+                emoji_key="cross",
+                fallback_prefix="❌",
+                use_ce=use_ce,
+                callback_data=f"pay:cancel:{order_id}",
+                style=ButtonStyle.DANGER,
             )
         ]
     )
     rows.append(
-        [
-            InlineKeyboardButton(
-                text="✖️ Отмена",
-                callback_data=f"item:view:{item_id}",
-                style=ButtonStyle.DANGER,
-            )
-        ]
+        [InlineKeyboardButton(text="↩️ Назад в меню", callback_data="nav:home")]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -624,7 +883,7 @@ def build_order_review_kb(order_id: int, user_id: int) -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="✅ Выдать доступ",
+                    text="✅ Выдать товар / зачислить",
                     callback_data=f"adm:ord_ok:{order_id}",
                     style=ButtonStyle.SUCCESS,
                 ),
@@ -657,7 +916,7 @@ def build_admin_main_kb(pending_orders: int = 0) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
-                    text="📚 Все материалы",
+                    text="📚 Товары и склад",
                     callback_data="adm:items",
                     style=ButtonStyle.PRIMARY,
                 ),
@@ -668,18 +927,19 @@ def build_admin_main_kb(pending_orders: int = 0) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
+                    text="💳 Настройка оплат",
+                    callback_data="adm:pay_settings",
+                    style=ButtonStyle.PRIMARY,
+                ),
+                InlineKeyboardButton(
                     text="⭐️ Рефералка и бонусы",
                     callback_data="adm:ref_settings",
                     style=ButtonStyle.SUCCESS,
                 ),
-                InlineKeyboardButton(
-                    text="✨ Узнать ID эмодзи",
-                    callback_data="adm:emoji_id",
-                ),
             ],
             [
                 InlineKeyboardButton(
-                    text=f"💳 Заявки на оплату{ord_badge}",
+                    text=f"🧾 Заявки на проверку{ord_badge}",
                     callback_data="adm:orders",
                     style=ButtonStyle.SUCCESS if pending_orders > 0 else None,
                 ),
@@ -692,7 +952,6 @@ def build_admin_main_kb(pending_orders: int = 0) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(
                     text="📢 Рассылка по базе",
                     callback_data="adm:broadcast",
-                    style=ButtonStyle.PRIMARY,
                 ),
                 InlineKeyboardButton(
                     text="⚙️ Настройки бота",
@@ -701,9 +960,108 @@ def build_admin_main_kb(pending_orders: int = 0) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
-                    text="🏠 Открыть как пользователь",
+                    text="✨ Узнать ID эмодзи",
+                    callback_data="adm:emoji_id",
+                ),
+                InlineKeyboardButton(
+                    text="🏠 Как пользователь",
                     callback_data="nav:home",
+                ),
+            ],
+        ]
+    )
+
+
+def build_admin_pay_settings_kb(settings: dict[str, str]) -> InlineKeyboardMarkup:
+    st_on = "🟢" if settings.get("enable_stars", "1") == "1" else "🔴"
+    cb_on = "🟢" if settings.get("enable_cryptobot") == "1" else "🔴"
+    bal_on = "🟢" if settings.get("enable_balance", "1") == "1" else "🔴"
+    trc_on = "🟢" if settings.get("enable_trc20") == "1" else "🔴"
+    bep_on = "🟢" if settings.get("enable_bep20") == "1" else "🔴"
+    uid_on = "🟢" if settings.get("enable_binance_uid") == "1" else "🔴"
+    man_on = "🟢" if settings.get("enable_manual_pay") == "1" else "🔴"
+
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"{st_on} Telegram Stars",
+                    callback_data="adm:pay_toggle:enable_stars",
+                ),
+                InlineKeyboardButton(
+                    text=f"{bal_on} Внутренний баланс",
+                    callback_data="adm:pay_toggle:enable_balance",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"{cb_on} CryptoBot API",
+                    callback_data="adm:pay_toggle:enable_cryptobot",
+                ),
+                InlineKeyboardButton(
+                    text="🔑 Токен CryptoBot",
+                    callback_data="adm:set_edit:cryptobot_token",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"{trc_on} USDT TRC20",
+                    callback_data="adm:pay_toggle:enable_trc20",
+                ),
+                InlineKeyboardButton(
+                    text="✏️ Адрес TRC20",
+                    callback_data="adm:set_edit:trc20_address",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"{bep_on} USDT BEP20",
+                    callback_data="adm:pay_toggle:enable_bep20",
+                ),
+                InlineKeyboardButton(
+                    text="✏️ Адрес BEP20",
+                    callback_data="adm:set_edit:bep20_address",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"{uid_on} Binance UID",
+                    callback_data="adm:pay_toggle:enable_binance_uid",
+                ),
+                InlineKeyboardButton(
+                    text="✏️ Номер UID",
+                    callback_data="adm:set_edit:binance_uid",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"{man_on} СБП / Карта (₽)",
+                    callback_data="adm:pay_toggle:enable_manual_pay",
+                ),
+                InlineKeyboardButton(
+                    text="🏦 Реквизиты СБП",
+                    callback_data="adm:set_edit:payment_requisites",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"⭐️ Курс: {settings.get('stars_per_usd', '55')} ⭐️ / $1",
+                    callback_data="adm:set_edit:stars_per_usd",
+                ),
+                InlineKeyboardButton(
+                    text=f"₽ Курс: {settings.get('rub_per_usd', '95')} ₽ / $1",
+                    callback_data="adm:set_edit:rub_per_usd",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="💰 Пополнить баланс юзеру по ID",
+                    callback_data="adm:balance_give",
+                    style=ButtonStyle.PRIMARY,
                 )
+            ],
+            [
+                InlineKeyboardButton(text="⬅️ В админку", callback_data="adm:menu")
             ],
         ]
     )
@@ -716,18 +1074,9 @@ def build_admin_settings_kb(settings: dict[str, str]) -> InlineKeyboardMarkup:
     prof_home = (
         "🟢 Вкл" if settings.get("show_profile_in_home", "1") == "1" else "🔴 Выкл"
     )
-    stars_on = "🟢 Вкл" if settings.get("enable_stars", "1") == "1" else "🔴 Выкл"
-    manual_on = "🟢 Вкл" if settings.get("enable_manual_pay", "0") == "1" else "🔴 Выкл"
 
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="⭐️ Настройки рефералки и бонусов",
-                    callback_data="adm:ref_settings",
-                    style=ButtonStyle.SUCCESS,
-                )
-            ],
             [
                 InlineKeyboardButton(
                     text=f"✨ Кастомные эмодзи: {ce_on}",
@@ -752,7 +1101,7 @@ def build_admin_settings_kb(settings: dict[str, str]) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
-                    text="📢 Указать ID/@username канала",
+                    text="📢 ID/@username канала",
                     callback_data="adm:set_edit:channel_id",
                 ),
                 InlineKeyboardButton(
@@ -768,26 +1117,6 @@ def build_admin_settings_kb(settings: dict[str, str]) -> InlineKeyboardMarkup:
                     if settings.get("show_paid_section", "1") == "1"
                     else None,
                 )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=f"⭐️ Оплата TG Stars: {stars_on}",
-                    callback_data="adm:set_toggle:enable_stars",
-                ),
-                InlineKeyboardButton(
-                    text=f"💳 Полуавтомат ₽: {manual_on}",
-                    callback_data="adm:set_toggle:enable_manual_pay",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    text="🏦 Реквизиты (карта/СБП/USDT)",
-                    callback_data="adm:set_edit:payment_requisites",
-                ),
-                InlineKeyboardButton(
-                    text="📝 Текст к оплате",
-                    callback_data="adm:set_edit:payment_instructions",
-                ),
             ],
             [
                 InlineKeyboardButton(
@@ -882,25 +1211,49 @@ def build_admin_item_manage_kb(
     deep_link = f"https://t.me/{bot_username}?start=item_{item_id}"
     active_label = "🟢 Опубликован" if item.get("is_active") else "🔴 Скрыт"
     paid_label = (
-        "💎 Раздел: Каталог (перенести в Гайды)"
+        "🛒 Раздел: Каталог (в Гайды)"
         if item.get("is_paid")
-        else "📘 Раздел: Гайды (перенести в Каталог)"
+        else "📘 Раздел: Гайды (в Каталог)"
     )
+    is_keys = item.get("stock_mode") == "keys"
+    stock_cnt = int(item.get("stock_count") or 0)
+    mode_label = (
+        f"📦 Режим: Склад ключей ({stock_cnt} шт.)"
+        if is_keys
+        else "♾ Режим: Безлимитный файл/ссылка"
+    )
+    usd_str = fmt_usd(int(item.get("price_usd_cents") or 0))
 
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="🔗 Скопировать ссылку для поста в канал",
-                    copy_text=CopyTextButton(text=deep_link),
+                    text="📦 Пополнить склад (загрузить ключи)",
+                    callback_data=f"adm:stock_add:{item_id}",
+                    style=ButtonStyle.SUCCESS,
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📣 Уведомить о пополнении",
+                    callback_data=f"adm:restock_ask:{item_id}:{max(1, stock_cnt)}",
                     style=ButtonStyle.PRIMARY,
+                ),
+                InlineKeyboardButton(
+                    text="🔗 Ссылка для поста",
+                    copy_text=CopyTextButton(text=deep_link),
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=mode_label,
+                    callback_data=f"adm:item_toggle_stock:{item_id}",
                 )
             ],
             [
                 InlineKeyboardButton(
                     text="👁 Предпросмотр выдачи",
                     callback_data=f"adm:item_test:{item_id}",
-                    style=ButtonStyle.SUCCESS,
                 ),
                 InlineKeyboardButton(
                     text=active_label,
@@ -915,21 +1268,34 @@ def build_admin_item_manage_kb(
             ],
             [
                 InlineKeyboardButton(
-                    text=f"⭐️ Цена TG Stars ({item.get('price_stars', 0)})",
-                    callback_data=f"adm:item_edit:{item_id}:price_stars",
+                    text=f"💲 Цена USD ({usd_str})",
+                    callback_data=f"adm:item_edit:{item_id}:price_usd_cents",
                     style=ButtonStyle.PRIMARY,
                 ),
                 InlineKeyboardButton(
-                    text=f"🎁 За бонусы ({item.get('price_bonus_stars', 0)} ⭐️)",
-                    callback_data=f"adm:item_edit:{item_id}:price_bonus_stars",
-                    style=ButtonStyle.SUCCESS,
+                    text=f"⭐️ TG Stars ({item.get('price_stars', 0)})",
+                    callback_data=f"adm:item_edit:{item_id}:price_stars",
                 ),
             ],
             [
                 InlineKeyboardButton(
-                    text=f"💳 Цена в рублях ({item.get('price_rub', 0)} ₽)",
+                    text=f"🎁 Бонусами ({item.get('price_bonus_stars', 0)} ⭐️)",
+                    callback_data=f"adm:item_edit:{item_id}:price_bonus_stars",
+                ),
+                InlineKeyboardButton(
+                    text=f"💳 Рублями ({item.get('price_rub', 0)} ₽)",
                     callback_data=f"adm:item_edit:{item_id}:price_rub",
-                )
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🏷 Оптовые скидки",
+                    callback_data=f"adm:item_edit:{item_id}:bulk_discounts_json",
+                ),
+                InlineKeyboardButton(
+                    text="📁 Инструкция к товару",
+                    callback_data=f"adm:item_edit:{item_id}:instruction_text",
+                ),
             ],
             [
                 InlineKeyboardButton(
@@ -937,13 +1303,13 @@ def build_admin_item_manage_kb(
                     callback_data=f"adm:item_edit:{item_id}:title",
                 ),
                 InlineKeyboardButton(
-                    text="📝 Описание витрины",
+                    text="📝 Описание",
                     callback_data=f"adm:item_edit:{item_id}:description",
                 ),
             ],
             [
                 InlineKeyboardButton(
-                    text="📄 Текст/ссылка внутри",
+                    text="📄 Текст внутри",
                     callback_data=f"adm:item_edit:{item_id}:content_text",
                 ),
                 InlineKeyboardButton(
@@ -953,24 +1319,20 @@ def build_admin_item_manage_kb(
             ],
             [
                 InlineKeyboardButton(
-                    text="🖼 Обложка карточки",
+                    text="🖼 Обложка",
                     callback_data=f"adm:item_cover:{item_id}",
                 ),
                 InlineKeyboardButton(
-                    text="📋 Кнопка-копирка",
-                    callback_data=f"adm:item_edit:{item_id}:copy_snippet",
+                    text="📁 Категория",
+                    callback_data=f"adm:item_cat:{item_id}",
                 ),
             ],
             [
                 InlineKeyboardButton(
-                    text="📁 Сменить категорию",
-                    callback_data=f"adm:item_cat:{item_id}",
-                ),
-                InlineKeyboardButton(
                     text="🗑 Удалить материал",
                     callback_data=f"adm:item_del_ask:{item_id}",
                     style=ButtonStyle.DANGER,
-                ),
+                )
             ],
             [
                 InlineKeyboardButton(

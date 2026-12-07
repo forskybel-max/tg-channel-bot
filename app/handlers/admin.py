@@ -1,5 +1,6 @@
 import asyncio
 import html
+import json
 import logging
 from typing import Any
 
@@ -18,17 +19,21 @@ from aiogram.types import (
 
 from app.config import Config
 from app.database import Database
+from app.emojis import ce, ce_id, fmt_usd
 from app.handlers.payments import notify_purchase_bonuses
 from app.handlers.user import render_screen
 from app.keyboards import (
     build_admin_item_manage_kb,
     build_admin_main_kb,
+    build_admin_pay_settings_kb,
     build_admin_ref_settings_kb,
     build_admin_settings_kb,
     build_cancel_kb,
     build_order_review_kb,
+    format_price_badge,
 )
 from app.services.delivery import deliver_item_content
+from app.services.payment_gateways import CryptoBotClient, parse_bulk_discounts
 
 logger = logging.getLogger(__name__)
 
@@ -40,10 +45,11 @@ class AdminStates(StatesGroup):
     new_content = State()
     new_prices = State()
 
-    # Редактирование материала
+    # Редактирование материала и склада
     edit_item_field = State()
     edit_item_file = State()
     edit_item_cover = State()
+    add_stock_keys = State()
 
     # Категории
     new_cat_title = State()
@@ -52,8 +58,9 @@ class AdminStates(StatesGroup):
     edit_setting_text = State()
     edit_setting_photo = State()
 
-    # Управление бонусами и эмодзи
+    # Управление бонусами, балансом и эмодзи
     give_bonus = State()
+    give_balance = State()
     inspect_emoji = State()
 
     # Рассылка
@@ -74,7 +81,6 @@ def _extract_html(message: Message) -> str:
 
 
 def _extract_media(message: Message) -> tuple[str, str]:
-    """Возвращает (file_id, file_type) из сообщения."""
     if message.document:
         return message.document.file_id, "document"
     if message.video:
@@ -86,12 +92,48 @@ def _extract_media(message: Message) -> tuple[str, str]:
     return "", ""
 
 
+def _parse_usd_to_cents(raw: str) -> int | None:
+    s = raw.strip().replace("$", "").replace(",", ".")
+    try:
+        val = float(s)
+        if val < 0:
+            return None
+        return round(val * 100)
+    except ValueError:
+        return None
+
+
+def _build_restock_message(
+    item: dict[str, Any], added_count: int, settings: dict[str, str]
+) -> str:
+    """Формирует красивую карточку пополнения товара 1-в-1 как на Скрине 6."""
+    use_ce = settings.get("use_custom_emoji", "1") == "1"
+    stock_now = int(item.get("stock_count") or 0)
+    price_str = format_price_badge(item, settings)
+    avail_str = str(stock_now) if item.get("stock_mode") == "keys" else "∞"
+
+    return (
+        f"{ce('megaphone', use_ce)} <b>Пополнение товара</b>\n\n"
+        f"{ce('diamond', use_ce)} <b>{html.escape(item['title'])}</b>\n"
+        f"{ce('gear', use_ce)} Добавлено: <b>{added_count}</b>\n"
+        f"{ce('dollar', use_ce)} Цена: <b>{price_str}</b>\n"
+        f"{ce('folder', use_ce)} В наличии: <b>{avail_str}</b>"
+    )
+
+
 def setup_admin_router(config: Config, db: Database) -> Router:
     router = Router(name="admin")
     cached_bot_username = ""
 
     router.message.filter(F.from_user.id.in_(config.admin_ids))
     router.callback_query.filter(F.from_user.id.in_(config.admin_ids))
+
+    async def get_bot_username(bot: Bot) -> str:
+        nonlocal cached_bot_username
+        if not cached_bot_username:
+            me = await bot.get_me()
+            cached_bot_username = me.username or ""
+        return cached_bot_username
 
     async def show_admin_home(event: Message | CallbackQuery) -> None:
         stats = await db.get_stats()
@@ -100,10 +142,9 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             f"👥 Пользователей: <b>{stats['total_users']}</b> (за 24ч: +{stats['new_24h']})\n"
             f"🤝 Приглашено по рефке: <b>{stats['total_referrals']}</b>\n"
             f"⭐️ Бонусов на балансах: <b>{stats['total_bonus_circulation']} ⭐️</b>\n"
-            f"📘 Бесплатных гайдов: <b>{stats['free_items']}</b>\n"
-            f"🛒 Товаров в каталоге: <b>{stats['paid_items']}</b>\n"
-            f"📥 Выдано материалов: <b>{stats['total_claims']}</b>\n"
-            f"🧾 Ожидают проверки чеков: <b>{stats['pending_orders']}</b>"
+            f"📘 Гайдов: <b>{stats['free_items']}</b> | 🛒 Товаров: <b>{stats['paid_items']}</b>\n"
+            f"💰 Оплаченных заказов: <b>{stats['paid_orders']}</b>\n"
+            f"🧾 Чеков на проверке: <b>{stats['pending_orders']}</b>"
         )
         await render_screen(
             event,
@@ -120,41 +161,39 @@ def setup_admin_router(config: Config, db: Database) -> Router:
                 await event.answer("Материал не найден", show_alert=True)
             return
 
-        nonlocal cached_bot_username
-        if not cached_bot_username:
-            me = await bot.get_me()
-            cached_bot_username = me.username or ""
-        bot_username = cached_bot_username
+        bot_username = await get_bot_username(bot)
         deep_link = f"https://t.me/{bot_username}?start=item_{item['id']}"
 
         kind_str = (
-            "🛒 Товар в Каталоге" if item.get("is_paid") else "📘 Бесплатный гайд"
+            "🛒 Каталог" if item.get("is_paid") else "📘 Бесплатные гайды"
         )
         status_str = "🟢 Опубликован" if item.get("is_active") else "🔴 Скрыт"
-        cat_str = html.escape(
-            item.get("category_title") or "Без папки (в корне раздела)"
+        cat_str = html.escape(item.get("category_title") or "Без папки")
+        is_keys = item.get("stock_mode") == "keys"
+        stock_str = (
+            f"📦 Склад ключей ({item.get('stock_count', 0)} шт. в наличии)"
+            if is_keys
+            else "♾ Безлимитный (файл/текст)"
         )
-        file_str = f"✅ {item['file_type']}" if item.get("file_id") else "нет"
-        cover_str = "✅ есть" if item.get("cover_photo_id") else "нет"
-        copy_str = (
-            f"<code>{html.escape(item['copy_snippet'][:40])}</code>"
-            if item.get("copy_snippet")
+        discounts = parse_bulk_discounts(item.get("bulk_discounts_json") or "[]")
+        disc_str = (
+            ", ".join(f"{d['min_qty']}+→{fmt_usd(d['price_cents'])}" for d in discounts)
+            if discounts
             else "нет"
         )
 
         text = (
-            f"🛠 <b>Материал #{item['id']}: {html.escape(item['title'])}</b>\n\n"
-            f"• <b>Раздел:</b> {kind_str}\n"
-            f"• <b>Статус:</b> {status_str}\n"
+            f"🛠 <b>Товар #{item['id']}: {html.escape(item['title'])}</b>\n\n"
+            f"• <b>Раздел:</b> {kind_str} | {status_str}\n"
             f"• <b>Категория:</b> {cat_str}\n"
-            f"• <b>Цена TG Stars:</b> ⭐️ {item.get('price_stars', 0)} XTR\n"
-            f"• <b>Цена за бонусы (Обмен):</b> 🎁 {item.get('price_bonus_stars', 0)} ⭐️\n"
-            f"• <b>Цена в рублях:</b> {item.get('price_rub', 0)} ₽\n"
-            f"• <b>Файл внутри:</b> {file_str} | <b>Обложка:</b> {cover_str}\n"
-            f"• <b>Кнопка-копирка:</b> {copy_str}\n"
-            f"• <b>Получили / купили:</b> {item.get('claims_count', 0)} чел.\n\n"
-            f"🔗 <b>Прямая ссылка для кнопки под постом:</b>\n"
-            f"<code>{deep_link}</code>"
+            f"• <b>Режим выдачи:</b> {stock_str}\n"
+            f"• <b>Цены:</b> <b>{fmt_usd(int(item.get('price_usd_cents') or 0))}</b> | "
+            f"⭐️ {item.get('price_stars', 0)} | 🎁 {item.get('price_bonus_stars', 0)} бон. | {item.get('price_rub', 0)} ₽\n"
+            f"• <b>Опт:</b> {disc_str}\n"
+            f"• <b>Инструкция:</b> {'✅ есть' if item.get('instruction_text') else 'нет'} | "
+            f"<b>Файл:</b> {'✅ ' + item['file_type'] if item.get('file_id') else 'нет'}\n"
+            f"• <b>Продано / выдано:</b> {item.get('claims_count', 0)} шт.\n\n"
+            f"🔗 <code>{deep_link}</code>"
         )
         await render_screen(
             event,
@@ -174,6 +213,93 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         await show_admin_home(call)
 
     # ==========================================
+    # НАСТРОЙКА ПЛАТЁЖНЫХ СИСТЕМ
+    # ==========================================
+
+    async def show_pay_settings_screen(event: Message | CallbackQuery) -> None:
+        s = await db.get_all_settings()
+        cb_status = "✅ токен задан" if s.get("cryptobot_token") else "❌ нет токена"
+        trc_s = f"<code>{html.escape(s['trc20_address'])}</code>" if s.get("trc20_address") else "не задан"
+        bep_s = f"<code>{html.escape(s['bep20_address'])}</code>" if s.get("bep20_address") else "не задан"
+        uid_s = f"<code>{html.escape(s['binance_uid'])}</code>" if s.get("binance_uid") else "не задан"
+        sbp_s = f"<code>{html.escape(s['payment_requisites'])}</code>" if s.get("payment_requisites") else "не заданы"
+
+        text = (
+            "💳 <b>Платёжные системы и реквизиты</b>\n\n"
+            f"• <b>CryptoBot API:</b> {cb_status}\n"
+            f"• <b>USDT TRC20:</b> {trc_s}\n"
+            f"• <b>USDT BEP20:</b> {bep_s}\n"
+            f"• <b>Binance UID:</b> {uid_s}\n"
+            f"• <b>СБП / Карта:</b> {sbp_s}\n\n"
+            f"<i>💡 Чтобы подключить автооплату CryptoBot: откройте @CryptoBot → Crypto Pay → Создать приложение → скопируйте API Token и вставьте через кнопку «🔑 Токен CryptoBot».</i>"
+        )
+        await render_screen(event, text, build_admin_pay_settings_kb(s))
+
+    @router.callback_query(F.data == "adm:pay_settings")
+    async def cb_pay_settings(call: CallbackQuery, state: FSMContext) -> None:
+        await state.clear()
+        await call.answer()
+        await show_pay_settings_screen(call)
+
+    @router.callback_query(F.data.startswith("adm:pay_toggle:"))
+    async def cb_pay_toggle(call: CallbackQuery) -> None:
+        key = (call.data or "").split(":")[-1]
+        cur = await db.get_setting(key, "0")
+        await db.set_setting(key, "0" if cur == "1" else "1")
+        await call.answer("Обновлено!")
+        await show_pay_settings_screen(call)
+
+    @router.callback_query(F.data == "adm:balance_give")
+    async def cb_balance_give(call: CallbackQuery, state: FSMContext) -> None:
+        await call.answer()
+        await state.set_state(AdminStates.give_balance)
+        await render_screen(
+            call,
+            "💰 <b>Пополнение / списание внутреннего баланса (USD)</b>\n\n"
+            "Отправьте через пробел: <code>Telegram_ID Сумма_USD</code>\n"
+            "• Начислить $5: <code>6994033812 5</code>\n"
+            "• Списать $2.50: <code>6994033812 -2.5</code>",
+            build_cancel_kb("adm:pay_settings"),
+        )
+
+    @router.message(AdminStates.give_balance)
+    async def process_balance_give(
+        message: Message, state: FSMContext, bot: Bot
+    ) -> None:
+        parts = (message.text or "").strip().split()
+        if len(parts) != 2 or not parts[0].isdigit():
+            await message.answer("Формат: <code>ID Сумма</code>, например: <code>6994033812 5</code>", parse_mode="HTML")
+            return
+        try:
+            delta_cents = round(float(parts[1].replace(",", ".")) * 100)
+        except ValueError:
+            await message.answer("Укажите корректную сумму в USD.")
+            return
+
+        uid = int(parts[0])
+        new_bal = await db.adjust_user_balance(uid, delta_cents)
+        if new_bal is None:
+            await message.answer("Пользователь с таким ID не найден в базе.")
+            return
+
+        await state.clear()
+        await message.answer(
+            f"✅ Баланс пользователя <code>{uid}</code> обновлён: <b>{fmt_usd(new_bal)}</b>",
+            parse_mode="HTML",
+        )
+        if delta_cents > 0:
+            try:
+                await bot.send_message(
+                    uid,
+                    f"💰 Администратор пополнил ваш баланс на <b>+{fmt_usd(delta_cents)}</b>!\n"
+                    f"Текущий баланс: <b>{fmt_usd(new_bal)}</b>",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+        await show_pay_settings_screen(message)
+
+    # ==========================================
     # СТАТИСТИКА
     # ==========================================
 
@@ -183,7 +309,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         st = await db.get_stats()
         top_lines = []
         for idx, it in enumerate(st["top_items"], start=1):
-            ic = "💎" if it["is_paid"] else "📘"
+            ic = "🛒" if it["is_paid"] else "📘"
             top_lines.append(
                 f"{idx}. {ic} {html.escape(it['title'])} — <b>{it['claims_count']}</b>"
             )
@@ -199,7 +325,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             f"⭐️ Бонусных звёзд у юзеров: <b>{st['total_bonus_circulation']} ⭐️</b>\n"
             f"📥 Всего выдано материалов: <b>{st['total_claims']}</b>\n"
             f"💰 Оплаченных заказов: <b>{st['paid_orders']}</b>\n\n"
-            f"🏆 <b>Топ материалов по скачиваниям:</b>\n{top_block}"
+            f"🏆 <b>Топ позиций:</b>\n{top_block}"
         )
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
@@ -210,7 +336,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         await render_screen(call, text, kb)
 
     # ==========================================
-    # КАТЕГОРИИ (ПАПКИ)
+    # КАТЕГОРИИ
     # ==========================================
 
     async def render_categories_admin(event: Message | CallbackQuery) -> None:
@@ -245,13 +371,11 @@ def setup_admin_router(config: Config, db: Database) -> Router:
                 ]
             )
         rows.append([InlineKeyboardButton(text="⬅️ В админку", callback_data="adm:menu")])
-
-        text = (
-            "📁 <b>Категории для разделов «Гайды» и «Каталог»</b>\n\n"
-            "Вы можете создавать тематические папки отдельно для бесплатных гайдов и для платного каталога.\n"
-            "Материалы без категории показываются сразу при входе в раздел."
+        await render_screen(
+            event,
+            "📁 <b>Категории для разделов «Гайды» и «Каталог»</b>",
+            InlineKeyboardMarkup(inline_keyboard=rows),
         )
-        await render_screen(event, text, InlineKeyboardMarkup(inline_keyboard=rows))
 
     @router.callback_query(F.data == "adm:noop")
     async def cb_noop(call: CallbackQuery) -> None:
@@ -283,9 +407,8 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             await message.answer("Отправьте текстовое название категории.")
             return
         data = await state.get_data()
-        section = data.get("cat_section", "guides")
         await state.clear()
-        await db.create_category(title=title, section=section)
+        await db.create_category(title=title, section=data.get("cat_section", "guides"))
         await render_categories_admin(message)
 
     @router.callback_query(F.data.startswith("adm:cat_del:"))
@@ -297,7 +420,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         await render_categories_admin(call)
 
     # ==========================================
-    # СОЗДАНИЕ И УПРАВЛЕНИЕ МАТЕРИАЛАМИ
+    # СОЗДАНИЕ, СКЛАД И ПОПОЛНЕНИЕ ТОВАРОВ (СКРИН 6)
     # ==========================================
 
     @router.callback_query(F.data == "adm:items")
@@ -318,26 +441,25 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         for it in items[:40]:
             ic = "🛒" if it["is_paid"] else "📘"
             st = "🟢" if it["is_active"] else "🔴"
-            bonus_tag = (
-                f" [🎁{it['price_bonus_stars']}⭐️]"
-                if int(it.get("price_bonus_stars") or 0) > 0
+            stock_tag = (
+                f" [📦{it['stock_count']}]"
+                if it.get("stock_mode") == "keys"
                 else ""
             )
             rows.append(
                 [
                     InlineKeyboardButton(
-                        text=f"{st} {ic} #{it['id']} {it['title']}{bonus_tag} ({it['claims_count']})"[:64],
+                        text=f"{st} {ic} #{it['id']} {it['title']}{stock_tag}"[:64],
                         callback_data=f"adm:item:{it['id']}",
                     )
                 ]
             )
         rows.append([InlineKeyboardButton(text="⬅️ В админку", callback_data="adm:menu")])
-
-        text = (
-            f"📚 <b>Все материалы и товары ({len(items)})</b>\n\n"
-            "Нажмите на позицию для редактирования цены в TG Stars, цены в бонусных звёздах или получения ссылки в пост:"
+        await render_screen(
+            call,
+            f"📚 <b>Все товары, гайды и склад ({len(items)})</b>\n\nНажмите на позицию для настройки или пополнения склада:",
+            InlineKeyboardMarkup(inline_keyboard=rows),
         )
-        await render_screen(call, text, InlineKeyboardMarkup(inline_keyboard=rows))
 
     @router.callback_query(F.data == "adm:add_item")
     async def cb_add_item_start(call: CallbackQuery, state: FSMContext) -> None:
@@ -347,14 +469,21 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             inline_keyboard=[
                 [
                     InlineKeyboardButton(
-                        text="📘 В раздел «Гайды» (Бесплатно)",
+                        text="📘 В «Гайды» (Бесплатный файл / ссылка)",
                         callback_data="adm:new_type:free",
                         style=ButtonStyle.SUCCESS,
                     )
                 ],
                 [
                     InlineKeyboardButton(
-                        text="🛒 В раздел «Каталог» (За TG Stars / Бонусы)",
+                        text="🛒 В «Каталог» — Штучный товар (ключи/аккаунты)",
+                        callback_data="adm:new_type:keys",
+                        style=ButtonStyle.PRIMARY,
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="🛒 В «Каталог» — Безлимитный (курс/доступ)",
                         callback_data="adm:new_type:paid",
                         style=ButtonStyle.PRIMARY,
                     )
@@ -368,21 +497,19 @@ def setup_admin_router(config: Config, db: Database) -> Router:
                 ],
             ]
         )
-        await render_screen(
-            call,
-            "➕ <b>Добавление материала</b>\n\nВ какой раздел добавляем позицию?",
-            kb,
-        )
+        await render_screen(call, "➕ <b>Добавление позиции</b>\n\nВыберите формат:", kb)
 
     @router.callback_query(F.data.startswith("adm:new_type:"))
     async def cb_new_type(call: CallbackQuery, state: FSMContext) -> None:
-        is_paid = (call.data or "").endswith(":paid")
+        kind = (call.data or "").split(":")[-1]
+        is_paid = kind in ("paid", "keys")
+        stock_mode = "keys" if kind == "keys" else "unlimited"
         await call.answer()
         await state.set_state(AdminStates.new_title)
-        await state.update_data(is_paid=is_paid)
+        await state.update_data(is_paid=is_paid, stock_mode=stock_mode)
         await render_screen(
             call,
-            "✏️ <b>Шаг 1 из 3 — Название</b>\n\nВведите название гайда или товара:",
+            "✏️ <b>Шаг 1 из 3 — Название</b>\n\nВведите название (например: <code>[CDK] Google AI PRO - 3 месяца</code>):",
             build_cancel_kb("adm:menu"),
         )
 
@@ -390,14 +517,13 @@ def setup_admin_router(config: Config, db: Database) -> Router:
     async def process_new_title(message: Message, state: FSMContext) -> None:
         title = (message.text or "").strip()
         if not title:
-            await message.answer("Пожалуйста, отправьте название текстом.")
+            await message.answer("Отправьте название текстом.")
             return
         await state.update_data(title=title)
         await state.set_state(AdminStates.new_description)
         await message.answer(
             "📝 <b>Шаг 2 из 3 — Описание карточки</b>\n\n"
-            "Отправьте описание для витрины (поддерживаются любые премиум-эмодзи и форматирование Telegram, "
-            "либо отправьте <code>-</code>, чтобы пропустить):",
+            "Отправьте описание для витрины (или <code>-</code>, чтобы пропустить):",
             parse_mode="HTML",
             reply_markup=build_cancel_kb("adm:menu"),
         )
@@ -407,42 +533,63 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         raw = _extract_html(message)
         desc = "" if raw == "-" else raw
         await state.update_data(description=desc)
+        data = await state.get_data()
+
+        if data.get("stock_mode") == "keys":
+            await state.set_state(AdminStates.new_content)
+            await message.answer(
+                "📦 <b>Шаг 3 из 3 — Загрузка ключей на склад (или <code>-</code>, чтобы загрузить позже)</b>\n\n"
+                "Отправьте список уникальных товаров — <b>каждый товар с новой строки</b> (или прикрепите <code>.txt</code> файл):",
+                parse_mode="HTML",
+                reply_markup=build_cancel_kb("adm:menu"),
+            )
+            return
+
         await state.set_state(AdminStates.new_content)
         await message.answer(
             "🎁 <b>Шаг 3 из 3 — Выдаваемый материал</b>\n\n"
-            "Отправьте то, что бот выдаст после открытия или покупки:\n"
-            "• PDF / ZIP / документ\n"
-            "• Видео или фото\n"
-            "• Или текст со ссылками / ключом / доступом в закрытый чат:",
+            "Отправьте PDF/архив/видео/фото или текст со ссылкой, которые бот выдаст пользователю:",
             parse_mode="HTML",
             reply_markup=build_cancel_kb("adm:menu"),
         )
+
+    async def _extract_stock_lines(message: Message, bot: Bot) -> list[str]:
+        if message.document:
+            f = await bot.get_file(message.document.file_id)
+            buf = await bot.download_file(f.file_path)
+            raw_text = buf.read().decode("utf-8", errors="replace")
+            return [line.strip() for line in raw_text.splitlines() if line.strip()]
+        if message.text:
+            return [line.strip() for line in message.text.splitlines() if line.strip()]
+        return []
 
     @router.message(AdminStates.new_content)
     async def process_new_content(
         message: Message, state: FSMContext, bot: Bot
     ) -> None:
-        content_text = _extract_html(message)
-        file_id, file_type = _extract_media(message)
-        if not content_text and not file_id:
-            await message.answer(
-                "Отправьте текст, ссылку или прикрепите файл/видео/фото."
-            )
-            return
-
         data = await state.get_data()
-        await state.update_data(
-            content_text=content_text, file_id=file_id, file_type=file_type
-        )
+        if data.get("stock_mode") == "keys":
+            raw_txt = (message.text or "").strip()
+            lines = [] if raw_txt == "-" else await _extract_stock_lines(message, bot)
+            await state.update_data(initial_keys=lines, content_text="", file_id="", file_type="")
+        else:
+            content_text = _extract_html(message)
+            file_id, file_type = _extract_media(message)
+            if not content_text and not file_id:
+                await message.answer("Отправьте текст, ссылку или файл.")
+                return
+            await state.update_data(
+                initial_keys=[], content_text=content_text, file_id=file_id, file_type=file_type
+            )
 
         if data.get("is_paid"):
             await state.set_state(AdminStates.new_prices)
             await message.answer(
-                "⭐️ <b>Укажите цену в Telegram Stars и (опционально) в бонусных звёздах</b>\n\n"
-                "Примеры ввода:\n"
-                "• <code>100</code> — цена 100 TG Stars\n"
-                "• <code>100 30</code> — 100 TG Stars ИЛИ 30 бонусных звёзд (появится и в «Обмене бонусов»)\n"
-                "• <code>0 25</code> — товар ТОЛЬКО за 25 бонусных звёзд рефералки",
+                "💲 <b>Укажите цену товара</b>\n\n"
+                "Отправьте цену в <b>USD</b> (Stars и ₽ пересчитаются автоматически по курсу!) и опционально цену в <b>бонусах</b>:\n"
+                "• <code>3</code> → <b>$3</b> (авто-расчёт Stars и ₽)\n"
+                "• <code>3 150</code> → <b>$3</b> ИЛИ <b>150 бонусных звёзд</b>\n"
+                "• <code>0 25</code> → товар ТОЛЬКО за <b>25 бонусных звёзд</b>",
                 parse_mode="HTML",
                 reply_markup=build_cancel_kb("adm:menu"),
             )
@@ -455,6 +602,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             content_text=content_text,
             file_id=file_id,
             file_type=file_type,
+            stock_mode="unlimited",
             is_paid=False,
         )
         await show_admin_item(message, bot, item_id)
@@ -464,16 +612,18 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         message: Message, state: FSMContext, bot: Bot
     ) -> None:
         parts = (message.text or "").strip().split()
-        if not parts or not all(p.isdigit() for p in parts) or len(parts) > 3:
+        if not parts or len(parts) > 2:
             await message.answer(
-                "Введите одну или две цифры через пробел: <code>Цена_TG_Stars</code> или <code>Цена_TG_Stars Цена_Бонусами</code> (например: <code>100</code> или <code>100 30</code>).",
+                "Введите цену в USD (например <code>3</code>) или две цифры: <code>USD Бонусы</code> (например <code>3 150</code>).",
                 parse_mode="HTML",
             )
             return
 
-        price_stars = int(parts[0])
-        price_bonus = int(parts[1]) if len(parts) >= 2 else 0
-        price_rub = int(parts[2]) if len(parts) == 3 else 0
+        usd_cents = _parse_usd_to_cents(parts[0])
+        bonus_price = int(parts[1]) if len(parts) == 2 and parts[1].isdigit() else 0
+        if usd_cents is None:
+            await message.answer("Укажите корректную цену в USD, например <code>3</code> или <code>2.5</code>.", parse_mode="HTML")
+            return
 
         data = await state.get_data()
         await state.clear()
@@ -483,12 +633,189 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             content_text=data.get("content_text", ""),
             file_id=data.get("file_id", ""),
             file_type=data.get("file_type", ""),
+            stock_mode=data.get("stock_mode", "unlimited"),
             is_paid=True,
-            price_stars=price_stars,
-            price_bonus_stars=price_bonus,
-            price_rub=price_rub,
+            price_usd_cents=usd_cents,
+            price_bonus_stars=bonus_price,
         )
+        init_keys = data.get("initial_keys") or []
+        if init_keys:
+            await db.add_stock_items(item_id, init_keys)
         await show_admin_item(message, bot, item_id)
+
+    @router.callback_query(F.data.startswith("adm:stock_add:"))
+    async def cb_stock_add(call: CallbackQuery, state: FSMContext) -> None:
+        item_id = int((call.data or "").split(":")[-1])
+        await call.answer()
+        await state.set_state(AdminStates.add_stock_keys)
+        await state.update_data(stock_item_id=item_id)
+        await render_screen(
+            call,
+            "📦 <b>Пополнение склада товара</b>\n\n"
+            "Отправьте список новых ключей/ссылок/аккаунтов — <b>каждая позиция с новой строки</b> "
+            "(или прикрепите <code>.txt</code> файл):",
+            build_cancel_kb(f"adm:item:{item_id}"),
+        )
+
+    @router.message(AdminStates.add_stock_keys)
+    async def process_stock_add(
+        message: Message, state: FSMContext, bot: Bot
+    ) -> None:
+        data = await state.get_data()
+        item_id = int(data["stock_item_id"])
+        lines = await _extract_stock_lines(message, bot)
+        if not lines:
+            await message.answer("Не найдено ни одной строки. Отправьте ключи текстом или .txt файлом.")
+            return
+
+        await state.clear()
+        added, total = await db.add_stock_items(item_id, lines)
+        item = await db.get_item(item_id)
+        settings = await db.get_all_settings()
+
+        preview = _build_restock_message(item, added, settings)
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="📣 Разослать по базе бота",
+                        callback_data=f"adm:restock_send:bot:{item_id}:{added}",
+                        style=ButtonStyle.SUCCESS,
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="📢 Опубликовать в канал",
+                        callback_data=f"adm:restock_send:channel:{item_id}:{added}",
+                        style=ButtonStyle.PRIMARY,
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="⬅️ Вернуться к товару",
+                        callback_data=f"adm:item:{item_id}",
+                    )
+                ],
+            ]
+        )
+        await message.answer(
+            f"✅ <b>На склад добавлено {added} шт.!</b> Всего в наличии: <b>{total} шт.</b>\n\n"
+            f"👁 <b>Предпросмотр уведомления о пополнении:</b>\n{'─' * 20}\n{preview}",
+            parse_mode="HTML",
+            reply_markup=kb,
+        )
+
+    @router.callback_query(F.data.startswith("adm:restock_ask:"))
+    async def cb_restock_ask(call: CallbackQuery) -> None:
+        parts = (call.data or "").split(":")
+        item_id, added = int(parts[2]), int(parts[3])
+        item = await db.get_item(item_id)
+        if not item:
+            await call.answer("Товар не найден", show_alert=True)
+            return
+        settings = await db.get_all_settings()
+        preview = _build_restock_message(item, added, settings)
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="📣 Разослать по базе бота",
+                        callback_data=f"adm:restock_send:bot:{item_id}:{added}",
+                        style=ButtonStyle.SUCCESS,
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="📢 Опубликовать в канал",
+                        callback_data=f"adm:restock_send:channel:{item_id}:{added}",
+                        style=ButtonStyle.PRIMARY,
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="⬅️ Назад к товару",
+                        callback_data=f"adm:item:{item_id}",
+                    )
+                ],
+            ]
+        )
+        await call.answer()
+        await render_screen(
+            call,
+            f"👁 <b>Предпросмотр карточки пополнения:</b>\n{'─' * 20}\n{preview}",
+            kb,
+        )
+
+    @router.callback_query(F.data.startswith("adm:restock_send:"))
+    async def cb_restock_send(call: CallbackQuery, bot: Bot) -> None:
+        parts = (call.data or "").split(":")
+        target_type, item_id, added = parts[2], int(parts[3]), int(parts[4])
+        item = await db.get_item(item_id)
+        if not item or not call.message:
+            await call.answer("Товар не найден", show_alert=True)
+            return
+
+        settings = await db.get_all_settings()
+        use_ce = settings.get("use_custom_emoji", "1") == "1"
+        text = _build_restock_message(item, added, settings)
+        cart_cid = ce_id("cart", enabled=use_ce)
+
+        if target_type == "channel":
+            ch_id = settings.get("channel_id", "").strip()
+            if not ch_id:
+                await call.answer("Сначала укажите ID канала в Настройках бота!", show_alert=True)
+                return
+            bot_uname = await get_bot_username(bot)
+            buy_url = f"https://t.me/{bot_uname}?start=item_{item_id}"
+            btn = (
+                InlineKeyboardButton(text="Купить", url=buy_url, icon_custom_emoji_id=cart_cid)
+                if cart_cid
+                else InlineKeyboardButton(text="🛒 Купить", url=buy_url)
+            )
+            try:
+                await bot.send_message(
+                    chat_id=int(ch_id) if ch_id.lstrip("-").isdigit() else ch_id,
+                    text=text,
+                    parse_mode="HTML",
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[[btn]]),
+                )
+                await call.answer("✅ Опубликовано в канал!", show_alert=True)
+            except Exception as exc:
+                await call.answer(f"Ошибка публикации в канал: {exc}", show_alert=True)
+            return
+
+        # Рассылка по всем активным пользователям бота
+        await call.answer("Рассылка о пополнении запущена!")
+        btn = (
+            InlineKeyboardButton(
+                text="Купить", callback_data=f"item:view:{item_id}", icon_custom_emoji_id=cart_cid
+            )
+            if cart_cid
+            else InlineKeyboardButton(text="🛒 Купить", callback_data=f"item:view:{item_id}")
+        )
+        buy_kb = InlineKeyboardMarkup(inline_keyboard=[[btn]])
+        users = await db.get_all_active_user_ids()
+        status_msg = await call.message.edit_text(f"⏳ Отправляем уведомление о пополнении... (0 / {len(users)})")
+        sent = 0
+        for uid in users:
+            try:
+                await bot.send_message(uid, text, parse_mode="HTML", reply_markup=buy_kb)
+                sent += 1
+            except TelegramRetryAfter as exc:
+                await asyncio.sleep(exc.retry_after + 1)
+            except TelegramForbiddenError:
+                await db.set_user_blocked(uid, True)
+            except Exception:
+                pass
+            await asyncio.sleep(0.04)
+
+        await status_msg.edit_text(
+            f"✅ <b>Уведомление о пополнении доставлено {sent} пользователям!</b>",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="⬅️ К товару", callback_data=f"adm:item:{item_id}")]]
+            ),
+        )
 
     @router.callback_query(F.data.startswith("adm:item:"))
     async def cb_item_manage(
@@ -500,6 +827,17 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         if raw_id.isdigit():
             await show_admin_item(call, bot, int(raw_id))
 
+    @router.callback_query(F.data.startswith("adm:item_toggle_stock:"))
+    async def cb_item_toggle_stock(call: CallbackQuery, bot: Bot) -> None:
+        item_id = int((call.data or "").split(":")[-1])
+        item = await db.get_item(item_id)
+        if not item:
+            return
+        new_mode = "unlimited" if item.get("stock_mode") == "keys" else "keys"
+        await db.update_item_field(item_id, "stock_mode", new_mode)
+        await call.answer("Режим склада переключен!")
+        await show_admin_item(call, bot, item_id)
+
     @router.callback_query(F.data.startswith("adm:item_test:"))
     async def cb_item_test(call: CallbackQuery, bot: Bot) -> None:
         raw_id = (call.data or "").split(":")[-1]
@@ -510,38 +848,42 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         if not item:
             await call.answer("Не найдено", show_alert=True)
             return
+        settings = await db.get_all_settings()
+        use_ce = settings.get("use_custom_emoji", "1") == "1"
         await call.answer("Отправляю тестовую выдачу 👁")
-        await deliver_item_content(bot, call.message.chat.id, item)
+        demo_keys = ["DEMO-KEY-XXXX-YYYY"] if item.get("stock_mode") == "keys" else None
+        await deliver_item_content(
+            bot,
+            call.message.chat.id,
+            item,
+            order_code="TEST",
+            delivered_keys=demo_keys,
+            payment_kind="stars" if item.get("is_paid") else "free",
+            bonus_earned=20 if item.get("is_paid") else 0,
+            use_ce=use_ce,
+        )
 
     @router.callback_query(F.data.startswith("adm:item_toggle_active:"))
     async def cb_item_toggle_active(call: CallbackQuery, bot: Bot) -> None:
-        raw_id = (call.data or "").split(":")[-1]
-        if not raw_id.isdigit():
-            return
-        item_id = int(raw_id)
+        item_id = int((call.data or "").split(":")[-1])
         item = await db.get_item(item_id)
         if not item:
             return
         new_val = not bool(item.get("is_active"))
         await db.update_item_field(item_id, "is_active", new_val)
-        await call.answer("Опубликовано!" if new_val else "Скрыто из каталога")
+        await call.answer("Опубликовано!" if new_val else "Скрыто")
         await show_admin_item(call, bot, item_id)
 
     @router.callback_query(F.data.startswith("adm:item_toggle_paid:"))
     async def cb_item_toggle_paid(call: CallbackQuery, bot: Bot) -> None:
-        raw_id = (call.data or "").split(":")[-1]
-        if not raw_id.isdigit():
-            return
-        item_id = int(raw_id)
+        item_id = int((call.data or "").split(":")[-1])
         item = await db.get_item(item_id)
         if not item:
             return
         new_val = not bool(item.get("is_paid"))
         await db.update_item_field(item_id, "is_paid", new_val)
         await db.update_item_field(item_id, "category_id", None)
-        await call.answer(
-            "Перенесено в Каталог!" if new_val else "Перенесено в Бесплатные гайды!"
-        )
+        await call.answer("Перенесено в Каталог!" if new_val else "Перенесено в Гайды!")
         await show_admin_item(call, bot, item_id)
 
     @router.callback_query(F.data.startswith("adm:item_edit:"))
@@ -553,19 +895,25 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         field = parts[3]
 
         prompts = {
-            "title": "Введите новое название материала:",
+            "title": "Введите новое название:",
             "description": "Отправьте новое описание карточки (или <code>-</code>, чтобы очистить):",
-            "content_text": "Отправьте новый внутренний текст/ссылку материала (или <code>-</code>, чтобы очистить):",
-            "price_stars": "⭐️ Введите цену в <b>Telegram Stars</b> (целое число, например <code>150</code> или <code>0</code>):",
-            "price_bonus_stars": (
-                "🎁 Введите цену в <b>бонусных звёздах рефералки</b> (например <code>25</code>; "
-                "если больше 0 — товар также появится в разделе «Обмен бонусов», <code>0</code> — отключить):"
+            "content_text": "Отправьте внутренний текст/ссылку (или <code>-</code>):",
+            "instruction_text": (
+                "📁 <b>Инструкция к товару</b>\n\n"
+                "Отправьте пошаговую инструкцию (показывается в карточке и по кнопке «Инструкция» после покупки, "
+                "или <code>-</code> чтобы убрать):"
             ),
-            "price_rub": "💳 Введите цену в рублях (целое число, например <code>990</code> или <code>0</code>):",
-            "copy_snippet": (
-                "Отправьте текст (до 256 симв.) для синей кнопки быстрого копирования под материалом "
-                "(например, готовый промпт или промокод; отправьте <code>-</code>, чтобы убрать кнопку):"
+            "price_usd_cents": "💲 Введите цену в <b>USD</b> (например: <code>3</code>, <code>2.50</code> или <code>0</code>):",
+            "price_stars": "⭐️ Введите фиксированную цену в <b>TG Stars</b> (<code>0</code> = авто-пересчёт из USD):",
+            "price_bonus_stars": "🎁 Введите цену в <b>бонусных звёздах</b> (<code>0</code> = убрать из Обмена бонусов):",
+            "price_rub": "💳 Введите фиксированную цену в <b>рублях</b> (<code>0</code> = авто-пересчёт из USD):",
+            "bulk_discounts_json": (
+                "🏷 <b>Оптовые скидки (для штучных товаров)</b>\n\n"
+                "Отправьте через запятую в формате <code>МинКолво:ЦенаUSD</code>\n"
+                "Пример: <code>10:2.70, 30:2.30, 50:2</code>\n"
+                "(Отправьте <code>-</code>, чтобы убрать оптовые скидки):"
             ),
+            "copy_snippet": "Отправьте текст для кнопки копирования (до 256 симв., или <code>-</code>):",
         }
         await call.answer()
         await state.set_state(AdminStates.edit_item_field)
@@ -584,15 +932,37 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         item_id = int(data["edit_item_id"])
         field = data["edit_field"]
 
-        if field in ("price_rub", "price_stars", "price_bonus_stars"):
+        if field == "price_usd_cents":
+            cents = _parse_usd_to_cents(message.text or "")
+            if cents is None:
+                await message.answer("Введите корректное число в USD (например: <code>3</code> или <code>2.50</code>).", parse_mode="HTML")
+                return
+            val: Any = cents
+        elif field == "bulk_discounts_json":
+            raw = (message.text or "").strip()
+            if raw == "-":
+                val = "[]"
+            else:
+                parsed = []
+                for chunk in raw.split(","):
+                    if ":" not in chunk:
+                        continue
+                    q_s, p_s = chunk.split(":", 1)
+                    if q_s.strip().isdigit():
+                        c = _parse_usd_to_cents(p_s)
+                        if c and c > 0:
+                            parsed.append({"min_qty": int(q_s.strip()), "price_cents": c})
+                if not parsed:
+                    await message.answer("Используйте формат <code>10:2.70, 30:2.30</code> или <code>-</code>.", parse_mode="HTML")
+                    return
+                val = json.dumps(parsed)
+        elif field in ("price_rub", "price_stars", "price_bonus_stars"):
             raw_num = (message.text or "").strip()
             if not raw_num.isdigit():
-                await message.answer(
-                    "Введите целое неотрицательное число (например, 0 или 100)."
-                )
+                await message.answer("Введите целое неотрицательное число.")
                 return
-            val: Any = int(raw_num)
-        elif field in ("description", "content_text"):
+            val = int(raw_num)
+        elif field in ("description", "content_text", "instruction_text"):
             txt = _extract_html(message)
             val = "" if txt == "-" else txt
         else:
@@ -614,8 +984,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         await state.update_data(edit_item_id=item_id)
         await render_screen(
             call,
-            "📎 Отправьте новый файл (PDF/документ, видео, фото или аудио), который будет выдаваться пользователю, "
-            "или отправьте <code>-</code>, чтобы удалить прикрепленный файл:",
+            "📎 Отправьте новый файл (PDF/документ, видео, фото или аудио), или <code>-</code> чтобы удалить файл:",
             build_cancel_kb(f"adm:item:{item_id}"),
         )
 
@@ -634,10 +1003,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
 
         file_id, file_type = _extract_media(message)
         if not file_id:
-            await message.answer(
-                "Прикрепите документ, видео, фото или отправьте <code>-</code>.",
-                parse_mode="HTML",
-            )
+            await message.answer("Прикрепите файл или отправьте <code>-</code>.", parse_mode="HTML")
             return
         await state.clear()
         await db.update_item_field(item_id, "file_id", file_id)
@@ -652,8 +1018,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         await state.update_data(edit_item_id=item_id)
         await render_screen(
             call,
-            "🖼 Отправьте картинку (как фото) для обложки карточки товара/гайда на витрине, "
-            "или отправьте <code>-</code>, чтобы убрать обложку:",
+            "🖼 Отправьте картинку (как фото) для обложки карточки, или <code>-</code> чтобы убрать:",
             build_cancel_kb(f"adm:item:{item_id}"),
         )
 
@@ -669,10 +1034,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             await show_admin_item(message, bot, item_id)
             return
         if not message.photo:
-            await message.answer(
-                "Отправьте изображение именно как Фото (не файлом) или <code>-</code>.",
-                parse_mode="HTML",
-            )
+            await message.answer("Отправьте именно фото или <code>-</code>.", parse_mode="HTML")
             return
         await state.clear()
         await db.update_item_field(item_id, "cover_photo_id", message.photo[-1].file_id)
@@ -686,8 +1048,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             return
         section = "shop" if item.get("is_paid") else "guides"
         cats = await db.get_categories(section=section)
-
-        rows: list[list[InlineKeyboardButton]] = [
+        rows = [
             [
                 InlineKeyboardButton(
                     text="📂 Без папки (в корне раздела)",
@@ -705,24 +1066,15 @@ def setup_admin_router(config: Config, db: Database) -> Router:
                     )
                 ]
             )
-        rows.append(
-            [InlineKeyboardButton(text="⬅️ Назад", callback_data=f"adm:item:{item_id}")]
-        )
+        rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data=f"adm:item:{item_id}")])
         await call.answer()
-        await render_screen(
-            call,
-            "📁 Выберите категорию для размещения позиции:",
-            InlineKeyboardMarkup(inline_keyboard=rows),
-        )
+        await render_screen(call, "📁 Выберите категорию:", InlineKeyboardMarkup(inline_keyboard=rows))
 
     @router.callback_query(F.data.startswith("adm:item_setcat:"))
     async def cb_item_setcat(call: CallbackQuery, bot: Bot) -> None:
         parts = (call.data or "").split(":")
-        item_id = int(parts[2])
-        cat_id = int(parts[3])
-        await db.update_item_field(
-            item_id, "category_id", cat_id if cat_id > 0 else None
-        )
+        item_id, cat_id = int(parts[2]), int(parts[3])
+        await db.update_item_field(item_id, "category_id", cat_id if cat_id > 0 else None)
         await call.answer("Категория обновлена")
         await show_admin_item(call, bot, item_id)
 
@@ -738,12 +1090,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
                         style=ButtonStyle.DANGER,
                     )
                 ],
-                [
-                    InlineKeyboardButton(
-                        text="⬅️ Отмена",
-                        callback_data=f"adm:item:{item_id}",
-                    )
-                ],
+                [InlineKeyboardButton(text="⬅️ Отмена", callback_data=f"adm:item:{item_id}")],
             ]
         )
         await call.answer()
@@ -753,7 +1100,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
     async def cb_item_del_yes(call: CallbackQuery, state: FSMContext) -> None:
         item_id = int((call.data or "").split(":")[-1])
         await db.delete_item(item_id)
-        await call.answer("Материал удален")
+        await call.answer("Удалено")
         await cb_items_list(call, state)
 
     # ==========================================
@@ -767,9 +1114,8 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         text = (
             "⭐️ <b>Управление реферальной и бонусной системой</b>\n\n"
             f"🤝 Всего приглашено по реф. ссылкам: <b>{st['total_referrals']} чел.</b>\n"
-            f"🪙 Суммарный баланс бонусов у юзеров: <b>{st['total_bonus_circulation']} ⭐️</b>\n"
-            f"🖼 Баннер раздела «Бонусная система»: <b>{banner_state}</b>\n\n"
-            "Нажмите на любую награду ниже, чтобы изменить количество начисляемых бонусных звёзд:"
+            f"🪙 Бонусов на балансах юзеров: <b>{st['total_bonus_circulation']} ⭐️</b>\n"
+            f"🖼 Баннер раздела «Бонусная система»: <b>{banner_state}</b>"
         )
         await render_screen(event, text, build_admin_ref_settings_kb(s))
 
@@ -802,32 +1148,25 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             or not parts[0].isdigit()
             or not parts[1].lstrip("-").isdigit()
         ):
-            await message.answer(
-                "Формат: <code>ID Число</code>, например: <code>6994033812 50</code>",
-                parse_mode="HTML",
-            )
+            await message.answer("Формат: <code>ID Число</code>, например: <code>6994033812 50</code>", parse_mode="HTML")
             return
 
-        target_uid = int(parts[0])
-        delta = int(parts[1])
+        target_uid, delta = int(parts[0]), int(parts[1])
         new_bal = await db.adjust_user_bonus(target_uid, delta)
         if new_bal is None:
-            await message.answer(
-                f"Пользователь с ID <code>{target_uid}</code> ещё не запускал бота.",
-                parse_mode="HTML",
-            )
+            await message.answer("Пользователь с таким ID ещё не запускал бота.")
             return
 
         await state.clear()
         await message.answer(
-            f"✅ Готово! Новый бонусный баланс пользователя <code>{target_uid}</code>: <b>{new_bal} ⭐️</b>",
+            f"✅ Новый бонусный баланс пользователя <code>{target_uid}</code>: <b>{new_bal} ⭐️</b>",
             parse_mode="HTML",
         )
         if delta > 0:
             try:
                 await bot.send_message(
                     chat_id=target_uid,
-                    text=f"🎁 Администратор начислил вам <b>+{delta} ⭐️</b> бонусных звёзд! Ваш баланс: <b>{new_bal} ⭐️</b>",
+                    text=f"🎁 Вам начислено <b>+{delta} ⭐️</b> бонусных звёзд! Баланс: <b>{new_bal} ⭐️</b>",
                     parse_mode="HTML",
                 )
             except Exception:
@@ -841,8 +1180,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         await render_screen(
             call,
             "✨ <b>Инспектор кастомных анимированных эмодзи</b>\n\n"
-            "Отправьте сюда любое сообщение с одним или несколькими платными/анимированными эмодзи Telegram — "
-            "я вытащу их точные <code>emoji_id</code> и готовый HTML-код <code>&lt;tg-emoji&gt;</code>!",
+            "Отправьте сюда сообщение с любым кастомным эмодзи — я вытащу его точный <code>emoji_id</code>!",
             build_cancel_kb("adm:menu"),
         )
 
@@ -851,35 +1189,27 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         entities = (message.entities or []) + (message.caption_entities or [])
         ce_list = [e for e in entities if e.type == "custom_emoji" and e.custom_emoji_id]
         if not ce_list:
-            await message.answer(
-                "В сообщении не найдено кастомных эмодзи Telegram Premium. Отправьте именно анимированный кастомный эмодзи!"
-            )
+            await message.answer("В сообщении не найдено кастомных эмодзи Telegram Premium.")
             return
 
         await state.clear()
         lines = ["✨ <b>Найденные кастомные эмодзи:</b>\n"]
-        raw_text = message.text or message.caption or ""
         for idx, ent in enumerate(ce_list, start=1):
             cid = ent.custom_emoji_id
             lines.append(
                 f"{idx}. ID: <code>{cid}</code>\n"
                 f"HTML: <code>&lt;tg-emoji emoji-id=\"{cid}\"&gt;⭐️&lt;/tg-emoji&gt;</code>"
             )
-        lines.append(
-            "\n<i>💡 Совет: когда вы просто пишете текст с кастомными эмодзи при редактировании описания товара или приветствия в боте — бот автоматически сохраняет их анимацию!</i>"
-        )
         await message.answer(
             "\n\n".join(lines),
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [InlineKeyboardButton(text="⬅️ В админку", callback_data="adm:menu")]
-                ]
+                inline_keyboard=[[InlineKeyboardButton(text="⬅️ В админку", callback_data="adm:menu")]]
             ),
         )
 
     # ==========================================
-    # ЗАЯВКИ НА ОПЛАТУ (ПОЛУАВТОМАТ)
+    # ЗАЯВКИ НА ОПЛАТУ (ПОЛУАВТОМАТ / ПЕРЕВОДЫ)
     # ==========================================
 
     @router.callback_query(F.data == "adm:orders")
@@ -887,24 +1217,27 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         await call.answer()
         pending = await db.get_pending_orders()
         if not pending:
-            kb = InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [InlineKeyboardButton(text="⬅️ В админку", callback_data="adm:menu")]
-                ]
-            )
             await render_screen(
                 call,
-                "💳 <b>Заявки на оплату</b>\n\nСейчас нет неразобранных чеков — все чисто! ✅",
-                kb,
+                "🧾 <b>Заявки на проверку оплаты</b>\n\nСейчас нет неразобранных чеков — все чисто! ✅",
+                InlineKeyboardMarkup(
+                    inline_keyboard=[[InlineKeyboardButton(text="⬅️ В админку", callback_data="adm:menu")]]
+                ),
             )
             return
 
-        rows: list[list[InlineKeyboardButton]] = []
+        rows = []
         for o in pending[:25]:
+            code = o.get("order_code") or str(o["id"])
+            amt_s = (
+                fmt_usd(int(o["amount"]))
+                if o["currency"] == "USD_CENTS"
+                else f"{o['amount']} {o['currency']}"
+            )
             rows.append(
                 [
                     InlineKeyboardButton(
-                        text=f"🧾 #{o['id']} • {o['item_title']} ({o['amount']} ₽)",
+                        text=f"🧾 #{code} • {o['item_title']} ({amt_s})"[:64],
                         callback_data=f"adm:ord_view:{o['id']}",
                         style=ButtonStyle.PRIMARY,
                     )
@@ -913,7 +1246,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         rows.append([InlineKeyboardButton(text="⬅️ В админку", callback_data="adm:menu")])
         await render_screen(
             call,
-            f"💳 <b>Ожидают проверки ({len(pending)}):</b>\nНажмите на заявку, чтобы посмотреть чек:",
+            f"🧾 <b>Ожидают проверки ({len(pending)}):</b>",
             InlineKeyboardMarkup(inline_keyboard=rows),
         )
 
@@ -927,10 +1260,16 @@ def setup_admin_router(config: Config, db: Database) -> Router:
 
         await call.answer()
         uname = f"@{order['username']}" if order.get("username") else "без @username"
+        amt_s = (
+            fmt_usd(int(order["amount"]))
+            if order["currency"] == "USD_CENTS"
+            else f"{order['amount']} {order['currency']}"
+        )
         caption = (
-            f"🧾 <b>Заявка #{order['id']}</b> ({order['status']})\n"
-            f"Товар: <b>{html.escape(order['item_title'])}</b>\n"
-            f"Сумма: <b>{order['amount']} {order['currency']}</b>\n"
+            f"🧾 <b>Заявка #{order.get('order_code') or order['id']}</b> ({order['status']})\n"
+            f"Способ: <b>{order['payment_method'].upper()}</b>\n"
+            f"Товар: <b>{html.escape(order['item_title'])}</b> (×{order.get('quantity', 1)})\n"
+            f"Сумма: <b>{amt_s}</b>\n"
             f"Покупатель: <b>{html.escape(order.get('full_name') or '')}</b> ({uname}, <code>{order['user_id']}</code>)"
         )
         if order.get("receipt_note"):
@@ -940,75 +1279,73 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             build_order_review_kb(order["id"], order["user_id"])
             if order["status"] == "pending"
             else InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [InlineKeyboardButton(text="⬅️ К заявкам", callback_data="adm:orders")]
-                ]
+                inline_keyboard=[[InlineKeyboardButton(text="⬅️ К заявкам", callback_data="adm:orders")]]
             )
         )
-        fid = order.get("receipt_file_id", "")
-        ftype = order.get("receipt_file_type", "")
+        fid, ftype = order.get("receipt_file_id", ""), order.get("receipt_file_type", "")
         if ftype == "photo" and fid:
-            await bot.send_photo(
-                call.message.chat.id,
-                fid,
-                caption=caption[:1024],
-                parse_mode="HTML",
-                reply_markup=kb,
-            )
+            await bot.send_photo(call.message.chat.id, fid, caption=caption[:1024], parse_mode="HTML", reply_markup=kb)
         elif ftype == "document" and fid:
-            await bot.send_document(
-                call.message.chat.id,
-                fid,
-                caption=caption[:1024],
-                parse_mode="HTML",
-                reply_markup=kb,
-            )
+            await bot.send_document(call.message.chat.id, fid, caption=caption[:1024], parse_mode="HTML", reply_markup=kb)
         else:
             await render_screen(call, caption, kb)
 
     @router.callback_query(F.data.startswith("adm:ord_ok:"))
     async def cb_order_approve(call: CallbackQuery, bot: Bot) -> None:
         order_id = int((call.data or "").split(":")[-1])
-        resolved = await db.resolve_order(order_id, "paid", call.from_user.id)
+        resolved, keys = await db.resolve_order(order_id, "paid", call.from_user.id)
         if not resolved:
-            await call.answer("Эта заявка уже была обработана ранее!", show_alert=True)
+            await call.answer("Эта заявка уже обработана!", show_alert=True)
             return
 
-        await call.answer("✅ Оплата подтверждена! Материал отправлен покупателю.")
+        await call.answer("✅ Подтверждено! Товар отправлен покупателю.")
         if call.message:
             try:
                 await call.message.edit_reply_markup(reply_markup=None)
             except Exception:
                 pass
             await call.message.answer(
-                f"✅ Заказ <b>#{order_id}</b> подтвержден, доступ выдан!",
+                f"✅ Заказ <b>#{resolved.get('order_code') or order_id}</b> подтвержден!",
                 parse_mode="HTML",
             )
 
-        item = await db.get_item(resolved["item_id"])
-        try:
-            await bot.send_message(
-                chat_id=resolved["user_id"],
-                text="🎉 <b>Ваша оплата подтверждена!</b> Доступ к материалу открыт 👇",
-                parse_mode="HTML",
-            )
-            if item:
-                await deliver_item_content(bot, resolved["user_id"], item)
-        except Exception as exc:
-            logger.warning(
-                "Не удалось отправить купленный товар юзеру %s: %s",
-                resolved["user_id"],
-                exc,
-            )
+        settings = await db.get_all_settings()
+        use_ce = settings.get("use_custom_emoji", "1") == "1"
 
-        await notify_purchase_bonuses(bot, db, int(resolved["user_id"]))
+        if resolved.get("order_type") == "topup":
+            try:
+                await bot.send_message(
+                    resolved["user_id"],
+                    f"{ce('check_box', use_ce)} <b>Баланс пополнен на {fmt_usd(int(resolved['amount']))}!</b>",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+            return
+
+        buyer_bonus = await notify_purchase_bonuses(bot, db, int(resolved["user_id"]))
+        item = await db.get_item(int(resolved["item_id"])) if resolved.get("item_id") else None
+        if item:
+            try:
+                await deliver_item_content(
+                    bot,
+                    int(resolved["user_id"]),
+                    item,
+                    order_code=resolved.get("order_code") or str(order_id),
+                    delivered_keys=keys,
+                    payment_kind=resolved.get("payment_method", "manual"),
+                    bonus_earned=buyer_bonus,
+                    use_ce=use_ce,
+                )
+            except Exception as exc:
+                logger.warning("Ошибка выдачи заказа #%s: %s", order_id, exc)
 
     @router.callback_query(F.data.startswith("adm:ord_no:"))
     async def cb_order_reject(call: CallbackQuery, bot: Bot) -> None:
         order_id = int((call.data or "").split(":")[-1])
-        resolved = await db.resolve_order(order_id, "rejected", call.from_user.id)
+        resolved, _ = await db.resolve_order(order_id, "rejected", call.from_user.id)
         if not resolved:
-            await call.answer("Эта заявка уже была обработана ранее!", show_alert=True)
+            await call.answer("Заявка уже обработана!", show_alert=True)
             return
 
         await call.answer("❌ Заявка отклонена")
@@ -1018,15 +1355,16 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             except Exception:
                 pass
             await call.message.answer(
-                f"❌ Заказ <b>#{order_id}</b> отклонен.", parse_mode="HTML"
+                f"❌ Заказ <b>#{resolved.get('order_code') or order_id}</b> отклонен.",
+                parse_mode="HTML",
             )
 
         try:
             await bot.send_message(
                 chat_id=resolved["user_id"],
                 text=(
-                    f"⚠️ <b>Заявка на оплату #{order_id} не была подтверждена.</b>\n"
-                    "Если произошла ошибка, пожалуйста, напишите через кнопку «💬 Поддержка»."
+                    f"⚠️ <b>Заявка на оплату #{resolved.get('order_code') or order_id} отклонена.</b>\n"
+                    "Если возникла ошибка, напишите в «💬 Поддержка»."
                 ),
                 parse_mode="HTML",
             )
@@ -1034,23 +1372,19 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             pass
 
     # ==========================================
-    # НАСТРОЙКИ БОТА И ВИТРИНЫ
+    # НАСТРОЙКИ БОТА
     # ==========================================
 
     async def show_settings_screen(event: Message | CallbackQuery) -> None:
         s = await db.get_all_settings()
         ch_id = html.escape(s.get("channel_id") or "не задан")
         ch_url = html.escape(s.get("channel_url") or "не задана")
-        req = html.escape(s.get("payment_requisites") or "не заданы")
         w_photo = "установлен ✅" if s.get("welcome_photo_id") else "нет"
-
         text = (
-            "⚙️ <b>Настройки бота, подписки и витрины</b>\n\n"
+            "⚙️ <b>Общие настройки бота</b>\n\n"
             f"• <b>Канал подписки:</b> <code>{ch_id}</code>\n"
             f"• <b>Ссылка на канал:</b> {ch_url}\n"
-            f"• <b>Реквизиты полуавтомата:</b> <code>{req}</code>\n"
-            f"• <b>Баннер /start:</b> {w_photo}\n\n"
-            "<i>💡 При отправке текстов приветствия или описания со своего аккаунта можете использовать любые кастомные эмодзи — бот сохранит их анимацию.</i>"
+            f"• <b>Баннер /start:</b> {w_photo}"
         )
         await render_screen(event, text, build_admin_settings_kb(s))
 
@@ -1064,79 +1398,86 @@ def setup_admin_router(config: Config, db: Database) -> Router:
     async def cb_set_toggle(call: CallbackQuery) -> None:
         key = (call.data or "").split(":")[-1]
         cur = await db.get_setting(key, "0")
-        new_val = "0" if cur == "1" else "1"
-        await db.set_setting(key, new_val)
-        await call.answer("Настройка обновлена!")
+        await db.set_setting(key, "0" if cur == "1" else "1")
+        await call.answer("Обновлено!")
         await show_settings_screen(call)
 
     @router.callback_query(F.data.startswith("adm:set_edit:"))
     async def cb_set_edit(call: CallbackQuery, state: FSMContext) -> None:
         key = (call.data or "").split(":")[-1]
-        is_ref_key = key in (
+        ref_keys = {
             "ref_join_bonus",
             "ref_first_buy_bonus",
             "ref_repeat_buy_bonus",
             "self_first_buy_bonus",
             "self_repeat_buy_bonus",
+        }
+        pay_keys = {
+            "cryptobot_token",
+            "trc20_address",
+            "bep20_address",
+            "binance_uid",
+            "payment_requisites",
+            "stars_per_usd",
+            "rub_per_usd",
+        }
+        dest = (
+            "ref" if key in ref_keys else ("pay" if key in pay_keys else "settings")
         )
-        cancel_cb = "adm:ref_settings" if is_ref_key else "adm:settings"
+        cancel_cb = (
+            "adm:ref_settings"
+            if dest == "ref"
+            else ("adm:pay_settings" if dest == "pay" else "adm:settings")
+        )
 
         hints = {
-            "channel_id": (
-                "📢 <b>ID или @username канала</b>\n\n"
-                "Отправьте <code>@username</code> канала, его ID вида <code>-100...</code> "
-                "ИЛИ просто <b>перешлите сюда любой пост из вашего канала</b> — я определю ID автоматически!\n"
-                "(Для очистки отправьте <code>-</code>)"
-            ),
-            "channel_url": (
-                "🔗 <b>Ссылка на канал</b>\n\n"
-                "Отправьте ссылку вида <code>https://t.me/...</code>:"
-            ),
-            "payment_requisites": (
-                "🏦 <b>Реквизиты для перевода</b>\n\n"
-                "Укажите номер карты / телефон СБП / USDT-кошелек:"
-            ),
-            "payment_instructions": (
-                "📝 <b>Инструкция на экране оплаты</b>\n\n"
-                "Отправьте текст инструкции:"
-            ),
-            "welcome_text": "👋 Отправьте новый приветственный текст для главного меню (/start):",
-            "info_text": "ℹ️ Отправьте новый текст для раздела «О проекте»:",
-            "ref_join_bonus": "👥 Введите количество бонусных звёзд за приглашённого друга (например: <code>1</code>):",
-            "ref_first_buy_bonus": "🔥 Введите количество бонусных звёзд рефереру за ПЕРВУЮ покупку друга (например: <code>15</code>):",
-            "ref_repeat_buy_bonus": "🔄 Введите количество бонусных звёзд рефереру за следующие покупки друга (например: <code>5</code>):",
-            "self_first_buy_bonus": "🛍 Введите кэшбэк бонусными звёздами самому покупателю за ПЕРВУЮ покупку (например: <code>20</code>):",
-            "self_repeat_buy_bonus": "🛍 Введите кэшбэк бонусными звёздами покупателю за следующие покупки (например: <code>5</code>):",
+            "channel_id": "📢 Отправьте <code>@username</code> канала, ID <code>-100...</code> или перешлите пост из канала:",
+            "channel_url": "🔗 Отправьте ссылку на канал (<code>https://t.me/...</code>):",
+            "cryptobot_token": "🔑 Отправьте API Token из <code>@CryptoBot → Crypto Pay → Мои приложения</code> (или <code>-</code> чтобы очистить):",
+            "trc20_address": "🔺 Отправьте ваш кошелёк <b>USDT TRC-20</b> (или <code>-</code>):",
+            "bep20_address": "🟡 Отправьте ваш кошелёк <b>USDT BEP-20</b> (или <code>-</code>):",
+            "binance_uid": "🟡 Отправьте ваш <b>Binance UID</b> (или <code>-</code>):",
+            "payment_requisites": "🏦 Отправьте реквизиты <b>СБП / карты</b> (или <code>-</code>):",
+            "stars_per_usd": "⭐️ Сколько Telegram Stars брать за $1 (например: <code>55</code>):",
+            "rub_per_usd": "₽ Курс рубля к $1 для расчёта СБП (например: <code>95</code>):",
+            "welcome_text": "👋 Отправьте новый приветственный текст для /start:",
+            "info_text": "ℹ️ Отправьте новый текст «О проекте»:",
+            "ref_join_bonus": "👥 Сколько бонусных звёзд за приглашённого друга (например <code>1</code>):",
+            "ref_first_buy_bonus": "🔥 Сколько звёзд рефереру за ПЕРВУЮ покупку друга (например <code>15</code>):",
+            "ref_repeat_buy_bonus": "🔄 Сколько звёзд рефереру за следующие покупки друга (например <code>5</code>):",
+            "self_first_buy_bonus": "🛍 Кэшбэк звёздами покупателю за 1-ю покупку (например <code>20</code>):",
+            "self_repeat_buy_bonus": "🛍 Кэшбэк звёздами за следующие покупки (например <code>5</code>):",
         }
         await call.answer()
         await state.set_state(AdminStates.edit_setting_text)
-        await state.update_data(setting_key=key, is_ref_key=is_ref_key)
-        await render_screen(
-            call,
-            hints.get(key, "Введите новое значение:"),
-            build_cancel_kb(cancel_cb),
-        )
+        await state.update_data(setting_key=key, setting_dest=dest)
+        await render_screen(call, hints.get(key, "Введите значение:"), build_cancel_kb(cancel_cb))
 
     @router.message(AdminStates.edit_setting_text)
     async def process_setting_text(message: Message, state: FSMContext) -> None:
         data = await state.get_data()
         key = data["setting_key"]
-        is_ref_key = bool(data.get("is_ref_key"))
+        dest = data.get("setting_dest", "settings")
 
-        if is_ref_key:
+        int_keys = {
+            "ref_join_bonus",
+            "ref_first_buy_bonus",
+            "ref_repeat_buy_bonus",
+            "self_first_buy_bonus",
+            "self_repeat_buy_bonus",
+            "stars_per_usd",
+            "rub_per_usd",
+        }
+        if key in int_keys:
             raw_num = (message.text or "").strip()
             if not raw_num.isdigit():
-                await message.answer("Введите целое число (например: 1, 15, 20).")
+                await message.answer("Введите целое число.")
                 return
             val = raw_num
         elif key == "channel_id" and message.forward_from_chat:
             val = str(message.forward_from_chat.id)
-            if message.forward_from_chat.username and not await db.get_setting(
-                "channel_url"
-            ):
-                await db.set_setting(
-                    "channel_url", f"https://t.me/{message.forward_from_chat.username}"
-                )
+            if message.forward_from_chat.username and not await db.get_setting("channel_url"):
+                await db.set_setting("channel_url", f"https://t.me/{message.forward_from_chat.username}")
         elif key in ("welcome_text", "info_text", "payment_instructions"):
             raw = _extract_html(message)
             val = "" if raw == "-" else raw
@@ -1144,25 +1485,40 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             raw = (message.text or "").strip()
             val = "" if raw == "-" else raw
 
+        # Если вставлен токен CryptoBot — сразу проверяем его через getMe!
+        if key == "cryptobot_token" and val:
+            try:
+                info = await CryptoBotClient(token=val).get_me()
+                await db.set_setting("enable_cryptobot", "1")
+                await message.answer(
+                    f"✅ <b>CryptoBot успешно подключен!</b> Приложение: <b>{html.escape(str(info.get('name', 'CryptoPay')))}</b>",
+                    parse_mode="HTML",
+                )
+            except Exception as exc:
+                await message.answer(
+                    f"⚠️ Токен сохранён, но тест CryptoBot вернул ошибку: <code>{html.escape(str(exc))}</code>",
+                    parse_mode="HTML",
+                )
+
         await state.clear()
         await db.set_setting(key, val)
-        if is_ref_key:
+        if dest == "ref":
             await show_ref_settings_screen(message)
+        elif dest == "pay":
+            await show_pay_settings_screen(message)
         else:
             await show_settings_screen(message)
 
     @router.callback_query(F.data.startswith("adm:set_photo:"))
     async def cb_set_photo(call: CallbackQuery, state: FSMContext) -> None:
         key = (call.data or "").split(":")[-1]
-        cancel_cb = (
-            "adm:ref_settings" if key == "bonus_banner_photo_id" else "adm:settings"
-        )
+        cancel_cb = "adm:ref_settings" if key == "bonus_banner_photo_id" else "adm:settings"
         await call.answer()
         await state.set_state(AdminStates.edit_setting_photo)
         await state.update_data(setting_key=key)
         await render_screen(
             call,
-            "🖼 Отправьте картинку (как Фото) для баннера раздела, или <code>-</code>, чтобы убрать картинку:",
+            "🖼 Отправьте картинку (как Фото) для баннера, или <code>-</code> чтобы убрать:",
             build_cancel_kb(cancel_cb),
         )
 
@@ -1173,25 +1529,20 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         if (message.text or "").strip() == "-":
             await state.clear()
             await db.set_setting(key, "")
-            if key == "bonus_banner_photo_id":
-                await show_ref_settings_screen(message)
-            else:
-                await show_settings_screen(message)
+        elif not message.photo:
+            await message.answer("Отправьте фото или <code>-</code>.", parse_mode="HTML")
             return
-        if not message.photo:
-            await message.answer(
-                "Пожалуйста, отправьте фото или <code>-</code>.", parse_mode="HTML"
-            )
-            return
-        await state.clear()
-        await db.set_setting(key, message.photo[-1].file_id)
+        else:
+            await state.clear()
+            await db.set_setting(key, message.photo[-1].file_id)
+
         if key == "bonus_banner_photo_id":
             await show_ref_settings_screen(message)
         else:
             await show_settings_screen(message)
 
     # ==========================================
-    # РАССЫЛКА ПО БАЗЕ ПОЛЬЗОВАЛЕЙ
+    # РАССЫЛКА ПО БАЗЕ
     # ==========================================
 
     @router.callback_query(F.data == "adm:broadcast")
@@ -1200,22 +1551,16 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         await state.set_state(AdminStates.broadcast_msg)
         await render_screen(
             call,
-            "📢 <b>Создание рассылки по базе</b>\n\n"
-            "Отправьте пост для рассылки (текст, фото с подписью, видео или документ — "
-            "все форматирование и кастомные эмодзи сохранятся):",
+            "📢 <b>Создание рассылки по базе</b>\n\nОтправьте пост (текст, фото, видео или документ):",
             build_cancel_kb("adm:menu"),
         )
 
     @router.message(AdminStates.broadcast_msg)
     async def process_broadcast_msg(message: Message, state: FSMContext) -> None:
-        await state.update_data(
-            bc_chat_id=message.chat.id, bc_message_id=message.message_id
-        )
+        await state.update_data(bc_chat_id=message.chat.id, bc_message_id=message.message_id)
         await state.set_state(AdminStates.broadcast_btn)
         await message.answer(
-            "🔗 <b>Добавить кнопку под пост рассылки?</b>\n\n"
-            "Отправьте в формате: <code>Текст кнопки | https://...</code>\n"
-            "Или отправьте <code>-</code>, если кнопка не нужна:",
+            "🔗 Добавить кнопку под пост? Формат: <code>Текст | https://...</code> или <code>-</code>:",
             parse_mode="HTML",
             reply_markup=build_cancel_kb("adm:menu"),
         )
@@ -1226,151 +1571,82 @@ def setup_admin_router(config: Config, db: Database) -> Router:
     ) -> None:
         raw = (message.text or "").strip()
         btn_markup: InlineKeyboardMarkup | None = None
-        btn_text = ""
-        btn_url = ""
-
+        btn_text, btn_url = "", ""
         if raw != "-":
             if "|" not in raw:
-                await message.answer(
-                    "Используйте формат <code>Текст | https://...</code> или отправьте <code>-</code>.",
-                    parse_mode="HTML",
-                )
+                await message.answer("Формат: <code>Текст | https://...</code> или <code>-</code>.", parse_mode="HTML")
                 return
             left, right = [p.strip() for p in raw.split("|", maxsplit=1)]
-            if not left or not (
-                right.startswith("http://")
-                or right.startswith("https://")
-                or right.startswith("tg://")
-            ):
+            if not left or not right.startswith(("http://", "https://", "tg://")):
                 await message.answer("Ссылка должна начинаться с https://")
                 return
             btn_text, btn_url = left, right
             btn_markup = InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [
-                        InlineKeyboardButton(
-                            text=btn_text, url=btn_url, style=ButtonStyle.PRIMARY
-                        )
-                    ]
-                ]
+                inline_keyboard=[[InlineKeyboardButton(text=btn_text, url=btn_url, style=ButtonStyle.PRIMARY)]]
             )
 
         await state.update_data(bc_btn_text=btn_text, bc_btn_url=btn_url)
         data = await state.get_data()
         users = await db.get_all_active_user_ids()
-
-        await message.answer(
-            "👁 <b>Предпросмотр вашей рассылки:</b>", parse_mode="HTML"
-        )
+        await message.answer("👁 <b>Предпросмотр:</b>", parse_mode="HTML")
         await bot.copy_message(
             chat_id=message.chat.id,
             from_chat_id=data["bc_chat_id"],
             message_id=data["bc_message_id"],
             reply_markup=btn_markup,
         )
-
-        confirm_kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(
-                        text=f"🚀 Отправить ({len(users)} чел.)",
-                        callback_data="adm:bc_go",
-                        style=ButtonStyle.SUCCESS,
-                    )
-                ],
-                [
-                    InlineKeyboardButton(
-                        text="✖️ Отмена",
-                        callback_data="adm:menu",
-                        style=ButtonStyle.DANGER,
-                    )
-                ],
-            ]
-        )
         await message.answer(
-            f"Готово к отправке по <b>{len(users)}</b> активным пользователям. Запускаем?",
+            f"Отправляем <b>{len(users)}</b> активным пользователям?",
             parse_mode="HTML",
-            reply_markup=confirm_kb,
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text=f"🚀 Отправить ({len(users)})", callback_data="adm:bc_go", style=ButtonStyle.SUCCESS)],
+                    [InlineKeyboardButton(text="✖️ Отмена", callback_data="adm:menu", style=ButtonStyle.DANGER)],
+                ]
+            ),
         )
 
     @router.callback_query(F.data == "adm:bc_go")
-    async def cb_broadcast_go(
-        call: CallbackQuery, state: FSMContext, bot: Bot
-    ) -> None:
+    async def cb_broadcast_go(call: CallbackQuery, state: FSMContext, bot: Bot) -> None:
         data = await state.get_data()
         await state.clear()
         if not data.get("bc_message_id") or not call.message:
-            await call.answer("Сессия рассылки истекла", show_alert=True)
+            await call.answer("Сессия истекла", show_alert=True)
             return
-
         await call.answer("Рассылка запущена!")
-        btn_markup: InlineKeyboardMarkup | None = None
-        if data.get("bc_btn_text") and data.get("bc_btn_url"):
-            btn_markup = InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [
-                        InlineKeyboardButton(
-                            text=data["bc_btn_text"],
-                            url=data["bc_btn_url"],
-                            style=ButtonStyle.PRIMARY,
-                        )
-                    ]
-                ]
+        btn_markup = (
+            InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text=data["bc_btn_text"], url=data["bc_btn_url"], style=ButtonStyle.PRIMARY)]]
             )
-
-        user_ids = await db.get_all_active_user_ids()
-        status_msg = await call.message.edit_text(
-            f"⏳ Рассылка выполняется... (0 / {len(user_ids)})"
+            if data.get("bc_btn_text") and data.get("bc_btn_url")
+            else None
         )
-
-        sent = 0
-        blocked = 0
-        errors = 0
-
+        user_ids = await db.get_all_active_user_ids()
+        status_msg = await call.message.edit_text(f"⏳ Рассылка... (0 / {len(user_ids)})")
+        sent, blocked, errors = 0, 0, 0
         for uid in user_ids:
             try:
-                await bot.copy_message(
-                    chat_id=uid,
-                    from_chat_id=data["bc_chat_id"],
-                    message_id=data["bc_message_id"],
-                    reply_markup=btn_markup,
-                )
+                await bot.copy_message(uid, data["bc_chat_id"], data["bc_message_id"], reply_markup=btn_markup)
                 sent += 1
             except TelegramRetryAfter as exc:
                 await asyncio.sleep(exc.retry_after + 1)
-                try:
-                    await bot.copy_message(
-                        chat_id=uid,
-                        from_chat_id=data["bc_chat_id"],
-                        message_id=data["bc_message_id"],
-                        reply_markup=btn_markup,
-                    )
-                    sent += 1
-                except Exception:
-                    errors += 1
             except TelegramForbiddenError:
                 blocked += 1
                 await db.set_user_blocked(uid, True)
             except Exception:
                 errors += 1
-
             await asyncio.sleep(0.05)
 
         await status_msg.edit_text(
-            f"✅ <b>Рассылка завершена!</b>\n\n"
-            f"• Доставлено: <b>{sent}</b>\n"
-            f"• Отписались / заблокировали бота: <b>{blocked}</b>\n"
-            f"• Прочих ошибок: <b>{errors}</b>",
+            f"✅ <b>Рассылка завершена!</b>\nДоставлено: <b>{sent}</b> | Блок: <b>{blocked}</b> | Ошибок: <b>{errors}</b>",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [InlineKeyboardButton(text="⬅️ В админку", callback_data="adm:menu")]
-                ]
+                inline_keyboard=[[InlineKeyboardButton(text="⬅️ В админку", callback_data="adm:menu")]]
             ),
         )
 
     # ==========================================
-    # ОТВЕТ ПОЛЬЗОВАТЕЛЮ В БОТЕ
+    # ОТВЕТ ПОЛЬЗОВАТЕЛЮ
     # ==========================================
 
     @router.callback_query(F.data.startswith("adm:reply:"))
@@ -1381,30 +1657,23 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         await state.update_data(reply_uid=uid)
         if call.message:
             await call.message.answer(
-                f"↩️ Отправьте ответ для пользователя <code>{uid}</code> (текст, фото или файл):",
+                f"↩️ Отправьте ответ пользователю <code>{uid}</code>:",
                 parse_mode="HTML",
                 reply_markup=build_cancel_kb("adm:menu"),
             )
 
     @router.message(AdminStates.reply_user)
-    async def process_reply_user(
-        message: Message, state: FSMContext, bot: Bot
-    ) -> None:
+    async def process_reply_user(message: Message, state: FSMContext, bot: Bot) -> None:
         data = await state.get_data()
         uid = data.get("reply_uid")
         await state.clear()
         if not uid:
             return
-
         try:
-            await bot.send_message(
-                chat_id=uid,
-                text="💬 <b>Ответ от автора канала:</b>",
-                parse_mode="HTML",
-            )
-            await message.copy_to(chat_id=uid)
-            await message.answer("✅ Ответ доставлен пользователю!")
+            await bot.send_message(uid, "💬 <b>Ответ от поддержки:</b>", parse_mode="HTML")
+            await message.copy_to(uid)
+            await message.answer("✅ Ответ доставлен!")
         except Exception as exc:
-            await message.answer(f"⚠️ Не удалось доставить сообщение: {exc}")
+            await message.answer(f"⚠️ Не удалось доставить: {exc}")
 
     return router
