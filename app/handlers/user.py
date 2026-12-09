@@ -236,97 +236,92 @@ async def render_screen(
     text: str,
     reply_markup: InlineKeyboardMarkup,
     photo_id: str = "",
-) -> None:
+) -> Message | None:
     """Плавная отрисовка экрана с автоматическим фоллбэком кастомных эмодзи."""
     photo_id = (photo_id or "").strip()
 
-    async def _send_new(msg_target: Message, markup: InlineKeyboardMarkup) -> None:
+    async def _send_new(msg_target: Message, markup: InlineKeyboardMarkup) -> Message:
         if photo_id:
             try:
-                await msg_target.answer_photo(
+                return await msg_target.answer_photo(
                     photo=photo_id,
                     caption=text[:1024],
                     parse_mode="HTML",
                     reply_markup=markup,
                 )
-                return
             except TelegramBadRequest as exc:
                 if "CUSTOM_EMOJI" in str(exc).upper():
                     fallback_kb = strip_custom_emoji_from_markup(markup)
-                    await msg_target.answer_photo(
+                    return await msg_target.answer_photo(
                         photo=photo_id,
                         caption=text[:1024],
                         parse_mode="HTML",
                         reply_markup=fallback_kb,
                     )
-                    return
 
         try:
-            await msg_target.answer(
+            return await msg_target.answer(
                 text=text[:4096],
                 parse_mode="HTML",
                 reply_markup=markup,
                 disable_web_page_preview=True,
             )
         except TelegramBadRequest as exc:
+            fallback_kb = strip_custom_emoji_from_markup(markup)
             if "CUSTOM_EMOJI" in str(exc).upper():
-                fallback_kb = strip_custom_emoji_from_markup(markup)
-                await msg_target.answer(
+                return await msg_target.answer(
                     text=text[:4096],
                     parse_mode="HTML",
                     reply_markup=fallback_kb,
                     disable_web_page_preview=True,
                 )
-            else:
-                fallback_kb = strip_custom_emoji_from_markup(markup)
-                await msg_target.answer(
-                    text=text[:4096],
-                    reply_markup=fallback_kb,
-                    disable_web_page_preview=True,
-                )
+            return await msg_target.answer(
+                text=text[:4096],
+                reply_markup=fallback_kb,
+                disable_web_page_preview=True,
+            )
 
     if isinstance(event, Message):
-        await _send_new(event, reply_markup)
-        return
+        return await _send_new(event, reply_markup)
 
     msg = event.message
     if msg is None:
-        return
+        return None
 
     has_current_photo = bool(msg.photo)
 
     try:
         if photo_id and has_current_photo:
-            await msg.edit_media(
+            edited = await msg.edit_media(
                 media=InputMediaPhoto(
                     media=photo_id, caption=text[:1024], parse_mode="HTML"
                 ),
                 reply_markup=reply_markup,
             )
-            return
+            return edited if isinstance(edited, Message) else msg
         if not photo_id and not has_current_photo and msg.text is not None:
-            await msg.edit_text(
+            edited = await msg.edit_text(
                 text=text[:4096],
                 parse_mode="HTML",
                 reply_markup=reply_markup,
                 disable_web_page_preview=True,
             )
-            return
+            return edited if isinstance(edited, Message) else msg
     except TelegramBadRequest as exc:
         err_up = str(exc).upper()
         if "MESSAGE IS NOT MODIFIED" in err_up:
-            return
+            return msg
         if "CUSTOM_EMOJI" in err_up:
             fallback_kb = strip_custom_emoji_from_markup(reply_markup)
             try:
                 if not photo_id and not has_current_photo and msg.text is not None:
-                    await msg.edit_text(
+                    edited = await msg.edit_text(
                         text=text[:4096],
                         parse_mode="HTML",
                         reply_markup=fallback_kb,
                         disable_web_page_preview=True,
                     )
-                    return
+                    return edited if isinstance(edited, Message) else msg
             except TelegramBadRequest:
                 pass
 
@@ -335,7 +330,7 @@ async def render_screen(
     except TelegramBadRequest:
         pass
 
-    await _send_new(msg, reply_markup)
+    return await _send_new(msg, reply_markup)
 
 
 def format_item_card_text(

@@ -25,8 +25,16 @@ from app.keyboards import (
     build_invoice_kb,
     build_order_review_kb,
 )
+from app.services.binance_watcher import (
+    BINANCE_METHODS,
+    check_and_finalize_binance_orders,
+)
 from app.services.delivery import deliver_item_content
-from app.services.payment_gateways import CryptoBotClient, calculate_order_pricing
+from app.services.payment_gateways import (
+    CryptoBotClient,
+    calculate_order_pricing,
+    format_milli_usdt,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -499,7 +507,39 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             await call.answer("✅ Этот заказ уже оплачен и выдан!", show_alert=True)
             return
         if order["status"] != "pending":
-            await call.answer("Этот счёт отменён или истёк", show_alert=True)
+            await call.answer("Этот счёт отменён или истёк (30 мин). Создайте новый!", show_alert=True)
+            return
+
+        # Автопроверка для Binance (UID / BEP-20 / TRC-20)
+        if order.get("payment_method") in BINANCE_METHODS:
+            paid, status = await check_and_finalize_binance_orders(
+                bot, db, config, specific_order_id=order_id
+            )
+            if paid > 0:
+                await call.answer("✅ Оплата получена! Товар отправлен.")
+                return
+            if status == "geo_451":
+                await call.answer(
+                    "⚠️ Сервер в регионе США заблокирован Binance (HTTP 451). Сообщите администратору!",
+                    show_alert=True,
+                )
+                return
+            if status == "no_keys":
+                await call.answer(
+                    "⚠️ Ключи Binance API ещё не настроены администратором.",
+                    show_alert=True,
+                )
+                return
+            if status == "order_not_active":
+                await call.answer(
+                    "⏳ Срок действия счёта истёк. Создайте новый счёт.",
+                    show_alert=True,
+                )
+                return
+            await call.answer(
+                "⏳ Платёж пока не найден. Убедитесь, что перевели точную сумму с 3 знаками после запятой, и нажмите ещё раз через 15–30 секунд!",
+                show_alert=True,
+            )
             return
 
         settings = await db.get_all_settings()
@@ -711,8 +751,107 @@ def setup_payments_router(config: Config, db: Database) -> Router:
                 pass
 
     # ==========================================
-    # 5. ПРЯМЫЕ ПЕРЕВОДЫ: TRC20 / BEP20 / BINANCE UID / СБП (СКРИНЫ 7 И 9)
+    # 5. BINANCE AUTO-PAY (UID / BEP-20 / TRC-20) И СБП (СКРИНЫ 7 И 9)
     # ==========================================
+
+    async def _create_and_show_binance_invoice(
+        call: CallbackQuery,
+        method: str,
+        usd_cents: int,
+        item_id: int | None,
+        qty: int,
+        order_type: str,
+        settings: dict[str, str],
+    ) -> None:
+        use_ce = settings.get("use_custom_emoji", "1") == "1"
+        api_key = settings.get("binance_api_key", "").strip()
+        api_secret = settings.get("binance_api_secret", "").strip()
+        if not api_key or not api_secret:
+            await call.answer(
+                "⚠️ Администратор ещё не подключил Read-Only ключ Binance API в настройках!",
+                show_alert=True,
+            )
+            return
+
+        method_meta = {
+            "binance_uid": (
+                "Способ: Binance UID",
+                settings.get("binance_uid", "").strip(),
+                "UID для перевода",
+                "Скопировать UID",
+            ),
+            "bep20": (
+                "Сеть: USDT BEP-20",
+                settings.get("bep20_address", "").strip(),
+                "Адрес для перевода",
+                "Скопировать адрес",
+            ),
+            "trc20": (
+                "Сеть: USDT TRC-20",
+                settings.get("trc20_address", "").strip(),
+                "Адрес для перевода",
+                "Скопировать адрес",
+            ),
+        }
+        if method not in method_meta:
+            await call.answer("Способ оплаты не поддерживается", show_alert=True)
+            return
+
+        net_label, address, addr_title, copy_btn_lbl = method_meta[method]
+        if not address:
+            await call.answer("Реквизиты для этого способа ещё не указаны", show_alert=True)
+            return
+
+        try:
+            ttl_min = max(10, int(settings.get("binance_invoice_ttl_min", "30") or "30"))
+        except ValueError:
+            ttl_min = 30
+
+        unique_milli = await db.allocate_unique_usdt_milli(usd_cents, method)
+        usdt_str = format_milli_usdt(unique_milli)
+
+        await call.answer()
+        order_id, order_code = await db.create_order(
+            user_id=call.from_user.id,
+            item_id=item_id,
+            payment_method=method,
+            amount=usd_cents,
+            currency="USD_CENTS",
+            status="pending",
+            quantity=qty,
+            order_type=order_type,
+            expected_amount_milli=unique_milli,
+            ttl_minutes=ttl_min,
+        )
+
+        title_head = (
+            f"Пополнение баланса"
+            if order_type == "topup"
+            else f"Оплата заказа"
+        )
+        text = (
+            f"{ce('pig', use_ce)} <b>{title_head}</b> <code>#{order_code}</code>\n"
+            f"{'─' * 22}\n\n"
+            f"{ce('diamond', use_ce)} <b>{net_label}</b>\n"
+            f"— К оплате: <code>{usdt_str}</code> USDT\n\n"
+            f"{ce('coin', use_ce)} <b>{addr_title}:</b>\n"
+            f"<code>{html.escape(address)}</code>\n\n"
+            f"<blockquote>{ce('warn', use_ce)} Переведите точную сумму — по ней бот определяет платёж. "
+            f"Зачисление автоматическое, обычно до 1 минуты.</blockquote>\n\n"
+            f"Скопируйте сумму целиком, без округления. Если кошелёк не принимает все знаки, "
+            f"отмените счёт до перевода и выберите другой способ. Уже отправили деньги? Нажмите «Проверить оплату»."
+        )
+        kb = build_invoice_kb(
+            order_id=order_id,
+            amount_copy=usdt_str,
+            address_copy=address,
+            address_label=copy_btn_lbl,
+            is_auto_check=True,
+            use_ce=use_ce,
+        )
+        sent_msg = await render_screen(call, text, kb)
+        if sent_msg:
+            await db.set_order_invoice_message(order_id, sent_msg.chat.id, sent_msg.message_id)
 
     @router.callback_query(F.data.startswith("pay:direct:"))
     async def cb_pay_direct(call: CallbackQuery, state: FSMContext) -> None:
@@ -736,40 +875,40 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         use_ce = settings.get("use_custom_emoji", "1") == "1"
         pricing = calculate_order_pricing(item, qty, settings)
 
-        method_map = {
-            "trc20": ("USDT TRC-20", settings.get("trc20_address", "").strip(), "Адрес для перевода", "Скопировать адрес", "USDT"),
-            "bep20": ("USDT BEP-20", settings.get("bep20_address", "").strip(), "Адрес для перевода", "Скопировать адрес", "USDT"),
-            "binance_uid": ("Binance UID", settings.get("binance_uid", "").strip(), "UID для перевода", "Скопировать UID", "USDT"),
-            "manual": ("СБП / Карта", settings.get("payment_requisites", "").strip(), "Реквизиты для перевода", "Скопировать реквизиты", "RUB"),
-        }
-        if method not in method_map:
+        # Полная автоматика через Binance API (без проверки чеков!)
+        if method in BINANCE_METHODS:
+            if pricing["total_usd_cents"] <= 0:
+                await call.answer("У товара не указана цена в USD", show_alert=True)
+                return
+            await _create_and_show_binance_invoice(
+                call=call,
+                method=method,
+                usd_cents=pricing["total_usd_cents"],
+                item_id=item_id,
+                qty=qty,
+                order_type="item",
+                settings=settings,
+            )
+            return
+
+        # Запасной СБП / Карта (только если включён вручную)
+        if method != "manual":
             await call.answer("Способ оплаты не поддерживается", show_alert=True)
             return
 
-        label, address, addr_title, copy_btn_lbl, curr = method_map[method]
+        address = settings.get("payment_requisites", "").strip()
         if not address:
-            await call.answer("Реквизиты для этого способа ещё не указаны", show_alert=True)
+            await call.answer("Реквизиты ещё не указаны", show_alert=True)
             return
 
-        if curr == "RUB":
-            amount_int = pricing["total_rub"]
-            amount_display = f"{amount_int} ₽"
-            amount_copy = str(amount_int)
-            db_curr = "RUB"
-        else:
-            amount_int = pricing["total_usd_cents"]
-            amount_val = amount_int / 100.0
-            amount_display = f"{amount_val:.2f} USDT"
-            amount_copy = f"{amount_val:.2f}"
-            db_curr = "USD_CENTS"
-
+        amount_int = pricing["total_rub"]
         await call.answer()
         order_id, order_code = await db.create_order(
             user_id=call.from_user.id,
             item_id=item_id,
-            payment_method=method,
+            payment_method="manual",
             amount=amount_int,
-            currency=db_curr,
+            currency="RUB",
             status="pending",
             quantity=qty,
         )
@@ -777,19 +916,17 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         text = (
             f"{ce('pig', use_ce)} <b>Оплата заказа</b> <code>#{order_code}</code>\n"
             f"{'─' * 22}\n\n"
-            f"{ce('diamond', use_ce)} <b>Способ: {label}</b>\n"
-            f"— К оплате: <code>{amount_display}</code>\n\n"
-            f"{ce('coin', use_ce)} <b>{addr_title}:</b>\n"
+            f"{ce('id_card', use_ce)} <b>Способ: СБП / Карта</b>\n"
+            f"— К оплате: <code>{amount_int} ₽</code>\n\n"
+            f"{ce('coin', use_ce)} <b>Реквизиты для перевода:</b>\n"
             f"<code>{html.escape(address)}</code>\n\n"
-            f"<blockquote>{ce('warn', use_ce)} Переведите точную сумму и нажмите «Я оплатил (отправить чек)» — "
-            f"администратор проверит перевод и бот мгновенно выдаст заказ!</blockquote>\n\n"
-            f"Скопируйте сумму и реквизиты кнопками ниже."
+            f"<blockquote>{ce('warn', use_ce)} Переведите точную сумму и нажмите «Я оплатил (отправить чек)».</blockquote>"
         )
         kb = build_invoice_kb(
             order_id=order_id,
-            amount_copy=amount_copy,
+            amount_copy=str(amount_int),
             address_copy=address,
-            address_label=copy_btn_lbl,
+            address_label="Скопировать реквизиты",
             is_auto_check=False,
             use_ce=use_ce,
         )
@@ -998,6 +1135,27 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         stars_cost = max(1, round((usd_cents / 100.0) * stars_rate))
 
         rows: list[list[InlineKeyboardButton]] = []
+        binance_row: list[InlineKeyboardButton] = []
+        has_b_keys = bool(
+            settings.get("binance_api_key", "").strip()
+            and settings.get("binance_api_secret", "").strip()
+        )
+        if has_b_keys:
+            if settings.get("enable_trc20") == "1" and settings.get("trc20_address", "").strip():
+                binance_row.append(
+                    InlineKeyboardButton(text="🔺 TRC20", callback_data=f"topup:pay:trc20:{usd_cents}")
+                )
+            if settings.get("enable_binance_uid") == "1" and settings.get("binance_uid", "").strip():
+                binance_row.append(
+                    InlineKeyboardButton(text="🟡 Binance UID", callback_data=f"topup:pay:binance_uid:{usd_cents}")
+                )
+            if settings.get("enable_bep20") == "1" and settings.get("bep20_address", "").strip():
+                binance_row.append(
+                    InlineKeyboardButton(text="🟡 BEP20", callback_data=f"topup:pay:bep20:{usd_cents}")
+                )
+        if binance_row:
+            rows.append(binance_row)
+
         if settings.get("enable_stars", "1") == "1":
             rows.append(
                 [
@@ -1041,6 +1199,18 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         method, usd_cents = parts[2], int(parts[3])
         settings = await db.get_all_settings()
         use_ce = settings.get("use_custom_emoji", "1") == "1"
+
+        if method in BINANCE_METHODS:
+            await _create_and_show_binance_invoice(
+                call=call,
+                method=method,
+                usd_cents=usd_cents,
+                item_id=None,
+                qty=1,
+                order_type="topup",
+                settings=settings,
+            )
+            return
 
         if method == "stars":
             await call.answer()

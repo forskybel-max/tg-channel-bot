@@ -1,7 +1,9 @@
+import random
 import secrets
 import ssl
 import string
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlparse
 import asyncpg
@@ -183,8 +185,19 @@ class Database:
                     ADD COLUMN IF NOT EXISTS order_code TEXT NOT NULL DEFAULT '',
                     ADD COLUMN IF NOT EXISTS order_type TEXT NOT NULL DEFAULT 'item',
                     ADD COLUMN IF NOT EXISTS quantity INTEGER NOT NULL DEFAULT 1,
+                    ADD COLUMN IF NOT EXISTS expected_amount_milli BIGINT NOT NULL DEFAULT 0,
+                    ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ,
+                    ADD COLUMN IF NOT EXISTS invoice_chat_id BIGINT,
+                    ADD COLUMN IF NOT EXISTS invoice_message_id BIGINT,
                     ADD COLUMN IF NOT EXISTS external_invoice_id TEXT NOT NULL DEFAULT '',
                     ADD COLUMN IF NOT EXISTS delivered_payload TEXT NOT NULL DEFAULT '';
+
+                CREATE TABLE IF NOT EXISTS used_payment_txs (
+                    tx_id TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL,
+                    order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
 
                 CREATE TABLE IF NOT EXISTS item_stock (
                     id SERIAL PRIMARY KEY,
@@ -226,6 +239,7 @@ class Database:
                 ALTER TABLE item_stock ENABLE ROW LEVEL SECURITY;
                 ALTER TABLE user_items ENABLE ROW LEVEL SECURITY;
                 ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+                ALTER TABLE used_payment_txs ENABLE ROW LEVEL SECURITY;
                 ALTER TABLE bonus_transactions ENABLE ROW LEVEL SECURITY;
                 """
             )
@@ -252,6 +266,10 @@ class Database:
                 "bep20_address": "",
                 "enable_binance_uid": "0",
                 "binance_uid": "",
+                "binance_api_key": "",
+                "binance_api_secret": "",
+                "binance_proxy": "",
+                "binance_invoice_ttl_min": "30",
                 "enable_manual_pay": "0",
                 "payment_requisites": "",
                 "payment_instructions": (
@@ -1191,7 +1209,48 @@ class Database:
         )
         return [dict(r) for r in rows]
 
-    # --- Заказы (Stars, CryptoBot, Переводы, Баланс) ---
+    # --- Заказы (Stars, CryptoBot, Binance Auto-Pay, Переводы, Баланс) ---
+
+    async def allocate_unique_usdt_milli(
+        self, base_usd_cents: int, payment_method: str
+    ) -> int:
+        """
+        Подбирает уникальную 3-значную дробную сумму в милли-USDT (напр. 3047 = 3.047 USDT),
+        которая не занята ни одним активным pending-заказом по этому методу.
+        """
+        pool = self._require_pool()
+        await pool.execute(
+            """
+            UPDATE orders
+            SET status = 'expired', updated_at = NOW()
+            WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at <= NOW()
+            """
+        )
+        rows = await pool.fetch(
+            """
+            SELECT expected_amount_milli FROM orders
+            WHERE status = 'pending'
+              AND payment_method = $1
+              AND expected_amount_milli > 0
+              AND (expires_at IS NULL OR expires_at > NOW())
+            """,
+            payment_method,
+        )
+        used = {int(r["expected_amount_milli"]) for r in rows}
+        base_milli = max(100, int(base_usd_cents) * 10)  # $3.00 = 3000
+
+        # Сначала пробуем 1..99 без кратных 10, чтобы всегда были видны 3 знака (напр. 3.047)
+        candidates = [base_milli + off for off in range(1, 100) if off % 10 != 0]
+        random.shuffle(candidates)
+        for c in candidates:
+            if c not in used:
+                return c
+
+        # Фоллбэк: диапазон 101..499
+        for off in range(101, 500):
+            if off % 10 != 0 and (base_milli + off) not in used:
+                return base_milli + off
+        return base_milli + random.randint(501, 999)
 
     async def create_order(
         self,
@@ -1204,6 +1263,8 @@ class Database:
         quantity: int = 1,
         order_type: str = "item",
         external_invoice_id: str = "",
+        expected_amount_milli: int = 0,
+        ttl_minutes: int | None = None,
         receipt_file_id: str = "",
         receipt_file_type: str = "",
         receipt_note: str = "",
@@ -1211,14 +1272,19 @@ class Database:
     ) -> tuple[int, str]:
         pool = self._require_pool()
         code = order_code or generate_order_code()
+        expires_at = (
+            datetime.now(timezone.utc) + timedelta(minutes=ttl_minutes)
+            if ttl_minutes and ttl_minutes > 0
+            else None
+        )
         order_id = await pool.fetchval(
             """
             INSERT INTO orders (
                 order_code, order_type, user_id, item_id, quantity,
-                payment_method, amount, currency, status,
-                external_invoice_id, receipt_file_id, receipt_file_type, receipt_note
+                payment_method, amount, currency, expected_amount_milli, expires_at,
+                status, external_invoice_id, receipt_file_id, receipt_file_type, receipt_note
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
             RETURNING id
             """,
             code,
@@ -1229,6 +1295,8 @@ class Database:
             payment_method,
             int(amount),
             currency,
+            int(expected_amount_milli),
+            expires_at,
             status,
             external_invoice_id,
             receipt_file_id,
@@ -1236,6 +1304,161 @@ class Database:
             receipt_note,
         )
         return int(order_id), code
+
+    async def set_order_invoice_message(
+        self, order_id: int, chat_id: int, message_id: int
+    ) -> None:
+        pool = self._require_pool()
+        await pool.execute(
+            "UPDATE orders SET invoice_chat_id = $2, invoice_message_id = $3 WHERE id = $1",
+            order_id,
+            chat_id,
+            message_id,
+        )
+
+    async def get_active_binance_orders(self) -> list[dict[str, Any]]:
+        """Помечает просроченные счета как expired и возвращает активные Binance-заказы."""
+        pool = self._require_pool()
+        await pool.execute(
+            """
+            UPDATE orders
+            SET status = 'expired', updated_at = NOW()
+            WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at <= NOW()
+            """
+        )
+        rows = await pool.fetch(
+            """
+            SELECT o.*, COALESCE(i.title, 'Пополнение баланса') AS item_title
+            FROM orders o
+            LEFT JOIN items i ON i.id = o.item_id
+            WHERE o.status = 'pending'
+              AND o.payment_method IN ('binance_uid', 'bep20', 'trc20')
+              AND o.expected_amount_milli > 0
+            ORDER BY o.created_at ASC
+            """
+        )
+        return [dict(r) for r in rows]
+
+    async def get_used_payment_tx_ids(self, tx_ids: list[str]) -> set[str]:
+        if not tx_ids:
+            return set()
+        pool = self._require_pool()
+        rows = await pool.fetch(
+            "SELECT tx_id FROM used_payment_txs WHERE tx_id = ANY($1::text[])",
+            tx_ids,
+        )
+        return {str(r["tx_id"]) for r in rows}
+
+    async def complete_order_with_tx(
+        self, order_id: int, tx_id: str, provider: str
+    ) -> tuple[dict[str, Any] | None, list[str]]:
+        """
+        Атомарно фиксирует tx_id в used_payment_txs (защита от повторного зачёта одной транзакции)
+        и завершает заказ (выдача ключей со склада или пополнение баланса).
+        """
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                inserted_tx = await conn.fetchval(
+                    """
+                    INSERT INTO used_payment_txs (tx_id, provider, order_id)
+                    VALUES ($1, $2, $3)
+                    ON CONFLICT (tx_id) DO NOTHING
+                    RETURNING tx_id
+                    """,
+                    tx_id,
+                    provider,
+                    order_id,
+                )
+                if not inserted_tx:
+                    return None, []
+
+                order_row = await conn.fetchrow(
+                    """
+                    SELECT * FROM orders
+                    WHERE id = $1 AND status = 'pending'
+                    FOR UPDATE
+                    """,
+                    order_id,
+                )
+                if not order_row:
+                    # Откат транзакции, если заказ уже не pending
+                    raise RuntimeError("Order no longer pending")
+
+                order = dict(order_row)
+                claimed_keys: list[str] = []
+
+                if order["order_type"] == "topup":
+                    await conn.execute(
+                        "UPDATE users SET balance_cents = balance_cents + $2 WHERE user_id = $1",
+                        order["user_id"],
+                        int(order["amount"]),
+                    )
+                elif order["item_id"] is not None:
+                    item_row = await conn.fetchrow(
+                        "SELECT stock_mode FROM items WHERE id = $1",
+                        order["item_id"],
+                    )
+                    qty = max(1, int(order.get("quantity") or 1))
+                    if item_row and item_row["stock_mode"] == "keys":
+                        stock_rows = await conn.fetch(
+                            """
+                            SELECT id, payload FROM item_stock
+                            WHERE item_id = $1 AND is_sold = FALSE
+                            ORDER BY id ASC
+                            LIMIT $2
+                            FOR UPDATE SKIP LOCKED
+                            """,
+                            order["item_id"],
+                            qty,
+                        )
+                        claimed_keys = [r["payload"] for r in stock_rows]
+                        if stock_rows:
+                            await conn.execute(
+                                """
+                                UPDATE item_stock
+                                SET is_sold = TRUE, sold_to_user_id = $2, order_id = $3, sold_at = NOW()
+                                WHERE id = ANY($1::int[])
+                                """,
+                                [r["id"] for r in stock_rows],
+                                order["user_id"],
+                                order_id,
+                            )
+
+                    await conn.execute(
+                        """
+                        INSERT INTO user_items (user_id, item_id, access_type)
+                        VALUES ($1, $2, $3)
+                        ON CONFLICT (user_id, item_id) DO NOTHING
+                        """,
+                        order["user_id"],
+                        order["item_id"],
+                        order["payment_method"],
+                    )
+                    await conn.execute(
+                        "UPDATE items SET claims_count = claims_count + $2 WHERE id = $1",
+                        order["item_id"],
+                        qty,
+                    )
+
+                delivered_str = "\n".join(claimed_keys)
+                await conn.execute(
+                    """
+                    UPDATE orders
+                    SET status = 'paid',
+                        external_invoice_id = $2,
+                        delivered_payload = $3,
+                        updated_at = NOW()
+                    WHERE id = $1
+                    """,
+                    order_id,
+                    tx_id,
+                    delivered_str,
+                )
+                order["status"] = "paid"
+                order["external_invoice_id"] = tx_id
+                order["delivered_payload"] = delivered_str
+                return order, claimed_keys
 
     async def attach_receipt_to_order(
         self,

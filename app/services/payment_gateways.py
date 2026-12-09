@@ -1,17 +1,23 @@
+import hashlib
+import hmac
+import json
 import logging
 import math
-import json
+import time
+from decimal import Decimal, InvalidOperation
 from typing import Any
+from urllib.parse import urlencode
+
 import aiohttp
 
 logger = logging.getLogger(__name__)
 
 
+class BinanceGeoBlockError(RuntimeError):
+    """Ошибка HTTP 451 от Binance при запросе с IP США."""
+
+
 def parse_bulk_discounts(raw_json: str) -> list[dict[str, int]]:
-    """
-    Парсит JSON оптовых скидок вида [{"min_qty": 10, "price_cents": 270}, ...]
-    и возвращает отсортированный по min_qty список.
-    """
     try:
         data = json.loads(raw_json or "[]")
         result = []
@@ -31,11 +37,6 @@ def calculate_order_pricing(
     quantity: int,
     settings: dict[str, str],
 ) -> dict[str, int]:
-    """
-    Рассчитывает цену за 1 шт. и итоговую стоимость с учётом оптовых скидок и курсов валют.
-    Возвращает словарь с unit_usd_cents, total_usd_cents, unit_stars, total_stars,
-    unit_rub, total_rub, unit_bonus, total_bonus.
-    """
     qty = max(1, int(quantity))
     try:
         stars_per_usd = max(1, int(settings.get("stars_per_usd", "55") or "55"))
@@ -51,7 +52,6 @@ def calculate_order_pricing(
     base_rub = int(item.get("price_rub") or 0)
     base_bonus = int(item.get("price_bonus_stars") or 0)
 
-    # Применяем оптовую скидку по USD цене (если задана)
     unit_usd_cents = base_usd_cents
     discounts = parse_bulk_discounts(item.get("bulk_discounts_json") or "[]")
     discount_ratio = 1.0
@@ -61,7 +61,6 @@ def calculate_order_pricing(
                 unit_usd_cents = d["price_cents"]
         discount_ratio = unit_usd_cents / base_usd_cents
 
-    # Авто-пересчёт недостающих валют из USD или Stars
     if unit_usd_cents > 0:
         unit_stars = (
             max(1, round(base_stars * discount_ratio))
@@ -92,6 +91,156 @@ def calculate_order_pricing(
         "unit_bonus": base_bonus,
         "total_bonus": base_bonus * qty,
     }
+
+
+def decimal_to_milli(raw: str | int | float) -> int:
+    """Точно конвертирует строку суммы (напр. '3.12500000') в целые тысячные (3125) без ошибок float."""
+    try:
+        dec = Decimal(str(raw).strip())
+        return int((dec * Decimal(1000)).quantize(Decimal("1")))
+    except (InvalidOperation, ValueError):
+        return 0
+
+
+def format_milli_usdt(milli: int) -> str:
+    """3125 -> '3.125'."""
+    return f"{milli / 1000:.3f}"
+
+
+class BinanceClient:
+    """
+    Асинхронный Read-Only клиент официального Binance API:
+    - GET /sapi/v1/pay/transactions (входящие переводы Binance UID / Binance Pay)
+    - GET /sapi/v1/capital/deposit/hisrec (входящие депозиты USDT BEP-20 / TRC-20)
+    """
+
+    BASE_URL = "https://api.binance.com"
+
+    def __init__(self, api_key: str, api_secret: str, proxy: str = ""):
+        self.api_key = api_key.strip()
+        self.api_secret = api_secret.strip()
+        self.proxy = proxy.strip() or None
+
+    def _sign_query(self, params: dict[str, Any]) -> str:
+        clean = {k: v for k, v in params.items() if v is not None}
+        clean["timestamp"] = int(time.time() * 1000)
+        clean["recvWindow"] = 15000
+        qs = urlencode(clean)
+        sig = hmac.new(
+            self.api_secret.encode("utf-8"),
+            qs.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        return f"{qs}&signature={sig}"
+
+    async def _signed_get(self, path: str, params: dict[str, Any] | None = None) -> Any:
+        qs = self._sign_query(params or {})
+        url = f"{self.BASE_URL}{path}?{qs}"
+        headers = {"X-MBX-APIKEY": self.api_key}
+        timeout = aiohttp.ClientTimeout(total=15)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url, headers=headers, proxy=self.proxy) as resp:
+                if resp.status == 451:
+                    raise BinanceGeoBlockError(
+                        "HTTP 451: Сервер находится в регионе США (заблокирован Binance). "
+                        "Перенесите сервис на Render в Frankfurt (EU) или укажите европейский прокси в настройках Binance."
+                    )
+                text = await resp.text()
+                try:
+                    data = json.loads(text)
+                except Exception:
+                    raise RuntimeError(f"Binance HTTP {resp.status}: {text[:200]}")
+
+                if resp.status >= 400:
+                    code = data.get("code") if isinstance(data, dict) else resp.status
+                    msg = data.get("msg") if isinstance(data, dict) else text[:200]
+                    raise RuntimeError(f"Binance API error ({code}): {msg}")
+                return data
+
+    async def test_connection(self) -> dict[str, Any]:
+        """Проверяет доступность api.binance.com, отсутствие геоблока (451) и валидность Read-Only ключа."""
+        timeout = aiohttp.ClientTimeout(total=12)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(
+                f"{self.BASE_URL}/api/v3/time", proxy=self.proxy
+            ) as resp:
+                if resp.status == 451:
+                    raise BinanceGeoBlockError(
+                        "HTTP 451: IP этого сервера заблокирован Binance (регион США). "
+                        "Нужен регион Frankfurt (EU) на Render или европейский прокси."
+                    )
+                if resp.status != 200:
+                    raise RuntimeError(f"Binance /api/v3/time HTTP {resp.status}")
+
+        restrictions = await self._signed_get("/sapi/v1/account/apiRestrictions")
+        return {
+            "enableReading": bool(restrictions.get("enableReading", False)),
+            "enableWithdrawals": bool(restrictions.get("enableWithdrawals", False)),
+            "ipRestrict": bool(restrictions.get("ipRestrict", False)),
+        }
+
+    async def get_pay_incoming_usdt(self, start_time_ms: int) -> list[dict[str, Any]]:
+        """Возвращает входящие переводы USDT через Binance Pay / Binance UID."""
+        res = await self._signed_get(
+            "/sapi/v1/pay/transactions",
+            {"startTime": int(start_time_ms), "limit": 50},
+        )
+        rows = res.get("data", []) if isinstance(res, dict) else []
+        incoming: list[dict[str, Any]] = []
+        for tx in rows:
+            if str(tx.get("currency", "")).upper() != "USDT":
+                continue
+            milli = decimal_to_milli(tx.get("amount", "0"))
+            if milli <= 0:
+                continue  # отрицательные значения — это исходящие переводы
+            tx_id = str(tx.get("transactionId") or tx.get("orderId") or "").strip()
+            if not tx_id:
+                continue
+            incoming.append(
+                {
+                    "tx_id": f"bpay:{tx_id}",
+                    "provider": "binance_uid",
+                    "amount_milli": milli,
+                    "tx_time_ms": int(tx.get("transactionTime") or 0),
+                }
+            )
+        return incoming
+
+    async def get_deposit_usdt(
+        self, network: str, start_time_ms: int
+    ) -> list[dict[str, Any]]:
+        """Возвращает зачисленные депозиты USDT по сети ('BSC' для BEP-20, 'TRX' для TRC-20)."""
+        res = await self._signed_get(
+            "/sapi/v1/capital/deposit/hisrec",
+            {
+                "coin": "USDT",
+                "network": network,
+                "startTime": int(start_time_ms),
+                "limit": 50,
+            },
+        )
+        rows = res if isinstance(res, list) else []
+        deposits: list[dict[str, Any]] = []
+        for tx in rows:
+            # status 1 = Success, 6 = Credited but cannot withdraw (уже зачислено на баланс!)
+            status = int(tx.get("status", -1))
+            if status not in (1, 6):
+                continue
+            milli = decimal_to_milli(tx.get("amount", "0"))
+            if milli <= 0:
+                continue
+            tx_hash = str(tx.get("txId") or tx.get("id") or "").strip()
+            if not tx_hash:
+                continue
+            deposits.append(
+                {
+                    "tx_id": f"bdep:{tx_hash}",
+                    "provider": f"binance_{network.lower()}",
+                    "amount_milli": milli,
+                    "tx_time_ms": int(tx.get("insertTime") or 0),
+                }
+            )
+        return deposits
 
 
 class CryptoBotClient:
@@ -147,7 +296,6 @@ class CryptoBotClient:
         return await self._request("createInvoice", req)
 
     async def get_invoice_status(self, invoice_id: str | int) -> str:
-        """Возвращает 'active' | 'paid' | 'expired' | 'unknown'."""
         res = await self._request("getInvoices", {"invoice_ids": str(invoice_id)})
         items = res.get("items", []) if isinstance(res, dict) else res
         if not items:

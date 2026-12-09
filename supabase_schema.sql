@@ -72,7 +72,11 @@ CREATE TABLE IF NOT EXISTS orders (
     payment_method TEXT NOT NULL,            -- 'stars' | 'cryptobot' | 'balance' | 'bonus' | 'manual' | 'trc20' | 'bep20' | 'binance_uid'
     amount INTEGER NOT NULL,
     currency TEXT NOT NULL,                  -- 'XTR' | 'USD_CENTS' | 'BONUS' | 'RUB'
-    status TEXT NOT NULL DEFAULT 'pending',  -- 'pending' | 'paid' | 'rejected' | 'cancelled'
+    expected_amount_milli BIGINT NOT NULL DEFAULT 0,
+    expires_at TIMESTAMPTZ,
+    invoice_chat_id BIGINT,
+    invoice_message_id BIGINT,
+    status TEXT NOT NULL DEFAULT 'pending',  -- 'pending' | 'paid' | 'rejected' | 'cancelled' | 'expired'
     external_invoice_id TEXT NOT NULL DEFAULT '',
     delivered_payload TEXT NOT NULL DEFAULT '',
     receipt_file_id TEXT NOT NULL DEFAULT '',
@@ -81,6 +85,13 @@ CREATE TABLE IF NOT EXISTS orders (
     reviewed_by BIGINT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS used_payment_txs (
+    tx_id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS item_stock (

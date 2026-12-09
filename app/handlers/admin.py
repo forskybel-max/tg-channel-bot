@@ -33,7 +33,12 @@ from app.keyboards import (
     format_price_badge,
 )
 from app.services.delivery import deliver_item_content
-from app.services.payment_gateways import CryptoBotClient, parse_bulk_discounts
+from app.services.payment_gateways import (
+    BinanceClient,
+    BinanceGeoBlockError,
+    CryptoBotClient,
+    parse_bulk_discounts,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -218,22 +223,68 @@ def setup_admin_router(config: Config, db: Database) -> Router:
 
     async def show_pay_settings_screen(event: Message | CallbackQuery) -> None:
         s = await db.get_all_settings()
+        b_key = "✅ задан" if s.get("binance_api_key") else "❌ нет"
+        b_sec = "✅ задан" if s.get("binance_api_secret") else "❌ нет"
+        b_prx = "✅ задан" if s.get("binance_proxy") else "нет (напрямую)"
         cb_status = "✅ токен задан" if s.get("cryptobot_token") else "❌ нет токена"
         trc_s = f"<code>{html.escape(s['trc20_address'])}</code>" if s.get("trc20_address") else "не задан"
         bep_s = f"<code>{html.escape(s['bep20_address'])}</code>" if s.get("bep20_address") else "не задан"
         uid_s = f"<code>{html.escape(s['binance_uid'])}</code>" if s.get("binance_uid") else "не задан"
-        sbp_s = f"<code>{html.escape(s['payment_requisites'])}</code>" if s.get("payment_requisites") else "не заданы"
 
         text = (
-            "💳 <b>Платёжные системы и реквизиты</b>\n\n"
-            f"• <b>CryptoBot API:</b> {cb_status}\n"
-            f"• <b>USDT TRC20:</b> {trc_s}\n"
-            f"• <b>USDT BEP20:</b> {bep_s}\n"
-            f"• <b>Binance UID:</b> {uid_s}\n"
-            f"• <b>СБП / Карта:</b> {sbp_s}\n\n"
-            f"<i>💡 Чтобы подключить автооплату CryptoBot: откройте @CryptoBot → Crypto Pay → Создать приложение → скопируйте API Token и вставьте через кнопку «🔑 Токен CryptoBot».</i>"
+            "💳 <b>Автоматические платёжные системы</b>\n\n"
+            f"🟡 <b>Binance Auto-Pay (без проверки чеков!):</b>\n"
+            f"• API Key: {b_key} | Secret: {b_sec}\n"
+            f"• Прокси: {b_prx}\n"
+            f"• Binance UID: {uid_s}\n"
+            f"• USDT BEP-20: {bep_s}\n"
+            f"• USDT TRC-20: {trc_s}\n\n"
+            f"💎 <b>CryptoBot API:</b> {cb_status}\n\n"
+            f"<i>💡 Создайте в Binance → Управление API ключ с <b>ЕДИНСТВЕННОЙ</b> галочкой "
+            f"<b>Enable Reading (Только чтение)</b>, вставьте Key + Secret, укажите свой UID/адреса и нажмите «🧪 Проверить подключение Binance»!</i>"
         )
         await render_screen(event, text, build_admin_pay_settings_kb(s))
+
+    @router.callback_query(F.data == "adm:binance_test")
+    async def cb_binance_test(call: CallbackQuery) -> None:
+        s = await db.get_all_settings()
+        key = s.get("binance_api_key", "").strip()
+        sec = s.get("binance_api_secret", "").strip()
+        prx = s.get("binance_proxy", "").strip()
+        if not key or not sec:
+            await call.answer(
+                "Сначала укажите Binance API Key и Binance Secret!", show_alert=True
+            )
+            return
+
+        await call.answer("Проверяю подключение к api.binance.com...")
+        client = BinanceClient(api_key=key, api_secret=sec, proxy=prx)
+        try:
+            info = await client.test_connection()
+            read_ok = "✅" if info.get("enableReading") else "❌"
+            wd_warn = (
+                "\n⚠️ Внимание: включён вывод средств! Для безопасности выключите Enable Withdrawals в Binance."
+                if info.get("enableWithdrawals")
+                else "\n🔒 Безопасно: ключ только для чтения (вывод выключен)."
+            )
+            if call.message:
+                await call.message.answer(
+                    f"✅ <b>Binance API подключен и работает!</b>\n"
+                    f"• Права на чтение (Enable Reading): {read_ok}{wd_warn}",
+                    parse_mode="HTML",
+                )
+        except BinanceGeoBlockError as exc:
+            if call.message:
+                await call.message.answer(
+                    f"🚫 <b>Геоблок Binance (HTTP 451)!</b>\n\n{html.escape(str(exc))}",
+                    parse_mode="HTML",
+                )
+        except Exception as exc:
+            if call.message:
+                await call.message.answer(
+                    f"❌ <b>Ошибка подключения Binance:</b>\n<code>{html.escape(str(exc))}</code>",
+                    parse_mode="HTML",
+                )
 
     @router.callback_query(F.data == "adm:pay_settings")
     async def cb_pay_settings(call: CallbackQuery, state: FSMContext) -> None:
@@ -1413,6 +1464,9 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             "self_repeat_buy_bonus",
         }
         pay_keys = {
+            "binance_api_key",
+            "binance_api_secret",
+            "binance_proxy",
             "cryptobot_token",
             "trc20_address",
             "bep20_address",
@@ -1433,6 +1487,21 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         hints = {
             "channel_id": "📢 Отправьте <code>@username</code> канала, ID <code>-100...</code> или перешлите пост из канала:",
             "channel_url": "🔗 Отправьте ссылку на канал (<code>https://t.me/...</code>):",
+            "binance_api_key": (
+                "🔑 <b>Binance API Key (только Read-Only!)</b>\n\n"
+                "Отправьте ваш API Key из Binance → Управление API (или <code>-</code>, чтобы очистить).\n"
+                "<i>Сообщение автоматически удалится из чата после сохранения для безопасности.</i>"
+            ),
+            "binance_api_secret": (
+                "🔐 <b>Binance Secret Key</b>\n\n"
+                "Отправьте ваш Secret Key от Binance (или <code>-</code>, чтобы очистить).\n"
+                "<i>Сообщение автоматически удалится из чата после сохранения.</i>"
+            ),
+            "binance_proxy": (
+                "🌐 <b>HTTP-прокси для Binance (опционально)</b>\n\n"
+                "Нужен только если ваш сервер в США и Binance отдаёт HTTP 451.\n"
+                "Формат: <code>http://user:pass@ip:port</code> (или <code>-</code>, чтобы работать напрямую):"
+            ),
             "cryptobot_token": "🔑 Отправьте API Token из <code>@CryptoBot → Crypto Pay → Мои приложения</code> (или <code>-</code> чтобы очистить):",
             "trc20_address": "🔺 Отправьте ваш кошелёк <b>USDT TRC-20</b> (или <code>-</code>):",
             "bep20_address": "🟡 Отправьте ваш кошелёк <b>USDT BEP-20</b> (или <code>-</code>):",
@@ -1484,6 +1553,13 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         else:
             raw = (message.text or "").strip()
             val = "" if raw == "-" else raw
+
+        # Удаляем сообщение с секретными ключами из истории чата Telegram
+        if key in ("binance_api_key", "binance_api_secret", "cryptobot_token"):
+            try:
+                await message.delete()
+            except Exception:
+                pass
 
         # Если вставлен токен CryptoBot — сразу проверяем его через getMe!
         if key == "cryptobot_token" and val:

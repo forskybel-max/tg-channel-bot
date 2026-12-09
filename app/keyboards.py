@@ -657,38 +657,43 @@ def build_checkout_kb(
     pricing = calculate_order_pricing(item, quantity, settings)
     rows: list[list[InlineKeyboardButton]] = []
 
-    # 1. Прямые крипто-переводы в один ряд (TRC20 | UID | BEP20 — как на скрине 7/8)
+    # 1. Авто-оплаты Binance (TRC20 | UID | BEP20 — как на скринах 7 и 8, без проверки чеков!)
     crypto_direct_row: list[InlineKeyboardButton] = []
-    if settings.get("enable_trc20") == "1" and settings.get("trc20_address", "").strip():
-        crypto_direct_row.append(
-            _btn(
-                text="TRC20",
-                emoji_key="diamond",
-                fallback_prefix="🔺",
-                use_ce=use_ce,
-                callback_data=f"pay:direct:trc20:{item_id}:{quantity}",
+    has_binance_keys = bool(
+        settings.get("binance_api_key", "").strip()
+        and settings.get("binance_api_secret", "").strip()
+    )
+    if has_binance_keys and pricing["total_usd_cents"] > 0:
+        if settings.get("enable_trc20") == "1" and settings.get("trc20_address", "").strip():
+            crypto_direct_row.append(
+                _btn(
+                    text="TRC20",
+                    emoji_key="diamond",
+                    fallback_prefix="🔺",
+                    use_ce=use_ce,
+                    callback_data=f"pay:direct:trc20:{item_id}:{quantity}",
+                )
             )
-        )
-    if settings.get("enable_binance_uid") == "1" and settings.get("binance_uid", "").strip():
-        crypto_direct_row.append(
-            _btn(
-                text="UID",
-                emoji_key="coin",
-                fallback_prefix="🟡",
-                use_ce=use_ce,
-                callback_data=f"pay:direct:binance_uid:{item_id}:{quantity}",
+        if settings.get("enable_binance_uid") == "1" and settings.get("binance_uid", "").strip():
+            crypto_direct_row.append(
+                _btn(
+                    text="UID",
+                    emoji_key="coin",
+                    fallback_prefix="🟡",
+                    use_ce=use_ce,
+                    callback_data=f"pay:direct:binance_uid:{item_id}:{quantity}",
+                )
             )
-        )
-    if settings.get("enable_bep20") == "1" and settings.get("bep20_address", "").strip():
-        crypto_direct_row.append(
-            _btn(
-                text="BEP20",
-                emoji_key="diamond",
-                fallback_prefix="🟡",
-                use_ce=use_ce,
-                callback_data=f"pay:direct:bep20:{item_id}:{quantity}",
+        if settings.get("enable_bep20") == "1" and settings.get("bep20_address", "").strip():
+            crypto_direct_row.append(
+                _btn(
+                    text="BEP20",
+                    emoji_key="diamond",
+                    fallback_prefix="🟡",
+                    use_ce=use_ce,
+                    callback_data=f"pay:direct:bep20:{item_id}:{quantity}",
+                )
             )
-        )
     if crypto_direct_row:
         rows.append(crypto_direct_row)
 
@@ -985,6 +990,61 @@ def build_admin_pay_settings_kb(settings: dict[str, str]) -> InlineKeyboardMarku
         inline_keyboard=[
             [
                 InlineKeyboardButton(
+                    text="🧪 Проверить подключение Binance",
+                    callback_data="adm:binance_test",
+                    style=ButtonStyle.SUCCESS,
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🔑 Binance API Key",
+                    callback_data="adm:set_edit:binance_api_key",
+                    style=ButtonStyle.PRIMARY,
+                ),
+                InlineKeyboardButton(
+                    text="🔐 Binance Secret",
+                    callback_data="adm:set_edit:binance_api_secret",
+                    style=ButtonStyle.PRIMARY,
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🌐 Прокси Binance (опц.)",
+                    callback_data="adm:set_edit:binance_proxy",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"{uid_on} Binance UID",
+                    callback_data="adm:pay_toggle:enable_binance_uid",
+                ),
+                InlineKeyboardButton(
+                    text="✏️ Указать UID",
+                    callback_data="adm:set_edit:binance_uid",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"{bep_on} USDT BEP-20",
+                    callback_data="adm:pay_toggle:enable_bep20",
+                ),
+                InlineKeyboardButton(
+                    text="✏️ Адрес BEP-20",
+                    callback_data="adm:set_edit:bep20_address",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"{trc_on} USDT TRC-20",
+                    callback_data="adm:pay_toggle:enable_trc20",
+                ),
+                InlineKeyboardButton(
+                    text="✏️ Адрес TRC-20",
+                    callback_data="adm:set_edit:trc20_address",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
                     text=f"{st_on} Telegram Stars",
                     callback_data="adm:pay_toggle:enable_stars",
                 ),
@@ -1005,37 +1065,7 @@ def build_admin_pay_settings_kb(settings: dict[str, str]) -> InlineKeyboardMarku
             ],
             [
                 InlineKeyboardButton(
-                    text=f"{trc_on} USDT TRC20",
-                    callback_data="adm:pay_toggle:enable_trc20",
-                ),
-                InlineKeyboardButton(
-                    text="✏️ Адрес TRC20",
-                    callback_data="adm:set_edit:trc20_address",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    text=f"{bep_on} USDT BEP20",
-                    callback_data="adm:pay_toggle:enable_bep20",
-                ),
-                InlineKeyboardButton(
-                    text="✏️ Адрес BEP20",
-                    callback_data="adm:set_edit:bep20_address",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    text=f"{uid_on} Binance UID",
-                    callback_data="adm:pay_toggle:enable_binance_uid",
-                ),
-                InlineKeyboardButton(
-                    text="✏️ Номер UID",
-                    callback_data="adm:set_edit:binance_uid",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    text=f"{man_on} СБП / Карта (₽)",
+                    text=f"{man_on} СБП / Карта (ручной)",
                     callback_data="adm:pay_toggle:enable_manual_pay",
                 ),
                 InlineKeyboardButton(
@@ -1057,7 +1087,6 @@ def build_admin_pay_settings_kb(settings: dict[str, str]) -> InlineKeyboardMarku
                 InlineKeyboardButton(
                     text="💰 Пополнить баланс юзеру по ID",
                     callback_data="adm:balance_give",
-                    style=ButtonStyle.PRIMARY,
                 )
             ],
             [
