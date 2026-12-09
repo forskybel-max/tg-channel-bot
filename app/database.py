@@ -3,6 +3,7 @@ import secrets
 import ssl
 import string
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlparse
@@ -21,6 +22,7 @@ ALLOWED_ITEM_FIELDS = {
     "file_type",
     "copy_snippet",
     "stock_mode",
+    "subhelp_product",
     "is_paid",
     "price_usd_cents",
     "price_rub",
@@ -147,6 +149,7 @@ class Database:
 
                 ALTER TABLE items
                     ADD COLUMN IF NOT EXISTS stock_mode TEXT NOT NULL DEFAULT 'unlimited',
+                    ADD COLUMN IF NOT EXISTS subhelp_product TEXT NOT NULL DEFAULT '',
                     ADD COLUMN IF NOT EXISTS price_usd_cents INTEGER NOT NULL DEFAULT 0,
                     ADD COLUMN IF NOT EXISTS instruction_text TEXT NOT NULL DEFAULT '',
                     ADD COLUMN IF NOT EXISTS price_bonus_stars INTEGER NOT NULL DEFAULT 0,
@@ -219,6 +222,31 @@ class Database:
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 );
 
+                CREATE TABLE IF NOT EXISTS activation_jobs (
+                    id SERIAL PRIMARY KEY,
+                    job_code TEXT NOT NULL DEFAULT '',
+                    order_id INTEGER REFERENCES orders(id) ON DELETE CASCADE,
+                    user_id BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                    item_id INTEGER REFERENCES items(id) ON DELETE SET NULL,
+                    product TEXT NOT NULL DEFAULT 'gemini',
+                    account_email TEXT NOT NULL DEFAULT '',
+                    encrypted_creds TEXT NOT NULL DEFAULT '',
+                    cdk_code TEXT NOT NULL DEFAULT '',
+                    idempotency_key TEXT NOT NULL UNIQUE,
+                    subhelp_activation_id TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    reason_code TEXT NOT NULL DEFAULT '',
+                    reason_message TEXT NOT NULL DEFAULT '',
+                    retryable BOOLEAN NOT NULL DEFAULT FALSE,
+                    refund_cents INTEGER NOT NULL DEFAULT 0,
+                    refunded BOOLEAN NOT NULL DEFAULT FALSE,
+                    status_chat_id BIGINT,
+                    status_message_id BIGINT,
+                    next_poll_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_users_referred_by ON users(referred_by);
                 CREATE INDEX IF NOT EXISTS idx_items_category_id ON items(category_id);
                 CREATE INDEX IF NOT EXISTS idx_items_paid_active ON items(is_paid, is_active, sort_order);
@@ -231,6 +259,9 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_orders_code ON orders(order_code);
                 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_bonus_tx_user_id ON bonus_transactions(user_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_activation_jobs_poll ON activation_jobs(status, next_poll_at);
+                CREATE INDEX IF NOT EXISTS idx_activation_jobs_order ON activation_jobs(order_id);
+                CREATE INDEX IF NOT EXISTS idx_activation_jobs_user ON activation_jobs(user_id, created_at DESC);
 
                 ALTER TABLE bot_settings ENABLE ROW LEVEL SECURITY;
                 ALTER TABLE users ENABLE ROW LEVEL SECURITY;
@@ -241,6 +272,7 @@ class Database:
                 ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
                 ALTER TABLE used_payment_txs ENABLE ROW LEVEL SECURITY;
                 ALTER TABLE bonus_transactions ENABLE ROW LEVEL SECURITY;
+                ALTER TABLE activation_jobs ENABLE ROW LEVEL SECURITY;
                 """
             )
 
@@ -270,6 +302,8 @@ class Database:
                 "binance_api_secret": "",
                 "binance_proxy": "",
                 "binance_invoice_ttl_min": "30",
+                "subhelp_api_key": "",
+                "subhelp_profile_guide_url": "https://pay.google.com",
                 "enable_manual_pay": "0",
                 "payment_requisites": "",
                 "payment_instructions": (
@@ -538,7 +572,8 @@ class Database:
                     return False, "unavailable", None
 
                 is_keys = item["stock_mode"] == "keys"
-                if not is_keys:
+                is_multi = item["stock_mode"] in ("keys", "subhelp_auto")
+                if not is_multi:
                     already = await conn.fetchval(
                         "SELECT 1 FROM user_items WHERE user_id = $1 AND item_id = $2",
                         user_id,
@@ -665,7 +700,8 @@ class Database:
                     return False, "unavailable", None
 
                 is_keys = item["stock_mode"] == "keys"
-                if not is_keys:
+                is_multi = item["stock_mode"] in ("keys", "subhelp_auto")
+                if not is_multi:
                     qty = 1
 
                 u = await conn.fetchrow(
@@ -1025,7 +1061,7 @@ class Database:
                     [(item_id, line) for line in clean],
                 )
                 await conn.execute(
-                    "UPDATE items SET stock_mode = 'keys' WHERE id = $1",
+                    "UPDATE items SET stock_mode = 'keys' WHERE id = $1 AND stock_mode = 'unlimited'",
                     item_id,
                 )
                 avail = await conn.fetchval(
@@ -1638,3 +1674,405 @@ class Database:
             admin_id,
         )
         return (dict(row), []) if row else (None, [])
+
+    # --- Автоактивации SubHelp API (activation_jobs) ---
+
+    async def claim_next_stock_key(
+        self, item_id: int, user_id: int, order_id: int | None
+    ) -> str | None:
+        """Атомарно забирает 1 неиспользованный CDK-код со склада для автоактивации."""
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    """
+                    SELECT id, payload FROM item_stock
+                    WHERE item_id = $1 AND is_sold = FALSE
+                    ORDER BY id ASC
+                    LIMIT 1
+                    FOR UPDATE SKIP LOCKED
+                    """,
+                    item_id,
+                )
+                if not row:
+                    return None
+                await conn.execute(
+                    """
+                    UPDATE item_stock
+                    SET is_sold = TRUE, sold_to_user_id = $2, order_id = $3, sold_at = NOW()
+                    WHERE id = $1
+                    """,
+                    row["id"],
+                    user_id,
+                    order_id,
+                )
+                return str(row["payload"]).strip()
+
+    async def return_stock_key(self, item_id: int, payload: str) -> None:
+        """Возвращает неиспользованный CDK-код обратно на склад."""
+        clean = (payload or "").strip()
+        if not clean or not item_id:
+            return
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                existing = await conn.fetchval(
+                    """
+                    SELECT id FROM item_stock
+                    WHERE item_id = $1 AND payload = $2
+                    ORDER BY id DESC
+                    LIMIT 1
+                    """,
+                    item_id,
+                    clean,
+                )
+                if existing is not None:
+                    await conn.execute(
+                        """
+                        UPDATE item_stock
+                        SET is_sold = FALSE, sold_to_user_id = NULL, order_id = NULL, sold_at = NULL
+                        WHERE id = $1
+                        """,
+                        existing,
+                    )
+                else:
+                    await conn.execute(
+                        "INSERT INTO item_stock (item_id, payload) VALUES ($1, $2)",
+                        item_id,
+                        clean,
+                    )
+
+    async def create_activation_job(
+        self,
+        *,
+        order_id: int,
+        user_id: int,
+        item_id: int,
+        product: str,
+        account_email: str,
+        encrypted_creds: str,
+        refund_cents: int,
+        cdk_code: str = "",
+        status: str = "queued",
+    ) -> dict[str, Any]:
+        """Создаёт задачу автоактивации с заранее сохранённым Idempotency-Key."""
+        pool = self._require_pool()
+        idem_key = f"subhelp-{uuid.uuid4()}"
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    """
+                    INSERT INTO activation_jobs (
+                        job_code, order_id, user_id, item_id, product,
+                        account_email, encrypted_creds, cdk_code,
+                        idempotency_key, status, refund_cents
+                    )
+                    VALUES ('', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                    RETURNING *
+                    """,
+                    order_id,
+                    user_id,
+                    item_id,
+                    product.strip().lower() or "gemini",
+                    account_email.strip(),
+                    encrypted_creds,
+                    cdk_code.strip(),
+                    idem_key,
+                    status,
+                    max(0, int(refund_cents)),
+                )
+                job_id = int(row["id"])
+                job_code = f"ORD-{1000 + job_id}"
+                updated = await conn.fetchrow(
+                    """
+                    UPDATE activation_jobs
+                    SET job_code = $2
+                    WHERE id = $1
+                    RETURNING *
+                    """,
+                    job_id,
+                    job_code,
+                )
+                return dict(updated)
+
+    async def set_job_status_message(
+        self, job_id: int, chat_id: int, message_id: int
+    ) -> None:
+        pool = self._require_pool()
+        await pool.execute(
+            """
+            UPDATE activation_jobs
+            SET status_chat_id = $2, status_message_id = $3, updated_at = NOW()
+            WHERE id = $1
+            """,
+            job_id,
+            chat_id,
+            message_id,
+        )
+
+    async def attach_cdk_to_job(
+        self, job_id: int, cdk_code: str
+    ) -> dict[str, Any] | None:
+        """Привязывает CDK к ожидающей задаче (queued -> submitting)."""
+        pool = self._require_pool()
+        row = await pool.fetchrow(
+            """
+            UPDATE activation_jobs
+            SET cdk_code = $2, status = 'submitting', updated_at = NOW()
+            WHERE id = $1 AND status = 'queued'
+            RETURNING *
+            """,
+            job_id,
+            cdk_code.strip(),
+        )
+        return dict(row) if row else None
+
+    async def update_activation_job(
+        self,
+        job_id: int,
+        *,
+        status: str | None = None,
+        subhelp_activation_id: str | None = None,
+        reason_code: str | None = None,
+        reason_message: str | None = None,
+        retryable: bool | None = None,
+        next_poll_delay_sec: int | None = None,
+        wipe_creds: bool = False,
+        cdk_code: str | None = None,
+        rotate_idempotency_key: bool = False,
+    ) -> dict[str, Any] | None:
+        sets: list[str] = ["updated_at = NOW()"]
+        params: list[Any] = [job_id]
+        idx = 2
+
+        if status is not None:
+            sets.append(f"status = ${idx}")
+            params.append(status)
+            idx += 1
+        if subhelp_activation_id is not None:
+            sets.append(f"subhelp_activation_id = ${idx}")
+            params.append(subhelp_activation_id)
+            idx += 1
+        if reason_code is not None:
+            sets.append(f"reason_code = ${idx}")
+            params.append(reason_code)
+            idx += 1
+        if reason_message is not None:
+            sets.append(f"reason_message = ${idx}")
+            params.append(reason_message)
+            idx += 1
+        if retryable is not None:
+            sets.append(f"retryable = ${idx}")
+            params.append(bool(retryable))
+            idx += 1
+        if next_poll_delay_sec is not None:
+            delay = max(12, int(next_poll_delay_sec))
+            sets.append(f"next_poll_at = NOW() + make_interval(secs => ${idx})")
+            params.append(delay)
+            idx += 1
+        if wipe_creds:
+            sets.append("encrypted_creds = ''")
+        if cdk_code is not None:
+            sets.append(f"cdk_code = ${idx}")
+            params.append(cdk_code.strip())
+            idx += 1
+        if rotate_idempotency_key:
+            sets.append(f"idempotency_key = ${idx}")
+            params.append(f"subhelp-{uuid.uuid4()}")
+            idx += 1
+
+        pool = self._require_pool()
+        row = await pool.fetchrow(
+            f"UPDATE activation_jobs SET {', '.join(sets)} WHERE id = $1 RETURNING *",
+            *params,
+        )
+        return dict(row) if row else None
+
+    async def get_activation_job(self, job_id: int) -> dict[str, Any] | None:
+        pool = self._require_pool()
+        row = await pool.fetchrow(
+            """
+            SELECT j.*, COALESCE(i.title, 'Автоактивация') AS item_title,
+                   u.username, u.full_name
+            FROM activation_jobs j
+            LEFT JOIN items i ON i.id = j.item_id
+            LEFT JOIN users u ON u.user_id = j.user_id
+            WHERE j.id = $1
+            """,
+            job_id,
+        )
+        return dict(row) if row else None
+
+    async def get_activation_jobs_by_order(self, order_id: int) -> list[dict[str, Any]]:
+        pool = self._require_pool()
+        rows = await pool.fetch(
+            """
+            SELECT j.*, COALESCE(i.title, 'Автоактивация') AS item_title
+            FROM activation_jobs j
+            LEFT JOIN items i ON i.id = j.item_id
+            WHERE j.order_id = $1
+            ORDER BY j.id ASC
+            """,
+            order_id,
+        )
+        return [dict(r) for r in rows]
+
+    async def get_user_activation_jobs(
+        self, user_id: int, limit: int = 15
+    ) -> list[dict[str, Any]]:
+        pool = self._require_pool()
+        rows = await pool.fetch(
+            """
+            SELECT j.*, COALESCE(i.title, 'Автоактивация') AS item_title
+            FROM activation_jobs j
+            LEFT JOIN items i ON i.id = j.item_id
+            WHERE j.user_id = $1
+            ORDER BY j.created_at DESC
+            LIMIT $2
+            """,
+            user_id,
+            limit,
+        )
+        return [dict(r) for r in rows]
+
+    async def get_user_orders_needing_creds(self, user_id: int) -> list[dict[str, Any]]:
+        """Оплаченные заказы на subhelp_auto, для которых пользователь ещё не ввёл все аккаунты."""
+        pool = self._require_pool()
+        rows = await pool.fetch(
+            """
+            SELECT o.*, i.title AS item_title, i.subhelp_product, i.price_usd_cents AS item_price_usd_cents,
+                   COUNT(j.id)::int AS submitted_count
+            FROM orders o
+            JOIN items i ON i.id = o.item_id
+            LEFT JOIN activation_jobs j ON j.order_id = o.id
+            WHERE o.user_id = $1
+              AND o.status = 'paid'
+              AND o.order_type = 'item'
+              AND i.stock_mode = 'subhelp_auto'
+            GROUP BY o.id, i.title, i.subhelp_product, i.price_usd_cents
+            HAVING COUNT(j.id) < o.quantity
+            ORDER BY o.created_at DESC
+            """,
+            user_id,
+        )
+        return [dict(r) for r in rows]
+
+    async def get_pending_activation_jobs_to_poll(
+        self, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        """Возвращает задачи в статусе processing/review, готовые к очередному опросу SubHelp API."""
+        pool = self._require_pool()
+        rows = await pool.fetch(
+            """
+            SELECT j.*, COALESCE(i.title, 'Автоактивация') AS item_title,
+                   u.username, u.full_name
+            FROM activation_jobs j
+            LEFT JOIN items i ON i.id = j.item_id
+            LEFT JOIN users u ON u.user_id = j.user_id
+            WHERE j.status IN ('processing', 'review')
+              AND j.subhelp_activation_id != ''
+              AND j.next_poll_at <= NOW()
+            ORDER BY j.next_poll_at ASC
+            LIMIT $1
+            """,
+            limit,
+        )
+        return [dict(r) for r in rows]
+
+    async def get_queued_activation_jobs(
+        self, item_id: int | None = None, limit: int = 30
+    ) -> list[dict[str, Any]]:
+        """Возвращает задачи в очереди без CDK (для админки или автоподхвата при пополнении склада)."""
+        pool = self._require_pool()
+        if item_id is not None:
+            rows = await pool.fetch(
+                """
+                SELECT j.*, COALESCE(i.title, 'Автоактивация') AS item_title,
+                       u.username, u.full_name
+                FROM activation_jobs j
+                LEFT JOIN items i ON i.id = j.item_id
+                LEFT JOIN users u ON u.user_id = j.user_id
+                WHERE j.status = 'queued' AND j.item_id = $1
+                ORDER BY j.created_at ASC
+                LIMIT $2
+                """,
+                item_id,
+                limit,
+            )
+        else:
+            rows = await pool.fetch(
+                """
+                SELECT j.*, COALESCE(i.title, 'Автоактивация') AS item_title,
+                       u.username, u.full_name
+                FROM activation_jobs j
+                LEFT JOIN items i ON i.id = j.item_id
+                LEFT JOIN users u ON u.user_id = j.user_id
+                WHERE j.status = 'queued'
+                ORDER BY j.created_at ASC
+                LIMIT $1
+                """,
+                limit,
+            )
+        return [dict(r) for r in rows]
+
+    async def count_queued_activation_jobs(self) -> int:
+        pool = self._require_pool()
+        val = await pool.fetchval(
+            "SELECT COUNT(*) FROM activation_jobs WHERE status = 'queued'"
+        )
+        return int(val or 0)
+
+    async def refund_failed_activation_job(
+        self,
+        job_id: int,
+        *,
+        status: str = "failed",
+        reason_code: str | None = None,
+        reason_message: str | None = None,
+    ) -> dict[str, Any] | None:
+        """
+        Атомарно переводит задачу в failed/action_required, затирает секреты и ровно один раз
+        возвращает refund_cents на внутренний баланс пользователя.
+        """
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    """
+                    SELECT * FROM activation_jobs
+                    WHERE id = $1
+                    FOR UPDATE
+                    """,
+                    job_id,
+                )
+                if not row:
+                    return None
+                if row["refunded"]:
+                    return None
+
+                refund_cents = max(0, int(row["refund_cents"] or 0))
+                if refund_cents > 0:
+                    await conn.execute(
+                        "UPDATE users SET balance_cents = balance_cents + $2 WHERE user_id = $1",
+                        int(row["user_id"]),
+                        refund_cents,
+                    )
+
+                updated = await conn.fetchrow(
+                    """
+                    UPDATE activation_jobs
+                    SET status = $2,
+                        reason_code = COALESCE($3, reason_code),
+                        reason_message = COALESCE($4, reason_message),
+                        refunded = TRUE,
+                        encrypted_creds = '',
+                        updated_at = NOW()
+                    WHERE id = $1
+                    RETURNING *
+                    """,
+                    job_id,
+                    status,
+                    reason_code,
+                    reason_message,
+                )
+                return dict(updated) if updated else None

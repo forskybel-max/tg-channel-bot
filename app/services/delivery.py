@@ -3,6 +3,7 @@ import logging
 from typing import Any
 
 from aiogram import Bot
+from aiogram.enums import ButtonStyle
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -123,18 +124,76 @@ async def deliver_item_content(
     bonus_earned: int = 0,
     bonus_spent: int = 0,
     use_ce: bool = True,
+    order_id: int | None = None,
+    quantity: int = 1,
 ) -> None:
     """
     Красивая выдача заказа/материала в стиле SubStore (Скрин 7 низ):
-    поддерживает уникальные ключи со склада, обычные файлы и ссылки.
+    поддерживает уникальные ключи со склада, автоактивацию SubHelp API, обычные файлы и ссылки.
     """
     title = html.escape(item.get("title", "Материал"))
     body = (item.get("content_text") or "").strip()
     file_id = (item.get("file_id") or "").strip()
     file_type = (item.get("file_type") or "").strip()
     keys_list = [k.strip() for k in (delivered_keys or []) if k.strip()]
-
     code_suffix = f" | <code>#{html.escape(order_code)}</code>" if order_code else ""
+
+    # Особый сценарий для автоактивируемых товаров (SubHelp API v1)
+    if item.get("stock_mode") == "subhelp_auto" and order_id:
+        qty = max(1, int(quantity or 1))
+        qty_str = f" ×{qty}" if qty > 1 else ""
+        lines = [
+            f"{ce('check_box', use_ce)} <b>Заказ успешно оплачен!</b>",
+            "",
+            f"⚡ <b>{title}</b>{qty_str}{code_suffix}",
+            "",
+            f"Нажмите кнопку ниже и отправьте данные Google-аккаунта (<b>{qty} шт.</b>) в формате:",
+            "<code>email@gmail.com|password|2FA_SECRET</code>",
+            "",
+            "<i>После отправки сообщение с паролем сразу удаляется из чата, а статус активации обновляется в реальном времени.</i>",
+        ]
+        if bonus_earned > 0:
+            lines.append("")
+            lines.append(
+                f"{ce('star', use_ce)} <b>Бонус за покупку: +{bonus_earned} начислен.</b>"
+            )
+        rows: list[list[InlineKeyboardButton]] = [
+            [
+                _deliv_btn(
+                    text="Ввести данные для активации",
+                    emoji_key="key",
+                    fallback="🔑",
+                    use_ce=use_ce,
+                    callback_data=f"act:enter:{order_id}",
+                    style=ButtonStyle.SUCCESS,
+                )
+            ]
+        ]
+        if (item.get("instruction_text") or "").strip():
+            rows.append(
+                [
+                    _deliv_btn(
+                        text="Инструкция (как получить 2FA)",
+                        emoji_key="folder",
+                        fallback="📁",
+                        use_ce=use_ce,
+                        callback_data=f"item:instr:{item['id']}",
+                    )
+                ]
+            )
+        rows.append(
+            [
+                InlineKeyboardButton(text="💬 Помощь", callback_data="nav:support"),
+                InlineKeyboardButton(text="↩️ Главное меню", callback_data="nav:home"),
+            ]
+        )
+        await _safe_send_html(
+            bot,
+            chat_id,
+            "\n".join(lines),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+        return
 
     if payment_kind == "bonus":
         top_title = f"{ce('check_box', use_ce)} <b>Обмен успешно выполнен!</b>"

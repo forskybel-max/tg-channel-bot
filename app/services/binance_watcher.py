@@ -77,6 +77,8 @@ async def _deliver_completed_binance_order(
                     payment_kind=order.get("payment_method", "binance_uid"),
                     bonus_earned=buyer_bonus,
                     use_ce=use_ce,
+                    order_id=int(order["id"]),
+                    quantity=int(order.get("quantity") or 1),
                 )
             except Exception as exc:
                 logger.warning("Ошибка выдачи Binance-заказа #%s: %s", order["id"], exc)

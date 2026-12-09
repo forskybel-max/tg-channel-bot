@@ -347,6 +347,7 @@ def format_item_card_text(
     desc = (item.get("description") or "").strip()
     instr = (item.get("instruction_text") or "").strip()
     is_keys = item.get("stock_mode") == "keys"
+    is_auto = item.get("stock_mode") == "subhelp_auto"
     stock_cnt = int(item.get("stock_count") or 0)
 
     parts = [f"{icon} <b>{title}</b>"]
@@ -360,7 +361,7 @@ def format_item_card_text(
 
     parts.append("─" * 20)
 
-    if not is_keys and has_access:
+    if not is_keys and not is_auto and has_access:
         parts.append(f"{ce('check_box', use_ce)} <b>Доступ открыт</b>")
     elif not item.get("is_paid") and int(item.get("price_bonus_stars") or 0) <= 0:
         parts.append(f"{ce('free', use_ce)} <b>Доступно бесплатно</b>")
@@ -390,7 +391,7 @@ def format_item_card_text(
         parts.append("\n".join(price_lines))
 
         discounts = parse_bulk_discounts(item.get("bulk_discounts_json") or "[]")
-        if is_keys and discounts:
+        if (is_keys or is_auto) and discounts:
             d_lines = [f"{ce('tag', use_ce)} <b>СКИДКИ ПРИ ОПТОВОЙ ПОКУПКЕ:</b>"]
             for d in discounts:
                 d_lines.append(
@@ -403,6 +404,8 @@ def format_item_card_text(
                 parts.append(f"<b>В наличии: {stock_cnt} шт.</b>")
             else:
                 parts.append(f"{ce('cross', use_ce)} <b>Нет в наличии</b>")
+        elif is_auto:
+            parts.append("⚡ <b>Автоматическая активация · до 20 аккаунтов за заказ</b>")
 
     return "\n\n".join(parts)
 
@@ -951,9 +954,17 @@ def setup_user_router(config: Config, db: Database) -> Router:
         await call.answer()
         settings = await db.get_all_settings()
         use_ce = settings.get("use_custom_emoji", "1") == "1"
-        items = await db.get_user_items(call.from_user.id)
-        orders = await db.get_user_paid_orders(call.from_user.id, limit=15)
-        has_any = bool(items) or any(o.get("delivered_payload") for o in orders)
+        uid = call.from_user.id
+        items = await db.get_user_items(uid)
+        orders = await db.get_user_paid_orders(uid, limit=15)
+        pending_orders = await db.get_user_orders_needing_creds(uid)
+        act_jobs = await db.get_user_activation_jobs(uid, limit=10)
+        has_any = (
+            bool(items)
+            or bool(pending_orders)
+            or bool(act_jobs)
+            or any(o.get("delivered_payload") for o in orders)
+        )
         if not has_any:
             text = (
                 f"{ce('gift', use_ce)} <b>Мои покупки и материалы</b>\n\n"
@@ -963,10 +974,18 @@ def setup_user_router(config: Config, db: Database) -> Router:
         else:
             text = (
                 f"{ce('gift', use_ce)} <b>Мои покупки и материалы</b>\n\n"
-                f"Нажмите на заказ или материал, чтобы открыть его снова {ce('arrow_down', use_ce)}"
+                f"Нажмите на заказ, активацию или материал, чтобы открыть его {ce('arrow_down', use_ce)}"
             )
         await render_screen(
-            call, text, build_my_items_kb(items, orders, use_ce=use_ce)
+            call,
+            text,
+            build_my_items_kb(
+                items,
+                orders,
+                use_ce=use_ce,
+                pending_orders=pending_orders,
+                activation_jobs=act_jobs,
+            ),
         )
 
     @router.callback_query(F.data == "nav:info")

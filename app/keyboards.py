@@ -448,9 +448,49 @@ def build_my_items_kb(
     items: list[dict[str, Any]],
     orders: list[dict[str, Any]],
     use_ce: bool = True,
+    pending_orders: list[dict[str, Any]] | None = None,
+    activation_jobs: list[dict[str, Any]] | None = None,
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
-    # Показываем последние заказы с выданными ключами
+    # 1. Оплаченные заказы на автоактивацию, ждущие ввода данных аккаунта
+    for po in (pending_orders or [])[:10]:
+        rem = max(1, int(po.get("quantity") or 1) - int(po.get("submitted_count") or 0))
+        code = po.get("order_code") or str(po["id"])
+        rows.append(
+            [
+                _btn(
+                    text=f"Ввести данные • #{code} (осталось {rem} шт.)"[:64],
+                    emoji_key="key",
+                    fallback_prefix="🔑",
+                    use_ce=use_ce,
+                    callback_data=f"act:enter:{po['id']}",
+                    style=ButtonStyle.SUCCESS,
+                )
+            ]
+        )
+    # 2. Активные / завершённые автоактивации
+    st_icons = {
+        "queued": "⏳",
+        "submitting": "⌛️",
+        "processing": "⌛️",
+        "review": "🔎",
+        "completed": "✅",
+        "failed": "❌",
+        "action_required": "⚠️",
+    }
+    for job in (activation_jobs or [])[:10]:
+        ic = st_icons.get(str(job.get("status") or ""), "⚡")
+        jcode = job.get("job_code") or f"ORD-{job['id']}"
+        em = job.get("account_email") or job.get("item_title") or ""
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"{ic} {jcode} • {em}"[:64],
+                    callback_data=f"act:view:{job['id']}",
+                )
+            ]
+        )
+    # 3. Последние заказы с выданными ключами
     for o in orders[:10]:
         if o.get("order_type") == "item" and o.get("delivered_payload"):
             code = o.get("order_code") or str(o["id"])
@@ -465,9 +505,9 @@ def build_my_items_kb(
                     )
                 ]
             )
-    # И обычные безлимитные материалы
+    # 4. Обычные безлимитные материалы
     for item in items:
-        if item.get("stock_mode") == "keys":
+        if item.get("stock_mode") in ("keys", "subhelp_auto"):
             continue
         is_paid = bool(item.get("is_paid"))
         rows.append(
@@ -502,6 +542,7 @@ def build_item_card_kb(
     rows: list[list[InlineKeyboardButton]] = []
     item_id = item["id"]
     is_keys = item.get("stock_mode") == "keys"
+    is_auto = item.get("stock_mode") == "subhelp_auto"
     stock_count = int(item.get("stock_count") or 0)
 
     has_money_price = (
@@ -511,7 +552,7 @@ def build_item_card_kb(
     )
     bonus_cost = int(item.get("price_bonus_stars") or 0)
 
-    if not is_keys and has_access:
+    if not is_keys and not is_auto and has_access:
         rows.append(
             [
                 _btn(
@@ -552,6 +593,30 @@ def build_item_card_kb(
                 InlineKeyboardButton(
                     text="⏳ Скоро в продаже",
                     disabled=DisabledButton(),
+                )
+            ]
+        )
+    elif is_auto:
+        # Автоактивация SubHelp API: всегда доступна (до 20 акк. за заказ)
+        auto_presets = [1, 2, 3, 5, 10]
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"{q} акк." if q == 1 else str(q),
+                    callback_data=f"checkout:{item_id}:{q}",
+                    style=ButtonStyle.PRIMARY if q == 1 else None,
+                )
+                for q in auto_presets
+            ]
+        )
+        rows.append(
+            [
+                _btn(
+                    text="Указать другое количество (до 20)",
+                    emoji_key="receipt",
+                    fallback_prefix="📋",
+                    use_ce=use_ce,
+                    callback_data=f"checkout_custom:{item_id}",
                 )
             ]
         )
@@ -775,7 +840,9 @@ def build_checkout_kb(
         )
 
     back_label = (
-        "↩️ Изменить количество" if item.get("stock_mode") == "keys" else "↩️ Назад к товару"
+        "↩️ Изменить количество"
+        if item.get("stock_mode") in ("keys", "subhelp_auto")
+        else "↩️ Назад к товару"
     )
     rows.append([InlineKeyboardButton(text=back_label, callback_data=f"item:view:{item_id}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -908,8 +975,11 @@ def build_order_review_kb(order_id: int, user_id: int) -> InlineKeyboardMarkup:
     )
 
 
-def build_admin_main_kb(pending_orders: int = 0) -> InlineKeyboardMarkup:
+def build_admin_main_kb(
+    pending_orders: int = 0, queued_activations: int = 0
+) -> InlineKeyboardMarkup:
     ord_badge = f" ({pending_orders} 🔥)" if pending_orders > 0 else ""
+    act_badge = f" ({queued_activations} 🔥)" if queued_activations > 0 else ""
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -929,6 +999,13 @@ def build_admin_main_kb(pending_orders: int = 0) -> InlineKeyboardMarkup:
                     text="📁 Категории",
                     callback_data="adm:cats",
                 ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"⚡ SubHelp API{act_badge}",
+                    callback_data="adm:subhelp_menu",
+                    style=ButtonStyle.SUCCESS if queued_activations > 0 else ButtonStyle.PRIMARY,
+                )
             ],
             [
                 InlineKeyboardButton(
@@ -1233,6 +1310,44 @@ def build_admin_ref_settings_kb(settings: dict[str, str]) -> InlineKeyboardMarku
     )
 
 
+def build_admin_subhelp_kb(
+    settings: dict[str, str], queued_count: int = 0
+) -> InlineKeyboardMarkup:
+    q_badge = f" ({queued_count} 🔥)" if queued_count > 0 else " (0)"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🧪 Проверить SubHelp API",
+                    callback_data="adm:subhelp_test",
+                    style=ButtonStyle.SUCCESS,
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🔑 SubHelp API Key",
+                    callback_data="adm:set_edit:subhelp_api_key",
+                    style=ButtonStyle.PRIMARY,
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"⏳ Очередь активаций{q_badge}",
+                    callback_data="adm:act_queue",
+                    style=ButtonStyle.SUCCESS if queued_count > 0 else None,
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📜 Ссылка гайда по профилю",
+                    callback_data="adm:set_edit:subhelp_profile_guide_url",
+                )
+            ],
+            [InlineKeyboardButton(text="⬅️ В админку", callback_data="adm:menu")],
+        ]
+    )
+
+
 def build_admin_item_manage_kb(
     item: dict[str, Any], bot_username: str
 ) -> InlineKeyboardMarkup:
@@ -1244,20 +1359,36 @@ def build_admin_item_manage_kb(
         if item.get("is_paid")
         else "📘 Раздел: Гайды (в Каталог)"
     )
-    is_keys = item.get("stock_mode") == "keys"
+    stock_mode = str(item.get("stock_mode") or "unlimited")
     stock_cnt = int(item.get("stock_count") or 0)
-    mode_label = (
-        f"📦 Режим: Склад ключей ({stock_cnt} шт.)"
-        if is_keys
-        else "♾ Режим: Безлимитный файл/ссылка"
-    )
+    sub_prod = str(item.get("subhelp_product") or "gemini")
+    if stock_mode == "subhelp_auto":
+        mode_label = f"⚡ Режим: SubHelp API ({sub_prod} • {stock_cnt} CDK)"
+    elif stock_mode == "keys":
+        mode_label = f"📦 Режим: Склад ключей ({stock_cnt} шт.)"
+    else:
+        mode_label = "♾ Режим: Безлимитный файл/ссылка"
     usd_str = fmt_usd(int(item.get("price_usd_cents") or 0))
+
+    mode_row: list[InlineKeyboardButton] = [
+        InlineKeyboardButton(
+            text=mode_label,
+            callback_data=f"adm:item_toggle_stock:{item_id}",
+        )
+    ]
+    if stock_mode == "subhelp_auto":
+        mode_row.append(
+            InlineKeyboardButton(
+                text=f"🧩 Продукт: {sub_prod}",
+                callback_data=f"adm:item_subhelp_prod:{item_id}",
+            )
+        )
 
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="📦 Пополнить склад (загрузить ключи)",
+                    text="📦 Пополнить склад CDK / ключей" if stock_mode == "subhelp_auto" else "📦 Пополнить склад (загрузить ключи)",
                     callback_data=f"adm:stock_add:{item_id}",
                     style=ButtonStyle.SUCCESS,
                 )
@@ -1273,12 +1404,7 @@ def build_admin_item_manage_kb(
                     copy_text=CopyTextButton(text=deep_link),
                 ),
             ],
-            [
-                InlineKeyboardButton(
-                    text=mode_label,
-                    callback_data=f"adm:item_toggle_stock:{item_id}",
-                )
-            ],
+            mode_row,
             [
                 InlineKeyboardButton(
                     text="👁 Предпросмотр выдачи",

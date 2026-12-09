@@ -28,6 +28,7 @@ from app.keyboards import (
     build_admin_pay_settings_kb,
     build_admin_ref_settings_kb,
     build_admin_settings_kb,
+    build_admin_subhelp_kb,
     build_cancel_kb,
     build_order_review_kb,
     format_price_badge,
@@ -38,6 +39,12 @@ from app.services.payment_gateways import (
     BinanceGeoBlockError,
     CryptoBotClient,
     parse_bulk_discounts,
+)
+from app.services.subhelp_client import SubHelpClient
+from app.services.subhelp_watcher import (
+    dispatch_queued_jobs_from_stock,
+    handle_terminal_failure,
+    submit_job_to_subhelp,
 )
 
 logger = logging.getLogger(__name__)
@@ -74,6 +81,9 @@ class AdminStates(StatesGroup):
 
     # Ответ в поддержку
     reply_user = State()
+
+    # Вставка CDK-кода для ожидающей активации SubHelp
+    paste_job_cdk = State()
 
 
 def _extract_html(message: Message) -> str:
@@ -142,6 +152,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
 
     async def show_admin_home(event: Message | CallbackQuery) -> None:
         stats = await db.get_stats()
+        queued_act = await db.count_queued_activation_jobs()
         text = (
             "⚙️ <b>Панель управления ботом</b>\n\n"
             f"👥 Пользователей: <b>{stats['total_users']}</b> (за 24ч: +{stats['new_24h']})\n"
@@ -149,12 +160,16 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             f"⭐️ Бонусов на балансах: <b>{stats['total_bonus_circulation']} ⭐️</b>\n"
             f"📘 Гайдов: <b>{stats['free_items']}</b> | 🛒 Товаров: <b>{stats['paid_items']}</b>\n"
             f"💰 Оплаченных заказов: <b>{stats['paid_orders']}</b>\n"
+            f"⚡ Очередь SubHelp API (ждут CDK): <b>{queued_act}</b>\n"
             f"🧾 Чеков на проверке: <b>{stats['pending_orders']}</b>"
         )
         await render_screen(
             event,
             text,
-            build_admin_main_kb(pending_orders=stats["pending_orders"]),
+            build_admin_main_kb(
+                pending_orders=stats["pending_orders"],
+                queued_activations=queued_act,
+            ),
         )
 
     async def show_admin_item(
@@ -174,12 +189,14 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         )
         status_str = "🟢 Опубликован" if item.get("is_active") else "🔴 Скрыт"
         cat_str = html.escape(item.get("category_title") or "Без папки")
-        is_keys = item.get("stock_mode") == "keys"
-        stock_str = (
-            f"📦 Склад ключей ({item.get('stock_count', 0)} шт. в наличии)"
-            if is_keys
-            else "♾ Безлимитный (файл/текст)"
-        )
+        stock_mode = str(item.get("stock_mode") or "unlimited")
+        if stock_mode == "subhelp_auto":
+            sub_prod = html.escape(str(item.get("subhelp_product") or "gemini"))
+            stock_str = f"⚡ SubHelp API ({sub_prod} • {item.get('stock_count', 0)} CDK на складе)"
+        elif stock_mode == "keys":
+            stock_str = f"📦 Склад ключей ({item.get('stock_count', 0)} шт. в наличии)"
+        else:
+            stock_str = "♾ Безлимитный (файл/текст)"
         discounts = parse_bulk_discounts(item.get("bulk_discounts_json") or "[]")
         disc_str = (
             ", ".join(f"{d['min_qty']}+→{fmt_usd(d['price_cents'])}" for d in discounts)
@@ -724,6 +741,13 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         item = await db.get_item(item_id)
         settings = await db.get_all_settings()
 
+        auto_started_note = ""
+        if item and item.get("stock_mode") == "subhelp_auto":
+            started = await dispatch_queued_jobs_from_stock(bot, db, config, item_id)
+            if started > 0:
+                total = await db.get_stock_count(item_id)
+                auto_started_note = f"\n⚡ <b>Автоматически запущено из очереди: {started} шт.!</b>"
+
         preview = _build_restock_message(item, added, settings)
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
@@ -750,7 +774,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             ]
         )
         await message.answer(
-            f"✅ <b>На склад добавлено {added} шт.!</b> Всего в наличии: <b>{total} шт.</b>\n\n"
+            f"✅ <b>На склад добавлено {added} шт.!</b> Всего в наличии: <b>{total} шт.</b>{auto_started_note}\n\n"
             f"👁 <b>Предпросмотр уведомления о пополнении:</b>\n{'─' * 20}\n{preview}",
             parse_mode="HTML",
             reply_markup=kb,
@@ -884,9 +908,31 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         item = await db.get_item(item_id)
         if not item:
             return
-        new_mode = "unlimited" if item.get("stock_mode") == "keys" else "keys"
+        cur = str(item.get("stock_mode") or "unlimited")
+        cycle = {"unlimited": "keys", "keys": "subhelp_auto", "subhelp_auto": "unlimited"}
+        new_mode = cycle.get(cur, "unlimited")
         await db.update_item_field(item_id, "stock_mode", new_mode)
-        await call.answer("Режим склада переключен!")
+        if new_mode == "subhelp_auto" and not (item.get("subhelp_product") or "").strip():
+            await db.update_item_field(item_id, "subhelp_product", "gemini")
+        labels = {
+            "unlimited": "♾ Безлимитный",
+            "keys": "📦 Склад ключей",
+            "subhelp_auto": "⚡ Автоактивация SubHelp API",
+        }
+        await call.answer(f"Режим: {labels[new_mode]}")
+        await show_admin_item(call, bot, item_id)
+
+    @router.callback_query(F.data.startswith("adm:item_subhelp_prod:"))
+    async def cb_item_subhelp_prod(call: CallbackQuery, bot: Bot) -> None:
+        item_id = int((call.data or "").split(":")[-1])
+        item = await db.get_item(item_id)
+        if not item:
+            return
+        prods = ["gemini", "chatgpt", "claude", "perplexity", "duolingo"]
+        cur = str(item.get("subhelp_product") or "gemini").lower()
+        nxt = prods[(prods.index(cur) + 1) % len(prods)] if cur in prods else "gemini"
+        await db.update_item_field(item_id, "subhelp_product", nxt)
+        await call.answer(f"Продукт SubHelp: {nxt}")
         await show_admin_item(call, bot, item_id)
 
     @router.callback_query(F.data.startswith("adm:item_test:"))
@@ -1387,6 +1433,8 @@ def setup_admin_router(config: Config, db: Database) -> Router:
                     payment_kind=resolved.get("payment_method", "manual"),
                     bonus_earned=buyer_bonus,
                     use_ce=use_ce,
+                    order_id=order_id,
+                    quantity=int(resolved.get("quantity") or 1),
                 )
             except Exception as exc:
                 logger.warning("Ошибка выдачи заказа #%s: %s", order_id, exc)
@@ -1475,16 +1523,40 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             "stars_per_usd",
             "rub_per_usd",
         }
+        subhelp_keys = {
+            "subhelp_api_key",
+            "subhelp_profile_guide_url",
+        }
         dest = (
-            "ref" if key in ref_keys else ("pay" if key in pay_keys else "settings")
+            "ref"
+            if key in ref_keys
+            else (
+                "pay"
+                if key in pay_keys
+                else ("subhelp" if key in subhelp_keys else "settings")
+            )
         )
         cancel_cb = (
             "adm:ref_settings"
             if dest == "ref"
-            else ("adm:pay_settings" if dest == "pay" else "adm:settings")
+            else (
+                "adm:pay_settings"
+                if dest == "pay"
+                else ("adm:subhelp_menu" if dest == "subhelp" else "adm:settings")
+            )
         )
 
         hints = {
+            "subhelp_api_key": (
+                "🔑 <b>SubHelp Customer API Key</b>\n\n"
+                "Отправьте ваш персональный Bearer-ключ от <code>subhelp.pro/api</code> "
+                "(или <code>-</code>, чтобы очистить).\n"
+                "<i>Сообщение автоматически удалится из чата после сохранения.</i>"
+            ),
+            "subhelp_profile_guide_url": (
+                "📜 <b>Ссылка для кнопки «Как удалить профиль»</b>\n\n"
+                "Отправьте ссылку на инструкцию (например <code>https://pay.google.com</code> или ваш пост в Telegraph/Telegram):"
+            ),
             "channel_id": "📢 Отправьте <code>@username</code> канала, ID <code>-100...</code> или перешлите пост из канала:",
             "channel_url": "🔗 Отправьте ссылку на канал (<code>https://t.me/...</code>):",
             "binance_api_key": (
@@ -1555,7 +1627,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             val = "" if raw == "-" else raw
 
         # Удаляем сообщение с секретными ключами из истории чата Telegram
-        if key in ("binance_api_key", "binance_api_secret", "cryptobot_token"):
+        if key in ("binance_api_key", "binance_api_secret", "cryptobot_token", "subhelp_api_key"):
             try:
                 await message.delete()
             except Exception:
@@ -1582,6 +1654,8 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             await show_ref_settings_screen(message)
         elif dest == "pay":
             await show_pay_settings_screen(message)
+        elif dest == "subhelp":
+            await show_subhelp_screen(message)
         else:
             await show_settings_screen(message)
 
@@ -1751,5 +1825,236 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             await message.answer("✅ Ответ доставлен!")
         except Exception as exc:
             await message.answer(f"⚠️ Не удалось доставить: {exc}")
+
+    # ==========================================
+    # SUBHELP API v1 (АВТОАКТИВАЦИИ И ОЧЕРЕДЬ CDK)
+    # ==========================================
+
+    async def show_subhelp_screen(event: Message | CallbackQuery) -> None:
+        s = await db.get_all_settings()
+        has_key = bool(s.get("subhelp_api_key", "").strip())
+        guide_url = s.get("subhelp_profile_guide_url", "https://pay.google.com").strip()
+        queued = await db.count_queued_activation_jobs()
+
+        text = (
+            "⚡ <b>SubHelp Customer API v1 (Автоактивации)</b>\n\n"
+            f"• <b>API Key:</b> {'✅ задан' if has_key else '❌ не задан'}\n"
+            f"• <b>Очередь без CDK:</b> <b>{queued}</b>\n"
+            f"• <b>Гайд по профилю:</b> <code>{html.escape(guide_url or 'не задан')}</code>\n\n"
+            "<i>💡 Как работать:\n"
+            "1. Вставь персональный Bearer-ключ от subhelp.pro/api и нажми «🧪 Проверить SubHelp API».\n"
+            "2. В «📚 Товары и склад» открой черновик «Google AI Pro · 3 мес. (авто)», добавь обложку и опубликуй.\n"
+            "3. Если загрузишь CDK-коды на склад — бот активирует заказы 100% сам; если склад пуст — заказы попадут в «⏳ Очередь активаций» и прилетит алерт с кнопкой вставки 1 кода.</i>"
+        )
+        await render_screen(event, text, build_admin_subhelp_kb(s, queued_count=queued))
+
+    @router.callback_query(F.data == "adm:subhelp_menu")
+    async def cb_subhelp_menu(call: CallbackQuery, state: FSMContext) -> None:
+        await state.clear()
+        await call.answer()
+        await show_subhelp_screen(call)
+
+    @router.callback_query(F.data == "adm:subhelp_test")
+    async def cb_subhelp_test(call: CallbackQuery) -> None:
+        api_key = (await db.get_setting("subhelp_api_key")).strip()
+        if not api_key:
+            await call.answer("Сначала укажите SubHelp API Key!", show_alert=True)
+            return
+        await call.answer("Проверяю SubHelp API...")
+        client = SubHelpClient(api_key)
+        res = await client.get_products()
+        if res.get("ok") and res.get("data"):
+            prods_raw = res["data"].get("products") if isinstance(res["data"], dict) else []
+            names: list[str] = []
+            if isinstance(prods_raw, list):
+                for p in prods_raw:
+                    if isinstance(p, dict):
+                        names.append(str(p.get("product") or p.get("id") or p))
+                    else:
+                        names.append(str(p))
+            prod_str = ", ".join(f"<code>{html.escape(n)}</code>" for n in names) or "—"
+            msg = (
+                "✅ <b>SubHelp API успешно подключён!</b>\n\n"
+                f"Разрешённые продукты: {prod_str}\n"
+                f"Request ID: <code>{html.escape(res.get('request_id') or '—')}</code>"
+            )
+        else:
+            err = res.get("error") or {}
+            msg = (
+                "❌ <b>Ошибка проверки SubHelp API</b>\n\n"
+                f"HTTP: <code>{res.get('http_status')}</code>\n"
+                f"Код: <code>{html.escape(str(err.get('code') or 'unknown'))}</code>\n"
+                f"Сообщение: {html.escape(str(err.get('message') or '—')[:300])}"
+            )
+        if call.message:
+            await call.message.answer(msg, parse_mode="HTML")
+
+    @router.callback_query(F.data == "adm:act_queue")
+    async def cb_act_queue(call: CallbackQuery, state: FSMContext) -> None:
+        await state.clear()
+        await call.answer()
+        queued = await db.get_queued_activation_jobs(limit=20)
+        if not queued:
+            await render_screen(
+                call,
+                "⏳ <b>Очередь активаций пуста!</b>\n\nВсе оплаченные заказы уже отправлены в работу или выполнены.",
+                InlineKeyboardMarkup(
+                    inline_keyboard=[[InlineKeyboardButton(text="⬅️ К SubHelp API", callback_data="adm:subhelp_menu")]]
+                ),
+            )
+            return
+
+        rows: list[list[InlineKeyboardButton]] = []
+        lines = [f"⏳ <b>Ожидают CDK-код ({len(queued)}):</b>\n"]
+        for j in queued:
+            jid = int(j["id"])
+            jcode = html.escape(str(j.get("job_code") or f"ORD-{jid}"))
+            em = html.escape(str(j.get("account_email") or "—"))
+            amt = fmt_usd(int(j.get("refund_cents") or 500))
+            lines.append(f"• <code>{jcode}</code> — <code>{em}</code> ({amt})")
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"🔑 CDK → {jcode} ({j.get('account_email', '')[:20]})",
+                        callback_data=f"adm:act_cdk:{jid}",
+                        style=ButtonStyle.SUCCESS,
+                    ),
+                    InlineKeyboardButton(
+                        text="↩️ Возврат",
+                        callback_data=f"adm:act_refund_ask:{jid}",
+                        style=ButtonStyle.DANGER,
+                    ),
+                ]
+            )
+        rows.append([InlineKeyboardButton(text="⬅️ К SubHelp API", callback_data="adm:subhelp_menu")])
+        await render_screen(
+            call,
+            "\n".join(lines),
+            InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+
+    @router.callback_query(F.data.startswith("adm:act_cdk:"))
+    async def cb_act_cdk_start(call: CallbackQuery, state: FSMContext) -> None:
+        raw_id = (call.data or "").split(":")[-1]
+        if not raw_id.isdigit():
+            await call.answer()
+            return
+        job_id = int(raw_id)
+        job = await db.get_activation_job(job_id)
+        if not job or job.get("status") != "queued":
+            await call.answer("Эта заявка уже не в очереди!", show_alert=True)
+            return
+        await call.answer()
+        await state.set_state(AdminStates.paste_job_cdk)
+        await state.update_data(paste_cdk_job_id=job_id)
+        await render_screen(
+            call,
+            f"🔑 <b>Вставка CDK-кода для <code>{html.escape(job['job_code'])}</code></b>\n\n"
+            f"Товар: <b>{html.escape(job.get('item_title') or 'Google AI Pro')}</b>\n"
+            f"Аккаунт: <code>{html.escape(job['account_email'])}</code>\n\n"
+            "Отправьте купленный CDK-код из <code>@substore_ai</code> (например <code>SSOP-...</code> или <code>G3M-...</code>):",
+            build_cancel_kb("adm:act_queue"),
+        )
+
+    @router.message(AdminStates.paste_job_cdk)
+    async def process_paste_job_cdk(
+        message: Message, state: FSMContext, bot: Bot
+    ) -> None:
+        cdk = (message.text or "").strip()
+        try:
+            await message.delete()
+        except Exception:
+            pass
+        if not cdk or len(cdk) < 6:
+            await message.answer("❌ Код слишком короткий. Отправьте корректный CDK-код:")
+            return
+        data = await state.get_data()
+        job_id = int(data.get("paste_cdk_job_id") or 0)
+        await state.clear()
+
+        attached = await db.attach_cdk_to_job(job_id, cdk)
+        if not attached:
+            await message.answer("⚠️ Заявка уже не в очереди (возможно, уже запущена).")
+            return
+
+        status_msg = await message.answer(
+            f"⏳ Запускаю SubHelp API для <code>{html.escape(attached['job_code'])}</code>...",
+            parse_mode="HTML",
+        )
+        ok, st = await submit_job_to_subhelp(bot, db, config, job_id)
+        if ok:
+            await status_msg.edit_text(
+                f"✅ Заявка <code>{html.escape(attached['job_code'])}</code> принята SubHelp API (статус: <b>{html.escape(st)}</b>)!\n"
+                "Дальше бот отслеживает её автоматически.",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[[InlineKeyboardButton(text="⏳ К очереди", callback_data="adm:act_queue")]]
+                ),
+            )
+        else:
+            await status_msg.edit_text(
+                f"⚠️ Запуск <code>{html.escape(attached['job_code'])}</code> вернул: <code>{html.escape(st)}</code>.",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[[InlineKeyboardButton(text="⏳ К очереди", callback_data="adm:act_queue")]]
+                ),
+            )
+
+    @router.callback_query(F.data.startswith("adm:act_refund_ask:"))
+    async def cb_act_refund_ask(call: CallbackQuery) -> None:
+        raw_id = (call.data or "").split(":")[-1]
+        if not raw_id.isdigit():
+            await call.answer()
+            return
+        job_id = int(raw_id)
+        job = await db.get_activation_job(job_id)
+        if not job or job.get("refunded"):
+            await call.answer("Заявка уже закрыта или возврат выполнен", show_alert=True)
+            return
+        await call.answer()
+        amt = fmt_usd(int(job.get("refund_cents") or 500))
+        await render_screen(
+            call,
+            f"⚠️ <b>Отменить <code>{html.escape(job['job_code'])}</code> и вернуть {amt} на баланс пользователя?</b>\n\n"
+            f"Аккаунт: <code>{html.escape(job['account_email'])}</code>",
+            InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text=f"✅ Да, вернуть {amt}",
+                            callback_data=f"adm:act_refund_ok:{job_id}",
+                            style=ButtonStyle.DANGER,
+                        ),
+                        InlineKeyboardButton(
+                            text="✖️ Отмена",
+                            callback_data="adm:act_queue",
+                        ),
+                    ]
+                ]
+            ),
+        )
+
+    @router.callback_query(F.data.startswith("adm:act_refund_ok:"))
+    async def cb_act_refund_ok(call: CallbackQuery, bot: Bot) -> None:
+        raw_id = (call.data or "").split(":")[-1]
+        if not raw_id.isdigit():
+            await call.answer()
+            return
+        job_id = int(raw_id)
+        job = await db.get_activation_job(job_id)
+        if not job or job.get("refunded"):
+            await call.answer("Возврат уже выполнен ранее", show_alert=True)
+            return
+        await call.answer("Возвращаю средства на баланс...")
+        await handle_terminal_failure(
+            bot,
+            db,
+            config,
+            job,
+            status="failed",
+            reason_code="temporarily_unavailable",
+            reason_message="Refunded by admin",
+        )
+        await show_subhelp_screen(call)
 
     return router
