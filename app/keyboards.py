@@ -598,15 +598,26 @@ def build_item_card_kb(
         )
     elif is_auto:
         # Автоактивация SubHelp API: всегда доступна (до 20 акк. за заказ)
-        auto_presets = [1, 2, 3, 5, 10]
+        rows.append(
+            [
+                _btn(
+                    text="Купить (1 акк.)",
+                    emoji_key="cart",
+                    fallback_prefix="🛒",
+                    use_ce=use_ce,
+                    callback_data=f"checkout:{item_id}:1",
+                    style=ButtonStyle.SUCCESS,
+                )
+            ]
+        )
+        auto_bulk_presets = [2, 3, 5, 10]
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"{q} акк." if q == 1 else str(q),
+                    text=f"{q} акк.",
                     callback_data=f"checkout:{item_id}:{q}",
-                    style=ButtonStyle.PRIMARY if q == 1 else None,
                 )
-                for q in auto_presets
+                for q in auto_bulk_presets
             ]
         )
         rows.append(
