@@ -33,7 +33,7 @@ from app.keyboards import (
     build_order_review_kb,
     format_price_badge,
 )
-from app.services.delivery import deliver_item_content
+from app.services.delivery import deliver_item_content, notify_admins_manual_order
 from app.services.payment_gateways import (
     BinanceClient,
     BinanceGeoBlockError,
@@ -84,6 +84,9 @@ class AdminStates(StatesGroup):
 
     # Вставка CDK-кода для ожидающей активации SubHelp
     paste_job_cdk = State()
+
+    # Ручная выдача товара под заказ (manual_order)
+    deliver_manual_order = State()
 
 
 def _extract_html(message: Message) -> str:
@@ -153,6 +156,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
     async def show_admin_home(event: Message | CallbackQuery) -> None:
         stats = await db.get_stats()
         queued_act = await db.count_queued_activation_jobs()
+        pending_manual = await db.count_manual_fulfill_orders()
         text = (
             "⚙️ <b>Панель управления ботом</b>\n\n"
             f"👥 Пользователей: <b>{stats['total_users']}</b> (за 24ч: +{stats['new_24h']})\n"
@@ -160,6 +164,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             f"⭐️ Бонусов на балансах: <b>{stats['total_bonus_circulation']} ⭐️</b>\n"
             f"📘 Гайдов: <b>{stats['free_items']}</b> | 🛒 Товаров: <b>{stats['paid_items']}</b>\n"
             f"💰 Оплаченных заказов: <b>{stats['paid_orders']}</b>\n"
+            f"📩 К ручной выдаче (под заказ): <b>{pending_manual}</b>\n"
             f"⚡ Очередь SubHelp API (ждут CDK): <b>{queued_act}</b>\n"
             f"🧾 Чеков на проверке: <b>{stats['pending_orders']}</b>"
         )
@@ -169,6 +174,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             build_admin_main_kb(
                 pending_orders=stats["pending_orders"],
                 queued_activations=queued_act,
+                pending_manual_orders=pending_manual,
             ),
         )
 
@@ -193,6 +199,8 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         if stock_mode == "subhelp_auto":
             sub_prod = html.escape(str(item.get("subhelp_product") or "gemini"))
             stock_str = f"⚡ SubHelp API ({sub_prod} • {item.get('stock_count', 0)} CDK на складе)"
+        elif stock_mode == "manual_order":
+            stock_str = "✋ Под заказ (ручная выдача после оплаты)"
         elif stock_mode == "keys":
             stock_str = f"📦 Склад ключей ({item.get('stock_count', 0)} шт. в наличии)"
         else:
@@ -512,7 +520,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             stock_tag = (
                 f" [📦{it['stock_count']}]"
                 if it.get("stock_mode") == "keys"
-                else ""
+                else (" [✋]" if it.get("stock_mode") == "manual_order" else "")
             )
             rows.append(
                 [
@@ -544,6 +552,13 @@ def setup_admin_router(config: Config, db: Database) -> Router:
                 ],
                 [
                     InlineKeyboardButton(
+                        text="🛒 В «Каталог» — Под заказ (ручная выдача)",
+                        callback_data="adm:new_type:manual_order",
+                        style=ButtonStyle.SUCCESS,
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
                         text="🛒 В «Каталог» — Штучный товар (ключи/аккаунты)",
                         callback_data="adm:new_type:keys",
                         style=ButtonStyle.PRIMARY,
@@ -570,14 +585,18 @@ def setup_admin_router(config: Config, db: Database) -> Router:
     @router.callback_query(F.data.startswith("adm:new_type:"))
     async def cb_new_type(call: CallbackQuery, state: FSMContext) -> None:
         kind = (call.data or "").split(":")[-1]
-        is_paid = kind in ("paid", "keys")
-        stock_mode = "keys" if kind == "keys" else "unlimited"
+        is_paid = kind in ("paid", "keys", "manual_order")
+        stock_mode = (
+            "keys"
+            if kind == "keys"
+            else ("manual_order" if kind == "manual_order" else "unlimited")
+        )
         await call.answer()
         await state.set_state(AdminStates.new_title)
         await state.update_data(is_paid=is_paid, stock_mode=stock_mode)
         await render_screen(
             call,
-            "✏️ <b>Шаг 1 из 3 — Название</b>\n\nВведите название (например: <code>[CDK] Google AI PRO - 3 месяца</code>):",
+            "✏️ <b>Шаг 1 из 3 — Название</b>\n\nВведите название (например: <code>Google AI Plus — 12 месяцев</code>):",
             build_cancel_kb("adm:menu"),
         )
 
@@ -602,6 +621,20 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         desc = "" if raw == "-" else raw
         await state.update_data(description=desc)
         data = await state.get_data()
+
+        if data.get("stock_mode") == "manual_order":
+            await state.update_data(initial_keys=[], content_text="", file_id="", file_type="")
+            await state.set_state(AdminStates.new_prices)
+            await message.answer(
+                "💲 <b>Шаг 3 из 3 — Цена товара (под заказ)</b>\n\n"
+                "Отправьте цену в <b>USD</b> (Stars и ₽ пересчитаются автоматически по курсу!) и опционально цену в <b>бонусах</b>:\n"
+                "• <code>12</code> → <b>$12</b> (авто-расчёт Stars и ₽)\n"
+                "• <code>12 600</code> → <b>$12</b> ИЛИ <b>600 бонусных звёзд</b>\n"
+                "• <code>0 25</code> → товар ТОЛЬКО за <b>25 бонусных звёзд</b>",
+                parse_mode="HTML",
+                reply_markup=build_cancel_kb("adm:menu"),
+            )
+            return
 
         if data.get("stock_mode") == "keys":
             await state.set_state(AdminStates.new_content)
@@ -636,6 +669,20 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         message: Message, state: FSMContext, bot: Bot
     ) -> None:
         data = await state.get_data()
+        if data.get("stock_mode") == "manual_order":
+            await state.update_data(initial_keys=[], content_text="", file_id="", file_type="")
+            await state.set_state(AdminStates.new_prices)
+            await message.answer(
+                "💲 <b>Шаг 3 из 3 — Цена товара (под заказ)</b>\n\n"
+                "Отправьте цену в <b>USD</b> (Stars и ₽ пересчитаются автоматически по курсу!) и опционально цену в <b>бонусах</b>:\n"
+                "• <code>12</code> → <b>$12</b> (авто-расчёт Stars и ₽)\n"
+                "• <code>12 600</code> → <b>$12</b> ИЛИ <b>600 бонусных звёзд</b>\n"
+                "• <code>0 25</code> → товар ТОЛЬКО за <b>25 бонусных звёзд</b>",
+                parse_mode="HTML",
+                reply_markup=build_cancel_kb("adm:menu"),
+            )
+            return
+
         if data.get("stock_mode") == "keys":
             raw_txt = (message.text or "").strip()
             lines = [] if raw_txt == "-" else await _extract_stock_lines(message, bot)
@@ -909,7 +956,12 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         if not item:
             return
         cur = str(item.get("stock_mode") or "unlimited")
-        cycle = {"unlimited": "keys", "keys": "subhelp_auto", "subhelp_auto": "unlimited"}
+        cycle = {
+            "unlimited": "keys",
+            "keys": "manual_order",
+            "manual_order": "subhelp_auto",
+            "subhelp_auto": "unlimited",
+        }
         new_mode = cycle.get(cur, "unlimited")
         await db.update_item_field(item_id, "stock_mode", new_mode)
         if new_mode == "subhelp_auto" and not (item.get("subhelp_product") or "").strip():
@@ -917,6 +969,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         labels = {
             "unlimited": "♾ Безлимитный",
             "keys": "📦 Склад ключей",
+            "manual_order": "✋ Под заказ (ручная выдача)",
             "subhelp_auto": "⚡ Автоактивация SubHelp API",
         }
         await call.answer(f"Режим: {labels[new_mode]}")
@@ -1438,6 +1491,27 @@ def setup_admin_router(config: Config, db: Database) -> Router:
                 )
             except Exception as exc:
                 logger.warning("Ошибка выдачи заказа #%s: %s", order_id, exc)
+
+            if item.get("stock_mode") == "manual_order":
+                buyer_u = await db.get_user(int(resolved["user_id"]))
+                amt_s = (
+                    fmt_usd(int(resolved["amount"]))
+                    if resolved.get("currency") == "USD_CENTS"
+                    else f"{resolved.get('amount')} {resolved.get('currency', '')}"
+                )
+                await notify_admins_manual_order(
+                    bot,
+                    config.admin_ids,
+                    order_id=order_id,
+                    order_code=resolved.get("order_code") or str(order_id),
+                    item_title=item["title"],
+                    quantity=int(resolved.get("quantity") or 1),
+                    payment_label=str(resolved.get("payment_method", "manual")).upper(),
+                    amount_str=amt_s,
+                    buyer_id=int(resolved["user_id"]),
+                    buyer_name=(buyer_u.get("full_name") or str(resolved["user_id"])) if buyer_u else str(resolved["user_id"]),
+                    buyer_username=(buyer_u.get("username") or "") if buyer_u else "",
+                )
 
     @router.callback_query(F.data.startswith("adm:ord_no:"))
     async def cb_order_reject(call: CallbackQuery, bot: Bot) -> None:
@@ -2056,5 +2130,261 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             reason_message="Refunded by admin",
         )
         await show_subhelp_screen(call)
+
+    # ==========================================
+    # РУЧНАЯ ВЫДАЧА ЗАКАЗОВ (ПОД ЗАКАЗ — manual_order)
+    # ==========================================
+
+    async def show_manual_orders_queue(event: Message | CallbackQuery) -> None:
+        orders = await db.get_manual_fulfill_orders(limit=25)
+        if not orders:
+            await render_screen(
+                event,
+                "📩 <b>Очередь ручной выдачи пуста!</b>\n\nВсе оплаченные заказы уже выданы покупателям. ✅",
+                InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [InlineKeyboardButton(text="🔄 Обновить", callback_data="adm:mord_queue")],
+                        [InlineKeyboardButton(text="⬅️ В админку", callback_data="adm:menu")],
+                    ]
+                ),
+            )
+            return
+
+        rows: list[list[InlineKeyboardButton]] = []
+        lines = [f"📩 <b>Ожидают ручной выдачи ({len(orders)}):</b>\n"]
+        for o in orders:
+            oid = int(o["id"])
+            code = html.escape(str(o.get("order_code") or oid))
+            title = html.escape(str(o.get("item_title") or "Товар"))
+            qty = max(1, int(o.get("quantity") or 1))
+            uname = f"@{o['username']}" if o.get("username") else f"ID {o['user_id']}"
+            amt_s = (
+                fmt_usd(int(o["amount"]))
+                if o.get("currency") == "USD_CENTS"
+                else f"{o.get('amount')} {o.get('currency', '')}"
+            )
+            lines.append(f"• <code>#{code}</code> — <b>{title}</b> (×{qty}, {amt_s}) · {html.escape(uname)}")
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"📩 Выдать #{code} ({str(o.get('item_title') or '')[:18]})",
+                        callback_data=f"adm:mord_deliver:{oid}",
+                        style=ButtonStyle.SUCCESS,
+                    ),
+                    InlineKeyboardButton(
+                        text="↩️ Возврат",
+                        callback_data=f"adm:mord_refund_ask:{oid}",
+                        style=ButtonStyle.DANGER,
+                    ),
+                ]
+            )
+        rows.append(
+            [
+                InlineKeyboardButton(text="🔄 Обновить", callback_data="adm:mord_queue"),
+                InlineKeyboardButton(text="⬅️ В админку", callback_data="adm:menu"),
+            ]
+        )
+        await render_screen(
+            event,
+            "\n".join(lines),
+            InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+
+    @router.callback_query(F.data == "adm:mord_queue")
+    async def cb_mord_queue(call: CallbackQuery, state: FSMContext) -> None:
+        await state.clear()
+        await call.answer()
+        await show_manual_orders_queue(call)
+
+    @router.callback_query(F.data.startswith("adm:mord_deliver:"))
+    async def cb_mord_deliver_start(call: CallbackQuery, state: FSMContext) -> None:
+        raw_id = (call.data or "").split(":")[-1]
+        if not raw_id.isdigit():
+            await call.answer()
+            return
+        order_id = int(raw_id)
+        order = await db.get_order(order_id)
+        if not order or order.get("status") != "paid" or (order.get("delivered_payload") or "").strip():
+            await call.answer("Этот заказ уже выдан или отменён!", show_alert=True)
+            return
+
+        await call.answer()
+        await state.set_state(AdminStates.deliver_manual_order)
+        await state.update_data(mord_id=order_id)
+        code = html.escape(str(order.get("order_code") or order_id))
+        uname = f"@{order['username']}" if order.get("username") else f"ID {order['user_id']}"
+        await render_screen(
+            call,
+            f"📩 <b>Выдача заказа <code>#{code}</code></b>\n\n"
+            f"• <b>Товар:</b> <b>{html.escape(order['item_title'])}</b> (×{order.get('quantity', 1)})\n"
+            f"• <b>Покупатель:</b> <b>{html.escape(order.get('full_name') or '')}</b> ({html.escape(uname)})\n\n"
+            "Отправьте данные товара (аккаунт, код + ссылку или инструкцию) одним сообщением — "
+            "бот сразу передаст их покупателю и сохранит в его заказе:",
+            build_cancel_kb("adm:mord_queue"),
+        )
+
+    @router.message(AdminStates.deliver_manual_order)
+    async def process_deliver_manual_order(
+        message: Message, state: FSMContext, bot: Bot
+    ) -> None:
+        raw_payload = (message.text or message.caption or "").strip()
+        if not raw_payload:
+            await message.answer("Отправьте текстовые данные товара (аккаунт / код / ссылку).")
+            return
+
+        data = await state.get_data()
+        order_id = int(data.get("mord_id") or 0)
+        await state.clear()
+        if not order_id or not message.from_user:
+            return
+
+        fulfilled = await db.fulfill_manual_order(order_id, raw_payload, message.from_user.id)
+        if not fulfilled:
+            await message.answer(
+                "⚠️ Этот заказ уже был выдан или отменён ранее.",
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[[InlineKeyboardButton(text="📩 К очереди выдачи", callback_data="adm:mord_queue")]]
+                ),
+            )
+            return
+
+        item = await db.get_item(int(fulfilled["item_id"])) if fulfilled.get("item_id") else None
+        settings = await db.get_all_settings()
+        use_ce = settings.get("use_custom_emoji", "1") == "1"
+        code = str(fulfilled.get("order_code") or order_id)
+        lines = [ln for ln in raw_payload.splitlines() if ln.strip()]
+
+        try:
+            if item:
+                await deliver_item_content(
+                    bot,
+                    int(fulfilled["user_id"]),
+                    item,
+                    order_code=code,
+                    delivered_keys=lines,
+                    payment_kind="manual_fulfill",
+                    use_ce=use_ce,
+                    order_id=order_id,
+                    quantity=int(fulfilled.get("quantity") or 1),
+                )
+            else:
+                await bot.send_message(
+                    int(fulfilled["user_id"]),
+                    f"✅ <b>Ваш заказ <code>#{html.escape(code)}</code> выдан!</b>\n\n"
+                    f"<code>{html.escape(raw_payload)}</code>",
+                    parse_mode="HTML",
+                )
+            await message.answer(
+                f"✅ <b>Заказ <code>#{html.escape(code)}</code> успешно выдан покупателю!</b>",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [InlineKeyboardButton(text="📩 К очереди выдачи", callback_data="adm:mord_queue")],
+                        [InlineKeyboardButton(text="⬅️ В админку", callback_data="adm:menu")],
+                    ]
+                ),
+            )
+        except Exception as exc:
+            await message.answer(
+                f"⚠️ Данные сохранены в заказе <code>#{html.escape(code)}</code>, но не удалось отправить в ЛС покупателю: <code>{html.escape(str(exc))}</code>",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[[InlineKeyboardButton(text="📩 К очереди выдачи", callback_data="adm:mord_queue")]]
+                ),
+            )
+
+    async def _calc_manual_order_refund(order: dict[str, Any]) -> tuple[int, int, str]:
+        """Возвращает (refund_usd_cents, refund_bonus_stars, human_label)."""
+        currency = str(order.get("currency") or "")
+        amount = int(order.get("amount") or 0)
+        if currency == "BONUS":
+            return 0, max(0, amount), f"{amount} бонусных звёзд"
+        if currency == "USD_CENTS" and amount > 0:
+            return amount, 0, f"{fmt_usd(amount)} на баланс"
+        item = await db.get_item(int(order["item_id"])) if order.get("item_id") else None
+        qty = max(1, int(order.get("quantity") or 1))
+        if item and int(item.get("price_usd_cents") or 0) > 0:
+            cents = int(item["price_usd_cents"]) * qty
+            return cents, 0, f"{fmt_usd(cents)} на баланс"
+        settings = await db.get_all_settings()
+        if currency == "XTR":
+            rate = max(1, int(settings.get("stars_per_usd", "55") or "55"))
+            cents = max(1, round((amount / rate) * 100))
+            return cents, 0, f"{fmt_usd(cents)} на баланс"
+        if currency == "RUB":
+            rate = max(1, int(settings.get("rub_per_usd", "95") or "95"))
+            cents = max(1, round((amount / rate) * 100))
+            return cents, 0, f"{fmt_usd(cents)} на баланс"
+        return 0, 0, "$0"
+
+    @router.callback_query(F.data.startswith("adm:mord_refund_ask:"))
+    async def cb_mord_refund_ask(call: CallbackQuery) -> None:
+        raw_id = (call.data or "").split(":")[-1]
+        if not raw_id.isdigit():
+            await call.answer()
+            return
+        order_id = int(raw_id)
+        order = await db.get_order(order_id)
+        if not order or order.get("status") != "paid" or (order.get("delivered_payload") or "").strip():
+            await call.answer("Этот заказ уже выдан или отменён", show_alert=True)
+            return
+        await call.answer()
+        _, _, ref_label = await _calc_manual_order_refund(order)
+        code = html.escape(str(order.get("order_code") or order_id))
+        await render_screen(
+            call,
+            f"⚠️ <b>Отменить заказ <code>#{code}</code> и вернуть {html.escape(ref_label)}?</b>\n\n"
+            f"Товар: <b>{html.escape(order['item_title'])}</b> (×{order.get('quantity', 1)})\n"
+            f"Покупатель: <b>{html.escape(order.get('full_name') or '')}</b> (<code>{order['user_id']}</code>)",
+            InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text=f"✅ Да, вернуть ({ref_label})"[:64],
+                            callback_data=f"adm:mord_refund_ok:{order_id}",
+                            style=ButtonStyle.DANGER,
+                        )
+                    ],
+                    [InlineKeyboardButton(text="✖️ Отмена", callback_data="adm:mord_queue")],
+                ]
+            ),
+        )
+
+    @router.callback_query(F.data.startswith("adm:mord_refund_ok:"))
+    async def cb_mord_refund_ok(call: CallbackQuery, bot: Bot) -> None:
+        raw_id = (call.data or "").split(":")[-1]
+        if not raw_id.isdigit():
+            await call.answer()
+            return
+        order_id = int(raw_id)
+        order = await db.get_order(order_id)
+        if not order or order.get("status") != "paid" or (order.get("delivered_payload") or "").strip():
+            await call.answer("Заказ уже обработан", show_alert=True)
+            return
+
+        ref_cents, ref_bonus, ref_label = await _calc_manual_order_refund(order)
+        refunded = await db.refund_manual_order(
+            order_id,
+            call.from_user.id,
+            refund_usd_cents=ref_cents,
+            refund_bonus_stars=ref_bonus,
+        )
+        if not refunded:
+            await call.answer("Заказ уже был обработан ранее", show_alert=True)
+            return
+
+        await call.answer(f"↩️ Возвращено: {ref_label}")
+        code = html.escape(str(order.get("order_code") or order_id))
+        try:
+            await bot.send_message(
+                int(order["user_id"]),
+                f"↩️ <b>Заказ <code>#{code}</code> ({html.escape(order['item_title'])}) отменён.</b>\n\n"
+                f"Средства возвращены: <b>{html.escape(ref_label)}</b>.\n"
+                "Вы можете оформить другой товар или написать в «💬 Поддержка».",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+        await show_manual_orders_queue(call)
 
     return router

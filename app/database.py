@@ -572,7 +572,7 @@ class Database:
                     return False, "unavailable", None
 
                 is_keys = item["stock_mode"] == "keys"
-                is_multi = item["stock_mode"] in ("keys", "subhelp_auto")
+                is_multi = item["stock_mode"] in ("keys", "subhelp_auto", "manual_order")
                 if not is_multi:
                     already = await conn.fetchval(
                         "SELECT 1 FROM user_items WHERE user_id = $1 AND item_id = $2",
@@ -700,7 +700,7 @@ class Database:
                     return False, "unavailable", None
 
                 is_keys = item["stock_mode"] == "keys"
-                is_multi = item["stock_mode"] in ("keys", "subhelp_auto")
+                is_multi = item["stock_mode"] in ("keys", "subhelp_auto", "manual_order")
                 if not is_multi:
                     qty = 1
 
@@ -2074,5 +2074,147 @@ class Database:
                     status,
                     reason_code,
                     reason_message,
+                )
+                return dict(updated) if updated else None
+
+    # --- Ручная выдача под заказ (stock_mode = 'manual_order') ---
+
+    async def get_manual_fulfill_orders(self, limit: int = 30) -> list[dict[str, Any]]:
+        """Оплаченные заказы на товары в режиме manual_order, ещё не выданные администратором."""
+        pool = self._require_pool()
+        rows = await pool.fetch(
+            """
+            SELECT o.*, i.title AS item_title, i.stock_mode,
+                   i.price_usd_cents AS item_price_usd_cents,
+                   u.username, u.full_name
+            FROM orders o
+            JOIN items i ON i.id = o.item_id
+            JOIN users u ON u.user_id = o.user_id
+            WHERE o.status = 'paid'
+              AND o.order_type = 'item'
+              AND i.stock_mode = 'manual_order'
+              AND o.delivered_payload = ''
+            ORDER BY o.created_at ASC
+            LIMIT $1
+            """,
+            limit,
+        )
+        return [dict(r) for r in rows]
+
+    async def count_manual_fulfill_orders(self) -> int:
+        pool = self._require_pool()
+        val = await pool.fetchval(
+            """
+            SELECT COUNT(*)
+            FROM orders o
+            JOIN items i ON i.id = o.item_id
+            WHERE o.status = 'paid'
+              AND o.order_type = 'item'
+              AND i.stock_mode = 'manual_order'
+              AND o.delivered_payload = ''
+            """
+        )
+        return int(val or 0)
+
+    async def get_user_pending_manual_orders(self, user_id: int) -> list[dict[str, Any]]:
+        """Оплаченные заказы пользователя в режиме manual_order, ожидающие выдачи админом."""
+        pool = self._require_pool()
+        rows = await pool.fetch(
+            """
+            SELECT o.*, i.title AS item_title
+            FROM orders o
+            JOIN items i ON i.id = o.item_id
+            WHERE o.user_id = $1
+              AND o.status = 'paid'
+              AND o.order_type = 'item'
+              AND i.stock_mode = 'manual_order'
+              AND o.delivered_payload = ''
+            ORDER BY o.created_at DESC
+            """,
+            user_id,
+        )
+        return [dict(r) for r in rows]
+
+    async def fulfill_manual_order(
+        self, order_id: int, payload: str, admin_id: int
+    ) -> dict[str, Any] | None:
+        """Сохраняет выданные админом данные (аккаунт/код/ссылку) в заказ (ровно 1 раз)."""
+        clean = (payload or "").strip()
+        if not clean:
+            return None
+        pool = self._require_pool()
+        row = await pool.fetchrow(
+            """
+            UPDATE orders
+            SET delivered_payload = $2,
+                reviewed_by = $3,
+                updated_at = NOW()
+            WHERE id = $1
+              AND status = 'paid'
+              AND delivered_payload = ''
+            RETURNING *
+            """,
+            order_id,
+            clean,
+            admin_id,
+        )
+        return dict(row) if row else None
+
+    async def refund_manual_order(
+        self,
+        order_id: int,
+        admin_id: int,
+        *,
+        refund_usd_cents: int = 0,
+        refund_bonus_stars: int = 0,
+    ) -> dict[str, Any] | None:
+        """Атомарно отменяет невыданный manual_order и возвращает средства на баланс или бонусы."""
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    """
+                    SELECT * FROM orders
+                    WHERE id = $1 AND status = 'paid' AND delivered_payload = ''
+                    FOR UPDATE
+                    """,
+                    order_id,
+                )
+                if not row:
+                    return None
+
+                uid = int(row["user_id"])
+                if refund_bonus_stars > 0:
+                    await conn.execute(
+                        "UPDATE users SET bonus_stars = bonus_stars + $2 WHERE user_id = $1",
+                        uid,
+                        int(refund_bonus_stars),
+                    )
+                    await conn.execute(
+                        """
+                        INSERT INTO bonus_transactions (user_id, amount, reason)
+                        VALUES ($1, $2, 'order_refund')
+                        """,
+                        uid,
+                        int(refund_bonus_stars),
+                    )
+                elif refund_usd_cents > 0:
+                    await conn.execute(
+                        "UPDATE users SET balance_cents = balance_cents + $2 WHERE user_id = $1",
+                        uid,
+                        int(refund_usd_cents),
+                    )
+
+                updated = await conn.fetchrow(
+                    """
+                    UPDATE orders
+                    SET status = 'refunded',
+                        reviewed_by = $2,
+                        updated_at = NOW()
+                    WHERE id = $1
+                    RETURNING *
+                    """,
+                    order_id,
+                    admin_id,
                 )
                 return dict(updated) if updated else None

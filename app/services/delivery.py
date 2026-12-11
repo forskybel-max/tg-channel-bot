@@ -195,7 +195,72 @@ async def deliver_item_content(
         )
         return
 
-    if payment_kind == "bonus":
+    # Особый сценарий для товаров под заказ с ручной выдачей админом
+    if item.get("stock_mode") == "manual_order" and not keys_list:
+        qty = max(1, int(quantity or 1))
+        qty_str = f" ×{qty}" if qty > 1 else ""
+        lines = [
+            f"{ce('check_box', use_ce)} <b>Заказ успешно оплачен!</b>",
+            "",
+            f"📦 <b>{title}</b>{qty_str}{code_suffix}",
+            "",
+            "⏳ <b>Ваш заказ принят в работу.</b>",
+            "Администратор уже получил уведомление и скоро отправит данные прямо сюда в бот.",
+            "",
+            "<i>Обычно выдача занимает 5–15 минут. После отправки заказ также сохранится в разделе «Мои покупки».</i>",
+        ]
+        if bonus_earned > 0:
+            lines.append("")
+            lines.append(
+                f"{ce('star', use_ce)} <b>Бонус за покупку: +{bonus_earned} начислен.</b>"
+            )
+        elif bonus_spent > 0:
+            b_word = plural_ru(bonus_spent, ("бонус", "бонуса", "бонусов"))
+            lines.append("")
+            lines.append(
+                f"{ce('star', use_ce)} <b>Списано с бонусного баланса: {bonus_spent} {b_word}.</b>"
+            )
+        rows_m: list[list[InlineKeyboardButton]] = []
+        if (item.get("instruction_text") or "").strip():
+            rows_m.append(
+                [
+                    _deliv_btn(
+                        text="Инструкция",
+                        emoji_key="folder",
+                        fallback="📁",
+                        use_ce=use_ce,
+                        callback_data=f"item:instr:{item['id']}",
+                    )
+                ]
+            )
+        rows_m.append(
+            [
+                _deliv_btn(
+                    text="Помощь по заказу",
+                    emoji_key="chat",
+                    fallback="💬",
+                    use_ce=use_ce,
+                    callback_data="nav:support",
+                )
+            ]
+        )
+        rows_m.append(
+            [
+                InlineKeyboardButton(text="🎁 Мои покупки", callback_data="nav:my_items"),
+                InlineKeyboardButton(text="↩️ Главное меню", callback_data="nav:home"),
+            ]
+        )
+        await _safe_send_html(
+            bot,
+            chat_id,
+            "\n".join(lines),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows_m),
+        )
+        return
+
+    if payment_kind == "manual_fulfill":
+        top_title = f"{ce('check_box', use_ce)} <b>Ваш заказ выдан!</b>"
+    elif payment_kind == "bonus":
         top_title = f"{ce('check_box', use_ce)} <b>Обмен успешно выполнен!</b>"
     elif payment_kind in ("stars", "cryptobot", "balance", "manual", "trc20", "bep20", "binance_uid"):
         top_title = f"{ce('check_box', use_ce)} <b>Заказ успешно оплачен!</b>"
@@ -290,3 +355,56 @@ async def deliver_item_content(
 
     if len(full_text) > 1024:
         await _safe_send_html(bot, chat_id, full_text[:4096], reply_markup=markup)
+
+
+async def notify_admins_manual_order(
+    bot: Bot,
+    admin_ids: list[int],
+    *,
+    order_id: int,
+    order_code: str,
+    item_title: str,
+    quantity: int,
+    payment_label: str,
+    amount_str: str,
+    buyer_id: int,
+    buyer_name: str,
+    buyer_username: str = "",
+) -> None:
+    """Отправляет всем админам уведомление о новом оплаченном заказе на ручную выдачу с кнопкой выдачи."""
+    uname = f"@{buyer_username}" if buyer_username else "без @username"
+    text = (
+        f"🔔 <b>Новый заказ на ручную выдачу!</b>\n\n"
+        f"• <b>Заказ:</b> <code>#{html.escape(order_code)}</code>\n"
+        f"• <b>Товар:</b> <b>{html.escape(item_title)}</b> (×{max(1, int(quantity or 1))})\n"
+        f"• <b>Оплата:</b> {html.escape(payment_label)} — <b>{html.escape(amount_str)}</b>\n"
+        f"• <b>Покупатель:</b> <b>{html.escape(buyer_name or str(buyer_id))}</b> ({html.escape(uname)}, <code>{buyer_id}</code>)\n\n"
+        f"<i>Купите товар у поставщика и нажмите «📩 Выдать товар», чтобы отправить данные покупателю прямо в бот.</i>"
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="📩 Выдать товар",
+                    callback_data=f"adm:mord_deliver:{order_id}",
+                    style=ButtonStyle.SUCCESS,
+                ),
+                InlineKeyboardButton(
+                    text="↩️ Возврат",
+                    callback_data=f"adm:mord_refund_ask:{order_id}",
+                    style=ButtonStyle.DANGER,
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="💬 Написать покупателю",
+                    callback_data=f"adm:reply:{buyer_id}",
+                )
+            ],
+        ]
+    )
+    for aid in admin_ids:
+        try:
+            await bot.send_message(aid, text, parse_mode="HTML", reply_markup=kb)
+        except Exception as exc:
+            logger.warning("Не удалось уведомить админа %s о ручном заказе #%s: %s", aid, order_id, exc)

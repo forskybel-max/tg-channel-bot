@@ -348,6 +348,7 @@ def format_item_card_text(
     instr = (item.get("instruction_text") or "").strip()
     is_keys = item.get("stock_mode") == "keys"
     is_auto = item.get("stock_mode") == "subhelp_auto"
+    is_manual_order = item.get("stock_mode") == "manual_order"
     stock_cnt = int(item.get("stock_count") or 0)
 
     parts = [f"{icon} <b>{title}</b>"]
@@ -361,7 +362,7 @@ def format_item_card_text(
 
     parts.append("─" * 20)
 
-    if not is_keys and not is_auto and has_access:
+    if not is_keys and not is_auto and not is_manual_order and has_access:
         parts.append(f"{ce('check_box', use_ce)} <b>Доступ открыт</b>")
     elif not item.get("is_paid") and int(item.get("price_bonus_stars") or 0) <= 0:
         parts.append(f"{ce('free', use_ce)} <b>Доступно бесплатно</b>")
@@ -391,7 +392,7 @@ def format_item_card_text(
         parts.append("\n".join(price_lines))
 
         discounts = parse_bulk_discounts(item.get("bulk_discounts_json") or "[]")
-        if (is_keys or is_auto) and discounts:
+        if (is_keys or is_auto or is_manual_order) and discounts:
             d_lines = [f"{ce('tag', use_ce)} <b>СКИДКИ ПРИ ОПТОВОЙ ПОКУПКЕ:</b>"]
             for d in discounts:
                 d_lines.append(
@@ -406,6 +407,8 @@ def format_item_card_text(
                 parts.append(f"{ce('cross', use_ce)} <b>Нет в наличии</b>")
         elif is_auto:
             parts.append("⚡ <b>Автоматическая активация · до 20 аккаунтов за заказ</b>")
+        elif is_manual_order:
+            parts.append("📦 <b>В наличии · выдача в чат после оплаты (5–15 мин)</b>")
 
     return "\n\n".join(parts)
 
@@ -800,6 +803,7 @@ def setup_user_router(config: Config, db: Database) -> Router:
             "self_first_buy": "Кэшбэк за 1-ю покупку",
             "self_repeat_buy": "Кэшбэк за покупку",
             "spend_bonus": "Обмен бонусов на товар",
+            "order_refund": "Возврат за отменённый заказ",
             "admin_adjust": "Начисление администратором",
         }
 
@@ -958,10 +962,12 @@ def setup_user_router(config: Config, db: Database) -> Router:
         items = await db.get_user_items(uid)
         orders = await db.get_user_paid_orders(uid, limit=15)
         pending_orders = await db.get_user_orders_needing_creds(uid)
+        pending_manual = await db.get_user_pending_manual_orders(uid)
         act_jobs = await db.get_user_activation_jobs(uid, limit=10)
         has_any = (
             bool(items)
             or bool(pending_orders)
+            or bool(pending_manual)
             or bool(act_jobs)
             or any(o.get("delivered_payload") for o in orders)
         )
@@ -984,6 +990,7 @@ def setup_user_router(config: Config, db: Database) -> Router:
                 orders,
                 use_ce=use_ce,
                 pending_orders=pending_orders,
+                pending_manual_orders=pending_manual,
                 activation_jobs=act_jobs,
             ),
         )

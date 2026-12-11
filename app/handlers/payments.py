@@ -30,7 +30,7 @@ from app.services.binance_watcher import (
     BINANCE_METHODS,
     check_and_finalize_binance_orders,
 )
-from app.services.delivery import deliver_item_content
+from app.services.delivery import deliver_item_content, notify_admins_manual_order
 from app.services.payment_gateways import (
     CryptoBotClient,
     calculate_order_pricing,
@@ -140,7 +140,7 @@ def setup_payments_router(config: Config, db: Database) -> Router:
                 return
             if qty > stock:
                 qty = stock
-        elif item.get("stock_mode") == "subhelp_auto":
+        elif item.get("stock_mode") in ("subhelp_auto", "manual_order"):
             if qty > 20:
                 qty = 20
         else:
@@ -212,7 +212,8 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             await call.answer("Товар не найден", show_alert=True)
             return
         is_auto = item.get("stock_mode") == "subhelp_auto"
-        max_qty = 20 if is_auto else int(item.get("stock_count") or 0)
+        is_manual_order = item.get("stock_mode") == "manual_order"
+        max_qty = 20 if (is_auto or is_manual_order) else int(item.get("stock_count") or 0)
         if max_qty < 1:
             await call.answer("Товар закончился на складе!", show_alert=True)
             return
@@ -222,7 +223,11 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         hint_line = (
             "Максимум за 1 заказ: <b>20 аккаунтов</b> (введите число от 1 до 20):"
             if is_auto
-            else f"Доступно на складе: <b>{max_qty} шт.</b> (введите число от 1 до {max_qty}):"
+            else (
+                "Максимум за 1 заказ: <b>20 шт.</b> (введите число от 1 до 20):"
+                if is_manual_order
+                else f"Доступно на складе: <b>{max_qty} шт.</b> (введите число от 1 до {max_qty}):"
+            )
         )
         await render_screen(
             call,
@@ -268,7 +273,7 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             if stock < qty:
                 await call.answer(f"На складе осталось только {stock} шт.!", show_alert=True)
                 return
-        elif item.get("stock_mode") != "subhelp_auto" and await db.has_access(
+        elif item.get("stock_mode") not in ("subhelp_auto", "manual_order") and await db.has_access(
             call.from_user.id, item_id
         ):
             await call.answer("У вас уже открыт доступ!", show_alert=True)
@@ -412,20 +417,35 @@ def setup_payments_router(config: Config, db: Database) -> Router:
                 quantity=qty,
             )
 
-        uname = f"@{user.username}" if user.username else "без @username"
-        item_title = html.escape(item["title"]) if item else f"#{item_id}"
-        notify_text = (
-            f"💰 <b>Новая продажа за Telegram Stars!</b>\n"
-            f"Заказ: <code>#{order_code}</code>\n"
-            f"Товар: <b>{item_title}</b> (×{qty})\n"
-            f"Сумма: <b>⭐️ {sp.total_amount} XTR</b>\n"
-            f"Покупатель: <b>{html.escape(user.full_name)}</b> ({uname}, <code>{user.id}</code>)"
-        )
-        for admin_id in config.admin_ids:
-            try:
-                await bot.send_message(admin_id, notify_text, parse_mode="HTML")
-            except Exception:
-                pass
+        if item and item.get("stock_mode") == "manual_order":
+            await notify_admins_manual_order(
+                bot,
+                config.admin_ids,
+                order_id=order_id,
+                order_code=order_code,
+                item_title=item["title"],
+                quantity=qty,
+                payment_label="Telegram Stars",
+                amount_str=f"⭐️ {sp.total_amount} XTR",
+                buyer_id=user.id,
+                buyer_name=user.full_name,
+                buyer_username=user.username or "",
+            )
+        else:
+            uname = f"@{user.username}" if user.username else "без @username"
+            item_title = html.escape(item["title"]) if item else f"#{item_id}"
+            notify_text = (
+                f"💰 <b>Новая продажа за Telegram Stars!</b>\n"
+                f"Заказ: <code>#{order_code}</code>\n"
+                f"Товар: <b>{item_title}</b> (×{qty})\n"
+                f"Сумма: <b>⭐️ {sp.total_amount} XTR</b>\n"
+                f"Покупатель: <b>{html.escape(user.full_name)}</b> ({uname}, <code>{user.id}</code>)"
+            )
+            for admin_id in config.admin_ids:
+                try:
+                    await bot.send_message(admin_id, notify_text, parse_mode="HTML")
+                except Exception:
+                    pass
 
     # ==========================================
     # 2. CRYPTOBOT (АВТООПЛАТА USDT / TON / BTC)
@@ -630,20 +650,35 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             )
 
         user = call.from_user
-        uname = f"@{user.username}" if user.username else "без @username"
-        for admin_id in config.admin_ids:
-            try:
-                await bot.send_message(
-                    admin_id,
-                    f"💎 <b>Авто-продажа через CryptoBot!</b>\n"
-                    f"Заказ: <code>#{completed['order_code']}</code>\n"
-                    f"Товар: <b>{html.escape(order['item_title'])}</b> (×{completed['quantity']})\n"
-                    f"Сумма: <b>{fmt_usd(int(completed['amount']))}</b>\n"
-                    f"Покупатель: <b>{html.escape(user.full_name)}</b> ({uname})",
-                    parse_mode="HTML",
-                )
-            except Exception:
-                pass
+        if item and item.get("stock_mode") == "manual_order":
+            await notify_admins_manual_order(
+                bot,
+                config.admin_ids,
+                order_id=int(completed["id"]),
+                order_code=completed["order_code"],
+                item_title=order["item_title"],
+                quantity=int(completed.get("quantity") or 1),
+                payment_label="CryptoBot",
+                amount_str=fmt_usd(int(completed["amount"])),
+                buyer_id=user.id,
+                buyer_name=user.full_name,
+                buyer_username=user.username or "",
+            )
+        else:
+            uname = f"@{user.username}" if user.username else "без @username"
+            for admin_id in config.admin_ids:
+                try:
+                    await bot.send_message(
+                        admin_id,
+                        f"💎 <b>Авто-продажа через CryptoBot!</b>\n"
+                        f"Заказ: <code>#{completed['order_code']}</code>\n"
+                        f"Товар: <b>{html.escape(order['item_title'])}</b> (×{completed['quantity']})\n"
+                        f"Сумма: <b>{fmt_usd(int(completed['amount']))}</b>\n"
+                        f"Покупатель: <b>{html.escape(user.full_name)}</b> ({uname})",
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
 
     # ==========================================
     # 3. ОПЛАТА С ВНУТРЕННЕГО БАЛАНСА
@@ -704,6 +739,37 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             order_id=int(info["order_id"]),
             quantity=qty,
         )
+
+        user = call.from_user
+        if item.get("stock_mode") == "manual_order":
+            await notify_admins_manual_order(
+                bot,
+                config.admin_ids,
+                order_id=int(info["order_id"]),
+                order_code=info["order_code"],
+                item_title=item["title"],
+                quantity=qty,
+                payment_label="Внутренний баланс",
+                amount_str=fmt_usd(cost_cents),
+                buyer_id=user.id,
+                buyer_name=user.full_name,
+                buyer_username=user.username or "",
+            )
+        else:
+            uname = f"@{user.username}" if user.username else "без @username"
+            for admin_id in config.admin_ids:
+                try:
+                    await bot.send_message(
+                        admin_id,
+                        f"💰 <b>Продажа с внутреннего баланса!</b>\n"
+                        f"Заказ: <code>#{info['order_code']}</code>\n"
+                        f"Товар: <b>{html.escape(item['title'])}</b> (×{qty})\n"
+                        f"Сумма: <b>{fmt_usd(cost_cents)}</b>\n"
+                        f"Покупатель: <b>{html.escape(user.full_name)}</b> ({uname}, <code>{user.id}</code>)",
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
 
     # ==========================================
     # 4. ОБМЕН ЗА БОНУСНЫЕ ЗВЁЗДЫ (С КРАСИВОЙ ВЫДАЧЕЙ)
@@ -766,20 +832,35 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         )
 
         user = call.from_user
-        uname = f"@{user.username}" if user.username else "без @username"
         b_word = plural_ru(info["total_cost"], ("бонус", "бонуса", "бонусов"))
-        notify_text = (
-            f"🎁 <b>Обмен бонусных звёзд!</b>\n"
-            f"Заказ: <code>#{info['order_code']}</code>\n"
-            f"Товар: <b>{html.escape(item['title'])}</b> (×{qty})\n"
-            f"Списано: <b>{info['total_cost']} {b_word}</b>\n"
-            f"Пользователь: <b>{html.escape(user.full_name)}</b> ({uname}, <code>{user.id}</code>)"
-        )
-        for admin_id in config.admin_ids:
-            try:
-                await bot.send_message(admin_id, notify_text, parse_mode="HTML")
-            except Exception:
-                pass
+        if item.get("stock_mode") == "manual_order":
+            await notify_admins_manual_order(
+                bot,
+                config.admin_ids,
+                order_id=int(info["order_id"]),
+                order_code=info["order_code"],
+                item_title=item["title"],
+                quantity=qty,
+                payment_label="Обмен бонусов",
+                amount_str=f"{info['total_cost']} {b_word}",
+                buyer_id=user.id,
+                buyer_name=user.full_name,
+                buyer_username=user.username or "",
+            )
+        else:
+            uname = f"@{user.username}" if user.username else "без @username"
+            notify_text = (
+                f"🎁 <b>Обмен бонусных звёзд!</b>\n"
+                f"Заказ: <code>#{info['order_code']}</code>\n"
+                f"Товар: <b>{html.escape(item['title'])}</b> (×{qty})\n"
+                f"Списано: <b>{info['total_cost']} {b_word}</b>\n"
+                f"Пользователь: <b>{html.escape(user.full_name)}</b> ({uname}, <code>{user.id}</code>)"
+            )
+            for admin_id in config.admin_ids:
+                try:
+                    await bot.send_message(admin_id, notify_text, parse_mode="HTML")
+                except Exception:
+                    pass
 
     # ==========================================
     # 5. BINANCE AUTO-PAY (UID / BEP-20 / TRC-20) И СБП (СКРИНЫ 7 И 9)

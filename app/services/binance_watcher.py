@@ -9,7 +9,7 @@ from aiogram import Bot
 from app.config import Config
 from app.database import Database
 from app.emojis import ce, fmt_usd
-from app.services.delivery import deliver_item_content
+from app.services.delivery import deliver_item_content, notify_admins_manual_order
 from app.services.payment_gateways import (
     BinanceClient,
     BinanceGeoBlockError,
@@ -43,6 +43,7 @@ async def _deliver_completed_binance_order(
             pass
 
     if order.get("order_type") == "topup":
+        item = None
         u = await db.get_user(user_id)
         bal = fmt_usd(int(u["balance_cents"])) if u else fmt_usd(int(order["amount"]))
         try:
@@ -86,8 +87,26 @@ async def _deliver_completed_binance_order(
     # Уведомление администраторам
     u = await db.get_user(user_id)
     uname = f"@{u['username']}" if (u and u.get("username")) else f"ID {user_id}"
-    fname = html.escape(u["full_name"]) if (u and u.get("full_name")) else str(user_id)
+    raw_uname = (u.get("username") or "") if u else ""
+    fname_raw = (u.get("full_name") or str(user_id)) if u else str(user_id)
+    fname = html.escape(fname_raw)
     usdt_str = format_milli_usdt(int(order.get("expected_amount_milli") or 0))
+    if item and item.get("stock_mode") == "manual_order":
+        await notify_admins_manual_order(
+            bot,
+            config.admin_ids,
+            order_id=int(order["id"]),
+            order_code=order.get("order_code") or str(order["id"]),
+            item_title=item["title"],
+            quantity=int(order.get("quantity") or 1),
+            payment_label=f"Binance ({order['payment_method'].upper()})",
+            amount_str=f"{usdt_str} USDT",
+            buyer_id=user_id,
+            buyer_name=fname_raw,
+            buyer_username=raw_uname,
+        )
+        return
+
     title_str = (
         "Пополнение баланса"
         if order.get("order_type") == "topup"

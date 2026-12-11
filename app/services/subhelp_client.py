@@ -222,7 +222,7 @@ def describe_subhelp_reason(
 
     if any(k in code for k in ("already_subscribed", "active_subscription", "existing_sub", "ineligible", "not_eligible", "offer_unavailable")):
         return (
-            "Предложение Google AI Pro недоступно для этого аккаунта.",
+            "Предложение Google AI недоступно для этого аккаунта.",
             "На аккаунте уже есть активная подписка или ограничение региона/возраста. "
             "Попробуйте другой чистый Gmail-аккаунт.",
             True,

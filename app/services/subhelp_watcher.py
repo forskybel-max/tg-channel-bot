@@ -178,7 +178,7 @@ def render_activation_card(
         elif mins_passed < 15:
             stage_idx, bar, header_stage = 3, "▪ ▪ ▪ ▪ ▫", "Настройка платёжного профиля ($0.00)"
         else:
-            stage_idx, bar, header_stage = 4, "▪ ▪ ▪ ▪ ▫", "Активация Google AI Pro"
+            stage_idx, bar, header_stage = 4, "▪ ▪ ▪ ▪ ▫", "Активация подписки Google AI"
         status_short = "В обработке"
         note = "Заказ в работе и отслеживается автоматически."
 
@@ -187,7 +187,7 @@ def render_activation_card(
         "Вход в Google и проверка 2FA",
         "Проверка доступности предложения",
         "Настройка платёжного профиля ($0.00)",
-        "Активация Google AI Pro",
+        "Активация подписки Google AI",
     ]
     stage_lines: list[str] = []
     for i, label in enumerate(stages):
