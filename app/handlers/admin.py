@@ -19,7 +19,7 @@ from aiogram.types import (
 
 from app.config import Config
 from app.database import Database
-from app.emojis import ce, ce_id, fmt_usd
+from app.emojis import ce, ce_id, fmt_usd, item_icon_key
 from app.handlers.payments import notify_purchase_bonuses
 from app.handlers.user import render_screen
 from app.keyboards import (
@@ -130,9 +130,10 @@ def _build_restock_message(
     price_str = format_price_badge(item, settings)
     avail_str = str(stock_now) if item.get("stock_mode") == "keys" else "∞"
 
+    ic_key, _ = item_icon_key(item)
     return (
         f"{ce('megaphone', use_ce)} <b>Пополнение товара</b>\n\n"
-        f"{ce('diamond', use_ce)} <b>{html.escape(item['title'])}</b>\n"
+        f"{ce(ic_key, use_ce)} <b>{html.escape(item['title'])}</b>\n"
         f"{ce('gear', use_ce)} Добавлено: <b>{added_count}</b>\n"
         f"{ce('dollar', use_ce)} Цена: <b>{price_str}</b>\n"
         f"{ce('folder', use_ce)} В наличии: <b>{avail_str}</b>"

@@ -20,7 +20,7 @@ from aiogram.types import (
 
 from app.config import Config
 from app.database import Database
-from app.emojis import ce, fmt_usd, plural_ru, strip_custom_emoji_from_markup
+from app.emojis import ce, fmt_usd, item_icon_key, plural_ru, strip_custom_emoji_from_markup
 from app.keyboards import (
     build_bonus_system_kb,
     build_cancel_kb,
@@ -342,7 +342,8 @@ def format_item_card_text(
     """Аккуратная карточка товара/гайда в стиле Скрина 8 с единой золотой звездой."""
     use_ce = settings.get("use_custom_emoji", "1") == "1"
     star_ic = ce("star", use_ce)
-    icon = ce("diamond", use_ce) if item.get("is_paid") else ce("grad_cap", use_ce)
+    ic_key, _ = item_icon_key(item)
+    icon = ce(ic_key, use_ce)
     title = html.escape(item.get("title", "Материал"))
     desc = (item.get("description") or "").strip()
     instr = (item.get("instruction_text") or "").strip()

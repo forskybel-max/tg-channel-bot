@@ -8,7 +8,7 @@ from aiogram.types import (
     InlineKeyboardMarkup,
 )
 
-from app.emojis import ce_id, fmt_usd, plural_ru
+from app.emojis import ce_id, fmt_usd, item_icon_key, plural_ru
 from app.services.payment_gateways import calculate_order_pricing
 
 
@@ -397,12 +397,13 @@ def build_catalog_kb(
             if item.get("stock_mode") == "keys":
                 sc = int(item.get("stock_count") or 0)
                 stock_suffix = f" ({sc} шт.)" if sc > 0 else " (нет)"
+            ic_key, ic_fb = item_icon_key(item)
             rows.append(
                 [
                     _btn(
                         text=f"{item['title']} • {badge}{stock_suffix}"[:64],
-                        emoji_key="diamond",
-                        fallback_prefix="💎",
+                        emoji_key=ic_key,
+                        fallback_prefix=ic_fb,
                         use_ce=use_ce,
                         callback_data=f"item:view:{item['id']}",
                     )

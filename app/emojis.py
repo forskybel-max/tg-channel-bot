@@ -56,7 +56,18 @@ CUSTOM_EMOJI_MAP: dict[str, tuple[str, str]] = {
     "users": ("5372926953978341366", "👥"),             # друзья (RestrictedEmoji)
     "user": ("5373012449597335010", "👤"),              # юзер (RestrictedEmoji)
     "plus": ("5397916757333654639", "➕"),              # плюс (NewsEmoji)
+    "google": ("5796314805564346672", "💎"),            # Google One / Google AI (из SubStore)
 }
+
+
+def item_icon_key(item: dict) -> tuple[str, str]:
+    """Возвращает (emoji_key, fallback) для карточки и кнопок товара/гайда."""
+    if not item.get("is_paid"):
+        return "grad_cap", "🎓"
+    title_l = str(item.get("title") or "").lower()
+    if "google" in title_l or "gemini" in title_l:
+        return "google", "💎"
+    return "diamond", "💎"
 
 
 def ce(key: str, enabled: bool = True) -> str:
