@@ -234,6 +234,7 @@ class Database:
                     account_email TEXT NOT NULL DEFAULT '',
                     encrypted_creds TEXT NOT NULL DEFAULT '',
                     cdk_code TEXT NOT NULL DEFAULT '',
+                    provider TEXT NOT NULL DEFAULT 'subhelp',
                     idempotency_key TEXT NOT NULL UNIQUE,
                     subhelp_activation_id TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL DEFAULT 'queued',
@@ -248,6 +249,9 @@ class Database:
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 );
+
+                ALTER TABLE activation_jobs
+                    ADD COLUMN IF NOT EXISTS provider TEXT NOT NULL DEFAULT 'subhelp';
 
                 CREATE INDEX IF NOT EXISTS idx_users_referred_by ON users(referred_by);
                 CREATE INDEX IF NOT EXISTS idx_items_category_id ON items(category_id);
@@ -1813,19 +1817,21 @@ class Database:
         )
 
     async def attach_cdk_to_job(
-        self, job_id: int, cdk_code: str
+        self, job_id: int, cdk_code: str, provider: str = "subhelp"
     ) -> dict[str, Any] | None:
-        """Привязывает CDK к ожидающей задаче (queued -> submitting)."""
+        """Привязывает CDK и провайдера к ожидающей задаче (queued -> submitting)."""
         pool = self._require_pool()
+        clean_provider = (provider or "subhelp").strip().lower() or "subhelp"
         row = await pool.fetchrow(
             """
             UPDATE activation_jobs
-            SET cdk_code = $2, status = 'submitting', updated_at = NOW()
+            SET cdk_code = $2, provider = $3, status = 'submitting', updated_at = NOW()
             WHERE id = $1 AND status = 'queued'
             RETURNING *
             """,
             job_id,
             cdk_code.strip(),
+            clean_provider,
         )
         return dict(row) if row else None
 
@@ -1834,6 +1840,7 @@ class Database:
         job_id: int,
         *,
         status: str | None = None,
+        provider: str | None = None,
         subhelp_activation_id: str | None = None,
         reason_code: str | None = None,
         reason_message: str | None = None,
@@ -1850,6 +1857,10 @@ class Database:
         if status is not None:
             sets.append(f"status = ${idx}")
             params.append(status)
+            idx += 1
+        if provider is not None:
+            sets.append(f"provider = ${idx}")
+            params.append(provider.strip().lower() or "subhelp")
             idx += 1
         if subhelp_activation_id is not None:
             sets.append(f"subhelp_activation_id = ${idx}")

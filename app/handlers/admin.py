@@ -43,7 +43,9 @@ from app.services.payment_gateways import (
 from app.services.subhelp_client import SubHelpClient
 from app.services.subhelp_watcher import (
     dispatch_queued_jobs_from_stock,
+    handle_completed_job,
     handle_terminal_failure,
+    submit_job_to_activateit,
     submit_job_to_subhelp,
 )
 
@@ -2040,12 +2042,21 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             rows.append(
                 [
                     InlineKeyboardButton(
-                        text=f"🔑 CDK → {jcode} ({j.get('account_email', '')[:20]})",
+                        text=f"🔑 SubHelp · {jcode}",
                         callback_data=f"adm:act_cdk:{jid}",
                         style=ButtonStyle.SUCCESS,
                     ),
                     InlineKeyboardButton(
-                        text="↩️ Возврат",
+                        text="🔑 Лачуга",
+                        callback_data=f"adm:act_cdk_ai:{jid}",
+                        style=ButtonStyle.PRIMARY,
+                    ),
+                    InlineKeyboardButton(
+                        text="✅ Ручн.",
+                        callback_data=f"adm:act_manual_ok:{jid}",
+                    ),
+                    InlineKeyboardButton(
+                        text="↩️",
                         callback_data=f"adm:act_refund_ask:{jid}",
                         style=ButtonStyle.DANGER,
                     ),
@@ -2058,8 +2069,9 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             InlineKeyboardMarkup(inline_keyboard=rows),
         )
 
-    @router.callback_query(F.data.startswith("adm:act_cdk:"))
-    async def cb_act_cdk_start(call: CallbackQuery, state: FSMContext) -> None:
+    async def _start_paste_cdk(
+        call: CallbackQuery, state: FSMContext, provider: str
+    ) -> None:
         raw_id = (call.data or "").split(":")[-1]
         if not raw_id.isdigit():
             await call.answer()
@@ -2071,15 +2083,53 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             return
         await call.answer()
         await state.set_state(AdminStates.paste_job_cdk)
-        await state.update_data(paste_cdk_job_id=job_id)
+        await state.update_data(paste_cdk_job_id=job_id, paste_cdk_provider=provider)
+        if provider == "activateit":
+            hint = "Отправьте купленный CDK-код от <code>lachuga.shop</code> / <code>redeem.activateit.online</code>:"
+            prov_label = "ActivateIt (Лачуга)"
+        else:
+            hint = "Отправьте купленный CDK-код из <code>@substore_ai</code> (например <code>SSOP-...</code> или <code>G3M-...</code>):"
+            prov_label = "SubHelp"
         await render_screen(
             call,
-            f"🔑 <b>Вставка CDK-кода для <code>{html.escape(job['job_code'])}</code></b>\n\n"
+            f"🔑 <b>Вставка CDK-кода ({prov_label}) для <code>{html.escape(job['job_code'])}</code></b>\n\n"
             f"Товар: <b>{html.escape(job.get('item_title') or 'Google AI Pro')}</b>\n"
             f"Аккаунт: <code>{html.escape(job['account_email'])}</code>\n\n"
-            "Отправьте купленный CDK-код из <code>@substore_ai</code> (например <code>SSOP-...</code> или <code>G3M-...</code>):",
+            f"{hint}",
             build_cancel_kb("adm:act_queue"),
         )
+
+    @router.callback_query(F.data.startswith("adm:act_cdk:"))
+    async def cb_act_cdk_start(call: CallbackQuery, state: FSMContext) -> None:
+        await _start_paste_cdk(call, state, "subhelp")
+
+    @router.callback_query(F.data.startswith("adm:act_cdk_ai:"))
+    async def cb_act_cdk_ai_start(call: CallbackQuery, state: FSMContext) -> None:
+        await _start_paste_cdk(call, state, "activateit")
+
+    @router.callback_query(F.data.startswith("adm:act_manual_ok:"))
+    async def cb_act_manual_ok(call: CallbackQuery, bot: Bot) -> None:
+        raw_id = (call.data or "").split(":")[-1]
+        if not raw_id.isdigit():
+            await call.answer()
+            return
+        job_id = int(raw_id)
+        job = await db.get_activation_job(job_id)
+        if not job or job.get("status") != "queued":
+            await call.answer("Эта заявка уже не в очереди!", show_alert=True)
+            return
+        await db.update_activation_job(job_id, provider="manual")
+        await handle_completed_job(bot, db, config, job)
+        await call.answer("✅ Заявка закрыта как выполненная вручную!", show_alert=True)
+        try:
+            await call.message.edit_text(
+                f"✅ <b>Заявка <code>{html.escape(job['job_code'])}</code> выполнена вручную!</b>\n"
+                f"Аккаунт: <code>{html.escape(job['account_email'])}</code>\n"
+                f"Клиент уведомлён, временные данные удалены.",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
 
     @router.message(AdminStates.paste_job_cdk)
     async def process_paste_job_cdk(
@@ -2095,21 +2145,26 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             return
         data = await state.get_data()
         job_id = int(data.get("paste_cdk_job_id") or 0)
+        provider = str(data.get("paste_cdk_provider") or "subhelp").strip().lower()
         await state.clear()
 
-        attached = await db.attach_cdk_to_job(job_id, cdk)
+        attached = await db.attach_cdk_to_job(job_id, cdk, provider=provider)
         if not attached:
             await message.answer("⚠️ Заявка уже не в очереди (возможно, уже запущена).")
             return
 
+        prov_name = "ActivateIt API" if provider == "activateit" else "SubHelp API"
         status_msg = await message.answer(
-            f"⏳ Запускаю SubHelp API для <code>{html.escape(attached['job_code'])}</code>...",
+            f"⏳ Запускаю {prov_name} для <code>{html.escape(attached['job_code'])}</code>...",
             parse_mode="HTML",
         )
-        ok, st = await submit_job_to_subhelp(bot, db, config, job_id)
+        if provider == "activateit":
+            ok, st = await submit_job_to_activateit(bot, db, config, job_id)
+        else:
+            ok, st = await submit_job_to_subhelp(bot, db, config, job_id)
         if ok:
             await status_msg.edit_text(
-                f"✅ Заявка <code>{html.escape(attached['job_code'])}</code> принята SubHelp API (статус: <b>{html.escape(st)}</b>)!\n"
+                f"✅ Заявка <code>{html.escape(attached['job_code'])}</code> принята {prov_name} (статус: <b>{html.escape(st)}</b>)!\n"
                 "Дальше бот отслеживает её автоматически.",
                 parse_mode="HTML",
                 reply_markup=InlineKeyboardMarkup(
@@ -2118,7 +2173,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             )
         else:
             await status_msg.edit_text(
-                f"⚠️ Запуск <code>{html.escape(attached['job_code'])}</code> вернул: <code>{html.escape(st)}</code>.",
+                f"⚠️ Запуск <code>{html.escape(attached['job_code'])}</code> ({prov_name}) вернул: <code>{html.escape(st)}</code>.",
                 parse_mode="HTML",
                 reply_markup=InlineKeyboardMarkup(
                     inline_keyboard=[[InlineKeyboardButton(text="⏳ К очереди", callback_data="adm:act_queue")]]

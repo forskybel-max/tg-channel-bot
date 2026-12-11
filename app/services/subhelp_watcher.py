@@ -11,6 +11,13 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from app.config import Config
 from app.database import Database
 from app.emojis import ce, fmt_usd, strip_custom_emoji_from_markup
+from app.services.activateit_client import (
+    ACTIVATEIT_FAILED_STATES,
+    ACTIVATEIT_SUCCESS_STATES,
+    ActivateItClient,
+    build_activateit_account_payload,
+    describe_activateit_reason,
+)
 from app.services.subhelp_client import (
     SubHelpClient,
     build_gemini_account_payload,
@@ -93,10 +100,17 @@ def render_activation_card(
         return text, kb
 
     if status in ("failed", "action_required"):
-        short_reason, solution_html, show_profile_btn = describe_subhelp_reason(
-            str(job.get("reason_code") or ""),
-            str(job.get("reason_message") or ""),
-        )
+        if str(job.get("provider") or "subhelp") == "activateit":
+            short_reason, solution_html, show_profile_btn = describe_activateit_reason(
+                str(job.get("reason_code") or ""),
+                str(job.get("reason_code") or ""),
+                str(job.get("reason_message") or ""),
+            )
+        else:
+            short_reason, solution_html, show_profile_btn = describe_subhelp_reason(
+                str(job.get("reason_code") or ""),
+                str(job.get("reason_message") or ""),
+            )
         refund_line = (
             f"{ce('check_box', use_ce)} <b>+{amount_str} вернулись на баланс.</b>"
             if job.get("refunded")
@@ -308,7 +322,7 @@ async def notify_admins_queued_job(
     config: Config,
     job: dict[str, Any],
 ) -> None:
-    """Шлёт админам алерт о заказе без CDK с кнопкой 1-клик вставки кода."""
+    """Шлёт админам алерт о заказе с данными аккаунта под спойлером и выбором способа активации."""
     job_id = int(job["id"])
     job_code = html.escape(str(job.get("job_code") or f"ORD-{job_id}"))
     title = html.escape(str(job.get("item_title") or "Google AI Pro · 3 мес. (авто)"))
@@ -316,12 +330,41 @@ async def notify_admins_queued_job(
     amount_str = fmt_usd(int(job.get("refund_cents") or 500))
     uname = f"@{job['username']}" if job.get("username") else f"ID {job['user_id']}"
 
+    creds_block = ""
+    creds = decrypt_creds(str(job.get("encrypted_creds") or ""), config.bot_token)
+    if creds:
+        c_email = str(creds.get("email") or "").strip()
+        c_pass = str(creds.get("password") or "")
+        c_2fa = str(creds.get("twofa") or "").strip()
+        c_b2 = str(creds.get("backupCode2") or "").strip()
+        full_line = f"{c_email}|{c_pass}|{c_2fa}" + (f"|{c_b2}" if c_b2 else "")
+        creds_block = (
+            f"\n🔐 <b>Данные аккаунта:</b>\n"
+            f"<tg-spoiler>"
+            f"Строка: <code>{html.escape(full_line)}</code>\n"
+            f"Почта: <code>{html.escape(c_email)}</code>\n"
+            f"Пароль: <code>{html.escape(c_pass)}</code>\n"
+            f"2FA: <code>{html.escape(c_2fa)}</code>"
+            + (f"\nРезерв 2: <code>{html.escape(c_b2)}</code>" if c_b2 else "")
+            + "</tg-spoiler>\n"
+        )
+
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="🔑 Вставить CDK-код",
+                    text="🔑 CDK SubHelp",
                     callback_data=f"adm:act_cdk:{job_id}",
+                ),
+                InlineKeyboardButton(
+                    text="🔑 CDK ActivateIt (Лачуга)",
+                    callback_data=f"adm:act_cdk_ai:{job_id}",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="✅ Выполнено вручную",
+                    callback_data=f"adm:act_manual_ok:{job_id}",
                 )
             ],
             [
@@ -333,12 +376,13 @@ async def notify_admins_queued_job(
         ]
     )
     msg = (
-        f"🚨 <b>Нужен CDK-код для автоактивации!</b>\n\n"
+        f"🚨 <b>Новая заявка на активацию!</b>\n\n"
         f"Заказ: <code>{job_code}</code>\n"
         f"Товар: <b>{title}</b> ({amount_str})\n"
         f"Аккаунт: <code>{email}</code>\n"
-        f"Покупатель: {html.escape(uname)}\n\n"
-        f"Купи 1 код в <code>@substore_ai</code> и нажми кнопку ниже — бот сам запустит SubHelp API."
+        f"Покупатель: {html.escape(uname)}\n"
+        f"{creds_block}\n"
+        f"Выбери способ: вставь CDK от SubHelp / Лачуги или оформи вручную и нажми «Выполнено вручную»."
     )
     for aid in config.admin_ids:
         try:
@@ -382,7 +426,7 @@ async def handle_terminal_failure(
     # Пробуем проверить CDK-код и вернуть на склад, если не был израсходован
     cdk_status_note = "код не привязан"
     cdk_code = str(refunded_job.get("cdk_code") or "").strip()
-    if cdk_code and refunded_job.get("item_id"):
+    if cdk_code and refunded_job.get("item_id") and str(refunded_job.get("provider") or "subhelp") == "subhelp":
         api_key = (await db.get_setting("subhelp_api_key")).strip()
         if api_key:
             client = SubHelpClient(api_key)
@@ -640,13 +684,265 @@ async def submit_job_to_subhelp(
     return False, err_code
 
 
+_ACTIVATEIT_CDK_ERRORS = {
+    "bad_key",
+    "key_merged",
+    "no_credit",
+    "key_settling",
+    "maintenance",
+    "disabled",
+    "service_closed",
+}
+
+
+def _extract_activateit_order(data: dict[str, Any]) -> tuple[str, str]:
+    """Достаёт (order_id, state) из ответа POST /api/v1/orders."""
+    orders = data.get("orders")
+    if isinstance(orders, list) and orders and isinstance(orders[0], dict):
+        o = orders[0]
+        return str(o.get("id") or ""), str(o.get("state") or "processing")
+    order = data.get("order")
+    if isinstance(order, dict):
+        return str(order.get("id") or ""), str(order.get("state") or "processing")
+    return str(data.get("id") or ""), str(data.get("state") or "processing")
+
+
+async def submit_job_to_activateit(
+    bot: Bot,
+    db: Database,
+    config: Config,
+    job_id: int,
+) -> tuple[bool, str]:
+    """Отправляет задачу активации в https://redeem.activateit.online/api/v1."""
+    job = await db.get_activation_job(job_id)
+    if not job:
+        return False, "not_found"
+
+    cdk_code = str(job.get("cdk_code") or "").strip()
+    if not cdk_code:
+        await db.update_activation_job(job_id, status="queued")
+        return False, "no_cdk"
+
+    creds = decrypt_creds(str(job.get("encrypted_creds") or ""), config.bot_token)
+    if not creds:
+        await handle_terminal_failure(
+            bot,
+            db,
+            config,
+            job,
+            status="failed",
+            reason_code="invalid_account",
+            reason_message="Credentials unavailable",
+        )
+        return False, "missing_creds"
+
+    payload, err_code = build_activateit_account_payload(creds)
+    if not payload:
+        await db.update_activation_job(job_id, status="queued", cdk_code="")
+        job["cdk_code"] = ""
+        await handle_terminal_failure(
+            bot,
+            db,
+            config,
+            job,
+            status="action_required",
+            reason_code=err_code,
+        )
+        return False, err_code
+
+    client = ActivateItClient()
+    res = await client.start_activation(key=cdk_code, payload=payload)
+
+    # При сетевом таймауте проверяем через /orders/list, не создался ли заказ на стороне ActivateIt
+    if res.get("network_error") or res.get("http_status") in (408, 502, 504):
+        listed = await client.list_orders(cdk_code, q=str(job.get("account_email") or ""))
+        orders = (listed.get("data") or {}).get("orders") if listed.get("ok") else None
+        matched = next(
+            (o for o in (orders or []) if isinstance(o, dict) and str(o.get("id") or "")),
+            None,
+        )
+        if matched:
+            res = {"ok": True, "data": {"order": matched}, "retry_after_sec": 18}
+        else:
+            await db.update_activation_job(
+                job_id,
+                status="queued",
+                reason_code="network_timeout",
+                next_poll_delay_sec=20,
+            )
+            for aid in config.admin_ids:
+                try:
+                    await bot.send_message(
+                        aid,
+                        f"⚠️ Сетевой таймаут ActivateIt API на заказе <code>{html.escape(job['job_code'])}</code>.\n"
+                        f"Заказ оставлен в очереди, проверь в /admin → ⚡ SubHelp API.",
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+            return False, "network_timeout"
+
+    # Если ActivateIt отвечает in_progress / dup_account и отдаёт id — подхватываем его в поллинг
+    data = res.get("data") or {}
+    err_code = str(res.get("error_code") or "")
+    if not res.get("ok") and err_code in ("in_progress", "dup_account") and data.get("id"):
+        res = {"ok": True, "data": {"id": data.get("id"), "state": "processing"}, "retry_after_sec": 18}
+        data = res["data"]
+
+    if res.get("ok"):
+        act_id, raw_state = _extract_activateit_order(data)
+        st_l = raw_state.lower()
+        if st_l in ACTIVATEIT_SUCCESS_STATES:
+            mapped_status = "completed"
+        elif st_l in ACTIVATEIT_FAILED_STATES:
+            mapped_status = "failed"
+        else:
+            mapped_status = "processing"
+
+        updated = await db.update_activation_job(
+            job_id,
+            status=mapped_status,
+            provider="activateit",
+            subhelp_activation_id=act_id,
+            reason_code=st_l if mapped_status == "failed" else "",
+            reason_message=str(data.get("message") or ""),
+            next_poll_delay_sec=int(res.get("retry_after_sec") or 18),
+            wipe_creds=True,
+        )
+        fresh = updated or job
+        fresh["item_title"] = job.get("item_title") or "Google AI Pro · 3 мес. (авто)"
+
+        if mapped_status == "completed":
+            await handle_completed_job(bot, db, config, fresh)
+        elif mapped_status == "failed":
+            await handle_terminal_failure(
+                bot,
+                db,
+                config,
+                fresh,
+                status="failed",
+                reason_code=st_l,
+                reason_message=str(data.get("message") or ""),
+            )
+        else:
+            await send_or_update_job_card(bot, db, fresh, force_new_message=False)
+        return True, mapped_status
+
+    err_code = err_code or f"http_{res.get('http_status', 0)}"
+    err_msg = str(res.get("error_message") or "")
+    if err_code in _ACTIVATEIT_CDK_ERRORS:
+        await db.update_activation_job(
+            job_id,
+            status="queued",
+            cdk_code="",
+            reason_code=err_code,
+            reason_message=err_msg,
+        )
+        for aid in config.admin_ids:
+            try:
+                await bot.send_message(
+                    aid,
+                    f"🚨 <b>Ошибка CDK ActivateIt для заказа <code>{html.escape(job['job_code'])}</code>!</b>\n"
+                    f"Код: <code>{html.escape(err_code)}</code>\n"
+                    f"CDK: <code>{mask_cdk(cdk_code)}</code>\n"
+                    f"Сообщение: {html.escape(err_msg[:200])}\n\n"
+                    f"Заказ возвращён в очередь — вставь рабочий CDK в /admin → ⚡ SubHelp API.",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+        return False, err_code
+
+    await handle_terminal_failure(
+        bot,
+        db,
+        config,
+        job,
+        status="failed",
+        reason_code=err_code,
+        reason_message=err_msg,
+    )
+    return False, err_code
+
+
+async def _poll_activateit_job(
+    bot: Bot,
+    db: Database,
+    config: Config,
+    job: dict[str, Any],
+) -> tuple[dict[str, Any], str]:
+    """Опрашивает GET /api/v1/orders/{id} на redeem.activateit.online."""
+    act_id = str(job.get("subhelp_activation_id") or "").strip()
+    if not act_id:
+        return job, "no_activation_id"
+
+    client = ActivateItClient()
+    res = await client.get_order(act_id)
+    if not res.get("ok") or not res.get("data"):
+        delay = int(res.get("retry_after_sec") or 25)
+        await db.update_activation_job(int(job["id"]), next_poll_delay_sec=delay)
+        return job, "poll_retry"
+
+    data = res["data"]
+    raw_state = str(data.get("state") or "processing").strip().lower()
+    err_msg = str(data.get("message") or data.get("error") or "")
+
+    if raw_state in ACTIVATEIT_SUCCESS_STATES:
+        updated = await db.update_activation_job(
+            int(job["id"]),
+            status="completed",
+            reason_code="",
+            reason_message="",
+        )
+        fresh = updated or job
+        fresh["item_title"] = job.get("item_title") or "Google AI Pro · 3 мес. (авто)"
+        fresh["username"] = job.get("username") or ""
+        final = await handle_completed_job(bot, db, config, fresh)
+        return final, "completed"
+
+    if raw_state in ACTIVATEIT_FAILED_STATES:
+        updated = await db.update_activation_job(
+            int(job["id"]),
+            status="failed",
+            reason_code=raw_state,
+            reason_message=err_msg,
+        )
+        fresh = updated or job
+        fresh["item_title"] = job.get("item_title") or "Google AI Pro · 3 мес. (авто)"
+        fresh["username"] = job.get("username") or ""
+        final = await handle_terminal_failure(
+            bot,
+            db,
+            config,
+            fresh,
+            status="failed",
+            reason_code=raw_state,
+            reason_message=err_msg,
+        )
+        return final, "failed"
+
+    updated = await db.update_activation_job(
+        int(job["id"]),
+        status="processing",
+        next_poll_delay_sec=18,
+    )
+    fresh = updated or job
+    fresh["item_title"] = job.get("item_title") or "Google AI Pro · 3 мес. (авто)"
+    fresh["username"] = job.get("username") or ""
+    await send_or_update_job_card(bot, db, fresh, force_new_message=False)
+    return fresh, raw_state
+
+
 async def poll_single_activation_job(
     bot: Bot,
     db: Database,
     config: Config,
     job: dict[str, Any],
 ) -> tuple[dict[str, Any], str]:
-    """Опрашивает GET /api/v1/activations/{id} для одной активной заявки."""
+    """Опрашивает активную заявку в соответствующем провайдере (SubHelp или ActivateIt)."""
+    if str(job.get("provider") or "subhelp") == "activateit":
+        return await _poll_activateit_job(bot, db, config, job)
+
     api_key = (await db.get_setting("subhelp_api_key")).strip()
     if not api_key:
         return job, "no_api_key"
