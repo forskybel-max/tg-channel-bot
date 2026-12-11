@@ -70,6 +70,30 @@ def item_icon_key(item: dict) -> tuple[str, str]:
     return "diamond", "💎"
 
 
+def item_icon_html(item: dict, use_ce: bool = True) -> str:
+    """Возвращает HTML-иконку товара (персональный icon_emoji_id или стандартный фоллбэк)."""
+    custom = str(item.get("icon_emoji_id") or "").strip()
+    if custom:
+        if custom.isdigit():
+            if use_ce:
+                return f'<tg-emoji emoji-id="{custom}">💎</tg-emoji>'
+            return "💎" if item.get("is_paid") else "🎓"
+        return custom
+    key, _ = item_icon_key(item)
+    return ce(key, use_ce)
+
+
+def item_icon_for_button(item: dict, use_ce: bool = True) -> tuple[str | None, str]:
+    """Возвращает (icon_custom_emoji_id, fallback_prefix) для InlineKeyboardButton."""
+    custom = str(item.get("icon_emoji_id") or "").strip()
+    if custom:
+        if custom.isdigit():
+            return (custom if use_ce else None), ("💎" if item.get("is_paid") else "🎓")
+        return None, custom
+    key, fb = item_icon_key(item)
+    return ce_id(key, enabled=use_ce), fb
+
+
 def ce(key: str, enabled: bool = True) -> str:
     """Возвращает HTML-тег анимированного кастомного эмодзи <tg-emoji> или обычный эмодзи."""
     cid, fallback = CUSTOM_EMOJI_MAP.get(key, ("", "•"))

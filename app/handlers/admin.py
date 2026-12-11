@@ -19,7 +19,7 @@ from aiogram.types import (
 
 from app.config import Config
 from app.database import Database
-from app.emojis import ce, ce_id, fmt_usd, item_icon_key
+from app.emojis import ce, ce_id, fmt_usd, item_icon_html
 from app.handlers.payments import notify_purchase_bonuses
 from app.handlers.user import render_screen
 from app.keyboards import (
@@ -61,6 +61,7 @@ class AdminStates(StatesGroup):
     edit_item_field = State()
     edit_item_file = State()
     edit_item_cover = State()
+    edit_item_icon = State()
     add_stock_keys = State()
 
     # Категории
@@ -130,10 +131,9 @@ def _build_restock_message(
     price_str = format_price_badge(item, settings)
     avail_str = str(stock_now) if item.get("stock_mode") == "keys" else "∞"
 
-    ic_key, _ = item_icon_key(item)
     return (
         f"{ce('megaphone', use_ce)} <b>Пополнение товара</b>\n\n"
-        f"{ce(ic_key, use_ce)} <b>{html.escape(item['title'])}</b>\n"
+        f"{item_icon_html(item, use_ce=use_ce)} <b>{html.escape(item['title'])}</b>\n"
         f"{ce('gear', use_ce)} Добавлено: <b>{added_count}</b>\n"
         f"{ce('dollar', use_ce)} Цена: <b>{price_str}</b>\n"
         f"{ce('folder', use_ce)} В наличии: <b>{avail_str}</b>"
@@ -1189,6 +1189,56 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             return
         await state.clear()
         await db.update_item_field(item_id, "cover_photo_id", message.photo[-1].file_id)
+        await show_admin_item(message, bot, item_id)
+
+    @router.callback_query(F.data.startswith("adm:item_icon:"))
+    async def cb_item_icon(call: CallbackQuery, state: FSMContext) -> None:
+        item_id = int((call.data or "").split(":")[-1])
+        await call.answer()
+        await state.set_state(AdminStates.edit_item_icon)
+        await state.update_data(edit_item_id=item_id)
+        await render_screen(
+            call,
+            "✨ <b>Иконка товара (вместо 💎 в каталоге и карточке)</b>\n\n"
+            "Отправьте:\n"
+            "• <b>любой кастомный эмодзи</b> (Telegram Premium) — бот сам вытащит его ID;\n"
+            "• <b>числовой ID</b> кастомного эмодзи (например <code>5796314805564346672</code>);\n"
+            "• <b>обычный эмодзи</b> (например <code>🤖</code> или <code>🔥</code>);\n"
+            "• или <code>-</code>, чтобы вернуть стандартную иконку.",
+            build_cancel_kb(f"adm:item:{item_id}"),
+        )
+
+    @router.message(AdminStates.edit_item_icon)
+    async def process_item_icon(
+        message: Message, state: FSMContext, bot: Bot
+    ) -> None:
+        data = await state.get_data()
+        item_id = int(data["edit_item_id"])
+        raw = (message.text or "").strip()
+
+        if raw == "-":
+            await state.clear()
+            await db.update_item_field(item_id, "icon_emoji_id", "")
+            await show_admin_item(message, bot, item_id)
+            return
+
+        entities = (message.entities or []) + (message.caption_entities or [])
+        ce_list = [e for e in entities if e.type == "custom_emoji" and e.custom_emoji_id]
+        if ce_list:
+            icon_val = str(ce_list[0].custom_emoji_id)
+        elif raw.isdigit() and len(raw) >= 10:
+            icon_val = raw
+        elif raw and len(raw) <= 12:
+            icon_val = raw
+        else:
+            await message.answer(
+                "Отправьте кастомный эмодзи, обычный эмодзи, его числовой ID или <code>-</code> для сброса.",
+                parse_mode="HTML",
+            )
+            return
+
+        await state.clear()
+        await db.update_item_field(item_id, "icon_emoji_id", icon_val)
         await show_admin_item(message, bot, item_id)
 
     @router.callback_query(F.data.startswith("adm:item_cat:"))

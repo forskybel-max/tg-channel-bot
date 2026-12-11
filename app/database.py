@@ -16,6 +16,7 @@ ALLOWED_ITEM_FIELDS = {
     "title",
     "description",
     "cover_photo_id",
+    "icon_emoji_id",
     "content_text",
     "instruction_text",
     "file_id",
@@ -148,6 +149,7 @@ class Database:
                 );
 
                 ALTER TABLE items
+                    ADD COLUMN IF NOT EXISTS icon_emoji_id TEXT NOT NULL DEFAULT '',
                     ADD COLUMN IF NOT EXISTS stock_mode TEXT NOT NULL DEFAULT 'unlimited',
                     ADD COLUMN IF NOT EXISTS subhelp_product TEXT NOT NULL DEFAULT '',
                     ADD COLUMN IF NOT EXISTS price_usd_cents INTEGER NOT NULL DEFAULT 0,
