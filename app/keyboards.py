@@ -1107,25 +1107,32 @@ def build_admin_main_kb(
                     style=ButtonStyle.SUCCESS if pending_orders > 0 else None,
                 ),
                 InlineKeyboardButton(
-                    text="📊 Статистика",
-                    callback_data="adm:stats",
+                    text="📜 Логи покупок",
+                    callback_data="adm:plogs:all:0",
+                    style=ButtonStyle.PRIMARY,
                 ),
             ],
             [
+                InlineKeyboardButton(
+                    text="📊 Статистика",
+                    callback_data="adm:stats",
+                ),
                 InlineKeyboardButton(
                     text="📢 Рассылка по базе",
                     callback_data="adm:broadcast",
                 ),
+            ],
+            [
                 InlineKeyboardButton(
                     text="⚙️ Настройки бота",
                     callback_data="adm:settings",
                 ),
-            ],
-            [
                 InlineKeyboardButton(
                     text="✨ Узнать ID эмодзи",
                     callback_data="adm:emoji_id",
                 ),
+            ],
+            [
                 InlineKeyboardButton(
                     text="🏠 Как пользователь",
                     callback_data="nav:home",

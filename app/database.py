@@ -2218,3 +2218,69 @@ class Database:
                     admin_id,
                 )
                 return dict(updated) if updated else None
+
+    # --- Логи покупок для администратора ---
+
+    async def get_orders_log(
+        self,
+        status_filter: str = "all",
+        limit: int = 8,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Возвращает страницу логов заказов/покупок и общее количество по фильтру."""
+        pool = self._require_pool()
+        where_clause = "TRUE"
+        if status_filter == "paid":
+            where_clause = "o.status = 'paid'"
+        elif status_filter == "pending":
+            where_clause = "o.status = 'pending'"
+        elif status_filter == "refunded":
+            where_clause = "o.status IN ('refunded', 'rejected', 'cancelled')"
+
+        total = await pool.fetchval(
+            f"SELECT COUNT(*) FROM orders o WHERE {where_clause}"
+        )
+        rows = await pool.fetch(
+            f"""
+            SELECT o.*,
+                   COALESCE(i.title, 'Пополнение баланса') AS item_title,
+                   COALESCE(i.stock_mode, '') AS stock_mode,
+                   COALESCE(u.username, '') AS username,
+                   COALESCE(u.full_name, '') AS full_name
+            FROM orders o
+            LEFT JOIN items i ON i.id = o.item_id
+            LEFT JOIN users u ON u.user_id = o.user_id
+            WHERE {where_clause}
+            ORDER BY o.created_at DESC, o.id DESC
+            LIMIT $1 OFFSET $2
+            """,
+            max(1, int(limit)),
+            max(0, int(offset)),
+        )
+        return [dict(r) for r in rows], int(total or 0)
+
+    async def get_purchase_log_summary(self) -> dict[str, int]:
+        """Сводка по оплаченным покупкам и пополнениям для шапки логов."""
+        pool = self._require_pool()
+        row = await pool.fetchrow(
+            """
+            SELECT
+                COUNT(*) FILTER (WHERE status = 'paid' AND order_type = 'item') AS paid_items_count,
+                COALESCE(SUM(amount) FILTER (WHERE status = 'paid' AND order_type = 'item' AND currency = 'USD_CENTS'), 0) AS paid_usd_cents,
+                COALESCE(SUM(amount) FILTER (WHERE status = 'paid' AND order_type = 'item' AND currency = 'XTR'), 0) AS paid_stars,
+                COALESCE(SUM(amount) FILTER (WHERE status = 'paid' AND order_type = 'item' AND currency = 'RUB'), 0) AS paid_rub,
+                COALESCE(SUM(amount) FILTER (WHERE status = 'paid' AND order_type = 'item' AND currency = 'BONUS'), 0) AS paid_bonus,
+                COALESCE(SUM(amount) FILTER (WHERE status = 'paid' AND order_type = 'topup' AND currency = 'USD_CENTS'), 0) AS topups_usd_cents
+            FROM orders
+            """
+        )
+        if not row:
+            return {
+                "paid_items_count": 0,
+                "paid_usd_cents": 0,
+                "paid_stars": 0,
+                "paid_rub": 0,
+                "paid_bonus": 0,
+                "topups_usd_cents": 0,
+            }
+        return {k: int(row[k] or 0) for k in row.keys()}

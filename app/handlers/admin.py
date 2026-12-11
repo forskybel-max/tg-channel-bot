@@ -2387,4 +2387,301 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             pass
         await show_manual_orders_queue(call)
 
+    # ==========================================
+    # ЛОГИ ПОКУПОК (ИСТОРИЯ ЗАКАЗОВ ДЛЯ АДМИНА)
+    # ==========================================
+
+    def _format_order_amount_short(order: dict[str, Any]) -> str:
+        cur = str(order.get("currency") or "")
+        amt = int(order.get("amount") or 0)
+        if cur == "USD_CENTS":
+            return fmt_usd(amt)
+        if cur == "XTR":
+            return f"⭐️ {amt}"
+        if cur == "BONUS":
+            return f"🎁 {amt} бон."
+        if cur == "RUB":
+            return f"{amt} ₽"
+        return f"{amt} {cur}".strip()
+
+    async def show_purchase_logs(
+        event: Message | CallbackQuery,
+        status_filter: str = "all",
+        page: int = 0,
+    ) -> None:
+        valid_filters = ("all", "paid", "pending", "refunded")
+        flt = status_filter if status_filter in valid_filters else "all"
+        per_page = 8
+        page = max(0, int(page))
+
+        orders, total = await db.get_orders_log(
+            status_filter=flt, limit=per_page, offset=page * per_page
+        )
+        total_pages = max(1, (total + per_page - 1) // per_page)
+        if page >= total_pages:
+            page = total_pages - 1
+            orders, total = await db.get_orders_log(
+                status_filter=flt, limit=per_page, offset=page * per_page
+            )
+
+        summary = await db.get_purchase_log_summary()
+        rev_parts: list[str] = []
+        if summary["paid_usd_cents"] > 0:
+            rev_parts.append(fmt_usd(summary["paid_usd_cents"]))
+        if summary["paid_stars"] > 0:
+            rev_parts.append(f"⭐️ {summary['paid_stars']}")
+        if summary["paid_rub"] > 0:
+            rev_parts.append(f"{summary['paid_rub']} ₽")
+        if summary["paid_bonus"] > 0:
+            rev_parts.append(f"🎁 {summary['paid_bonus']} бон.")
+        rev_str = " · ".join(rev_parts) if rev_parts else "$0"
+
+        st_icons = {
+            "paid": "✅",
+            "pending": "⏳",
+            "refunded": "↩️",
+            "rejected": "❌",
+            "cancelled": "🚫",
+        }
+        method_labels = {
+            "stars": "Stars",
+            "cryptobot": "CryptoBot",
+            "binance_uid": "Binance UID",
+            "bep20": "BEP20",
+            "trc20": "TRC20",
+            "balance": "Баланс",
+            "bonus": "Бонусы",
+            "manual": "СБП/Карта",
+        }
+
+        lines = [
+            f"📜 <b>Логи покупок</b> (стр. {page + 1}/{total_pages} · всего: {total})",
+            f"💰 Оплачено товаров: <b>{summary['paid_items_count']}</b> ({rev_str})",
+        ]
+        if summary["topups_usd_cents"] > 0:
+            lines.append(
+                f"💳 Пополнений баланса: <b>{fmt_usd(summary['topups_usd_cents'])}</b>"
+            )
+        lines.append("")
+
+        rows: list[list[InlineKeyboardButton]] = [
+            [
+                InlineKeyboardButton(
+                    text=("• Все" if flt == "all" else "Все"),
+                    callback_data="adm:plogs:all:0",
+                    style=ButtonStyle.PRIMARY if flt == "all" else None,
+                ),
+                InlineKeyboardButton(
+                    text=("• ✅ Оплач." if flt == "paid" else "✅ Оплач."),
+                    callback_data="adm:plogs:paid:0",
+                    style=ButtonStyle.SUCCESS if flt == "paid" else None,
+                ),
+                InlineKeyboardButton(
+                    text=("• ⏳ Ожид." if flt == "pending" else "⏳ Ожид."),
+                    callback_data="adm:plogs:pending:0",
+                    style=ButtonStyle.PRIMARY if flt == "pending" else None,
+                ),
+                InlineKeyboardButton(
+                    text=("• ↩️ Отм." if flt == "refunded" else "↩️ Отм."),
+                    callback_data="adm:plogs:refunded:0",
+                    style=ButtonStyle.DANGER if flt == "refunded" else None,
+                ),
+            ]
+        ]
+
+        if not orders:
+            lines.append("<i>Заказов по выбранному фильтру пока нет.</i>")
+        else:
+            for o in orders:
+                oid = int(o["id"])
+                code = str(o.get("order_code") or oid)
+                st = str(o.get("status") or "")
+                ic = st_icons.get(st, "•")
+                dt_str = (
+                    o["created_at"].strftime("%d.%m %H:%M")
+                    if o.get("created_at")
+                    else "—"
+                )
+                title = html.escape(str(o.get("item_title") or "Заказ"))
+                qty = max(1, int(o.get("quantity") or 1))
+                qty_s = f" ×{qty}" if o.get("order_type") == "item" and qty > 1 else ""
+                amt_s = _format_order_amount_short(o)
+                m_lbl = method_labels.get(
+                    str(o.get("payment_method") or ""),
+                    str(o.get("payment_method") or "").upper(),
+                )
+                uname = (
+                    f"@{html.escape(o['username'])}"
+                    if o.get("username")
+                    else f"ID <code>{o['user_id']}</code>"
+                )
+                lines.append(
+                    f"{ic} <code>{dt_str}</code> · <code>#{html.escape(code)}</code> · "
+                    f"<b>{title}</b>{qty_s}\n"
+                    f"   └ {amt_s} ({m_lbl}) · {uname}"
+                )
+                btn_title = f"{ic} #{code} · {str(o.get('item_title') or 'Заказ')[:22]} ({amt_s})"
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            text=btn_title[:64],
+                            callback_data=f"adm:plog_view:{oid}:{flt}:{page}",
+                        )
+                    ]
+                )
+
+        nav_row: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav_row.append(
+                InlineKeyboardButton(
+                    text="⬅️ Назад", callback_data=f"adm:plogs:{flt}:{page - 1}"
+                )
+            )
+        nav_row.append(
+            InlineKeyboardButton(
+                text="🔄 Обновить", callback_data=f"adm:plogs:{flt}:{page}"
+            )
+        )
+        if page + 1 < total_pages:
+            nav_row.append(
+                InlineKeyboardButton(
+                    text="Вперёд ➡️", callback_data=f"adm:plogs:{flt}:{page + 1}"
+                )
+            )
+        rows.append(nav_row)
+        rows.append([InlineKeyboardButton(text="⬅️ В админку", callback_data="adm:menu")])
+
+        await render_screen(
+            event,
+            "\n".join(lines)[:4096],
+            InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+
+    @router.callback_query(F.data.startswith("adm:plogs:"))
+    async def cb_purchase_logs(call: CallbackQuery, state: FSMContext) -> None:
+        await state.clear()
+        parts = (call.data or "").split(":")
+        flt = parts[2] if len(parts) >= 3 else "all"
+        page = int(parts[3]) if len(parts) >= 4 and parts[3].isdigit() else 0
+        await call.answer()
+        await show_purchase_logs(call, status_filter=flt, page=page)
+
+    @router.callback_query(F.data.startswith("adm:plog_view:"))
+    async def cb_purchase_log_view(call: CallbackQuery) -> None:
+        parts = (call.data or "").split(":")
+        if len(parts) < 3 or not parts[2].isdigit():
+            await call.answer()
+            return
+        order_id = int(parts[2])
+        flt = parts[3] if len(parts) >= 4 else "all"
+        page = int(parts[4]) if len(parts) >= 5 and parts[4].isdigit() else 0
+
+        order = await db.get_order(order_id)
+        if not order:
+            await call.answer("Заказ не найден", show_alert=True)
+            return
+        await call.answer()
+
+        code = html.escape(str(order.get("order_code") or order_id))
+        created_s = (
+            order["created_at"].strftime("%d.%m.%Y %H:%M UTC")
+            if order.get("created_at")
+            else "—"
+        )
+        updated_s = (
+            order["updated_at"].strftime("%d.%m.%Y %H:%M UTC")
+            if order.get("updated_at")
+            else "—"
+        )
+        uname = f"@{order['username']}" if order.get("username") else "без @username"
+        amt_s = _format_order_amount_short(order)
+        item = await db.get_item(int(order["item_id"])) if order.get("item_id") else None
+        is_pending_manual = (
+            bool(item)
+            and item.get("stock_mode") == "manual_order"
+            and order.get("status") == "paid"
+            and not (order.get("delivered_payload") or "").strip()
+        )
+
+        lines = [
+            f"📄 <b>Детали заказа <code>#{code}</code></b> (ID: {order_id})",
+            "",
+            f"• <b>Статус:</b> <code>{html.escape(str(order.get('status') or ''))}</code>",
+            f"• <b>Тип:</b> {'Пополнение баланса' if order.get('order_type') == 'topup' else 'Покупка товара'}",
+            f"• <b>Позиция:</b> <b>{html.escape(str(order.get('item_title') or '—'))}</b> (×{order.get('quantity', 1)})",
+            f"• <b>Оплата:</b> {html.escape(str(order.get('payment_method') or '').upper())} — <b>{html.escape(amt_s)}</b>",
+            f"• <b>Покупатель:</b> <b>{html.escape(str(order.get('full_name') or ''))}</b> ({html.escape(uname)}, <code>{order['user_id']}</code>)",
+            f"• <b>Создан:</b> <code>{created_s}</code>",
+            f"• <b>Обновлён:</b> <code>{updated_s}</code>",
+        ]
+        if order.get("external_invoice_id"):
+            lines.append(
+                f"• <b>Tx / Invoice ID:</b> <code>{html.escape(str(order['external_invoice_id'])[:80])}</code>"
+            )
+        if order.get("receipt_note"):
+            lines.append(
+                f"• <b>Примечание:</b> <i>{html.escape(str(order['receipt_note'])[:250])}</i>"
+            )
+
+        payload = (order.get("delivered_payload") or "").strip()
+        if payload:
+            preview = payload if len(payload) <= 500 else payload[:500] + "…"
+            lines.append("")
+            lines.append(f"📦 <b>Выданные данные:</b>\n<code>{html.escape(preview)}</code>")
+        elif is_pending_manual:
+            lines.append("")
+            lines.append("⏳ <b>Ожидает ручной выдачи администратором!</b>")
+
+        # Если это заказ на автоактивацию SubHelp — показываем статусы задач
+        act_jobs = await db.get_activation_jobs_by_order(order_id)
+        if act_jobs:
+            lines.append("")
+            lines.append("⚡ <b>Автоактивации SubHelp:</b>")
+            for j in act_jobs[:10]:
+                j_st = html.escape(str(j.get("status") or ""))
+                j_em = html.escape(str(j.get("account_email") or "—"))
+                j_code = html.escape(str(j.get("job_code") or f"#{j['id']}"))
+                reason = f" ({html.escape(str(j['reason_code']))})" if j.get("reason_code") else ""
+                lines.append(f"  • <code>{j_code}</code> · <code>{j_em}</code> → <b>{j_st}</b>{reason}")
+
+        kb_rows: list[list[InlineKeyboardButton]] = []
+        if is_pending_manual:
+            kb_rows.append(
+                [
+                    InlineKeyboardButton(
+                        text="📩 Выдать товар",
+                        callback_data=f"adm:mord_deliver:{order_id}",
+                        style=ButtonStyle.SUCCESS,
+                    ),
+                    InlineKeyboardButton(
+                        text="↩️ Возврат",
+                        callback_data=f"adm:mord_refund_ask:{order_id}",
+                        style=ButtonStyle.DANGER,
+                    ),
+                ]
+            )
+        kb_rows.append(
+            [
+                InlineKeyboardButton(
+                    text="💬 Написать покупателю",
+                    callback_data=f"adm:reply:{order['user_id']}",
+                    style=ButtonStyle.PRIMARY,
+                )
+            ]
+        )
+        kb_rows.append(
+            [
+                InlineKeyboardButton(
+                    text="⬅️ К логам покупок",
+                    callback_data=f"adm:plogs:{flt}:{page}",
+                ),
+                InlineKeyboardButton(text="⚙️ Админка", callback_data="adm:menu"),
+            ]
+        )
+        await render_screen(
+            call,
+            "\n".join(lines)[:4096],
+            InlineKeyboardMarkup(inline_keyboard=kb_rows),
+        )
+
     return router
