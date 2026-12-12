@@ -858,7 +858,27 @@ def build_checkout_kb(
     if auto_row:
         rows.append(auto_row)
 
-    # 3. СБП / Карта (ручные реквизиты)
+    # 3. Автооплата СБП (CrystalPay)
+    if (
+        settings.get("enable_crystalpay") == "1"
+        and settings.get("crystalpay_login", "").strip()
+        and settings.get("crystalpay_secret", "").strip()
+        and pricing["total_rub"] > 0
+    ):
+        rows.append(
+            [
+                _btn(
+                    text=f"СБП ({pricing['total_rub']} ₽)",
+                    emoji_key="id_card",
+                    fallback_prefix="🏦",
+                    use_ce=use_ce,
+                    callback_data=f"pay:crystalpay:{item_id}:{quantity}",
+                    style=ButtonStyle.SUCCESS,
+                )
+            ]
+        )
+
+    # 3б. СБП / Карта (ручные реквизиты)
     if (
         settings.get("enable_manual_pay") == "1"
         and settings.get("payment_requisites", "").strip()
@@ -1139,6 +1159,7 @@ def build_admin_main_kb(
 def build_admin_pay_settings_kb(settings: dict[str, str]) -> InlineKeyboardMarkup:
     st_on = "🟢" if settings.get("enable_stars", "1") == "1" else "🔴"
     cb_on = "🟢" if settings.get("enable_cryptobot") == "1" else "🔴"
+    cp_on = "🟢" if settings.get("enable_crystalpay") == "1" else "🔴"
     bal_on = "🟢" if settings.get("enable_balance", "1") == "1" else "🔴"
     trc_on = "🟢" if settings.get("enable_trc20") == "1" else "🔴"
     bep_on = "🟢" if settings.get("enable_bep20") == "1" else "🔴"
@@ -1220,6 +1241,30 @@ def build_admin_pay_settings_kb(settings: dict[str, str]) -> InlineKeyboardMarku
                 InlineKeyboardButton(
                     text="🔑 Токен CryptoBot",
                     callback_data="adm:set_edit:cryptobot_token",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"{cp_on} СБП Авто (CrystalPay)",
+                    callback_data="adm:pay_toggle:enable_crystalpay",
+                ),
+                InlineKeyboardButton(
+                    text="🧪 Тест CrystalPay",
+                    callback_data="adm:crystalpay_test",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="👤 Логин кассы",
+                    callback_data="adm:set_edit:crystalpay_login",
+                ),
+                InlineKeyboardButton(
+                    text="🔐 Secret",
+                    callback_data="adm:set_edit:crystalpay_secret",
+                ),
+                InlineKeyboardButton(
+                    text="🧂 Salt",
+                    callback_data="adm:set_edit:crystalpay_salt",
                 ),
             ],
             [

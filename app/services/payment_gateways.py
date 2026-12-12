@@ -301,3 +301,102 @@ class CryptoBotClient:
         if not items:
             return "unknown"
         return str(items[0].get("status", "unknown"))
+
+
+class CrystalPayClient:
+    """
+    Асинхронный клиент CrystalPay API v2 (https://api.crystalpay.io/v2) для автооплаты по СБП / картам / крипте.
+    Авторизация через auth_login + auth_secret, подпись вебхуков: sha1(f"{id}:{salt}").
+    """
+
+    BASE_URL = "https://api.crystalpay.io/v2"
+
+    def __init__(self, auth_login: str, auth_secret: str, salt: str = ""):
+        self.auth_login = auth_login.strip()
+        self.auth_secret = auth_secret.strip()
+        self.salt = salt.strip()
+
+    async def _post(self, endpoint: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "auth_login": self.auth_login,
+            "auth_secret": self.auth_secret,
+        }
+        if payload:
+            body.update(payload)
+
+        timeout = aiohttp.ClientTimeout(total=20)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(
+                f"{self.BASE_URL}/{endpoint.lstrip('/')}",
+                json=body,
+                headers={"Content-Type": "application/json"},
+            ) as resp:
+                text = await resp.text()
+                try:
+                    data = json.loads(text) if text else {}
+                except Exception:
+                    raise RuntimeError(f"CrystalPay HTTP {resp.status}: {text[:200]}")
+
+                if resp.status >= 400 or data.get("error"):
+                    errs = data.get("errors")
+                    if isinstance(errs, list) and errs:
+                        err_msg = "; ".join(str(e) for e in errs)
+                    else:
+                        err_msg = str(data.get("message") or data.get("error") or text[:200])
+                    raise RuntimeError(f"CrystalPay API error: {err_msg}")
+                return data
+
+    async def get_me(self) -> dict[str, Any]:
+        """Проверяет auth_login и auth_secret и возвращает данные кассы."""
+        return await self._post("me/info/")
+
+    async def create_invoice(
+        self,
+        amount_rub: int | float,
+        description: str,
+        extra: str,
+        redirect_url: str = "",
+        callback_url: str = "",
+        lifetime: int = 60,
+    ) -> dict[str, Any]:
+        """Создаёт счёт в RUB и возвращает invoice_id + url на страницу оплаты (СБП и др.)."""
+        req: dict[str, Any] = {
+            "amount": round(float(amount_rub), 2),
+            "amount_currency": "RUB",
+            "type": "purchase",
+            "lifetime": max(1, min(4320, int(lifetime))),
+            "description": description[:255],
+            "extra": extra[:255],
+        }
+        if redirect_url:
+            req["redirect_url"] = redirect_url
+        if callback_url:
+            req["callback_url"] = callback_url
+
+        data = await self._post("invoice/create/", req)
+        inv_id = str(data.get("id") or "").strip()
+        pay_url = str(data.get("url") or "").strip()
+        if not inv_id or not pay_url:
+            raise RuntimeError(f"CrystalPay вернул неполный ответ: {data}")
+        return {
+            "invoice_id": inv_id,
+            "url": pay_url,
+            "raw": data,
+        }
+
+    async def get_invoice_state(self, invoice_id: str) -> str:
+        """Возвращает состояние инвойса: payed / notpayed / processing / wrongamount / failed."""
+        inv_id = str(invoice_id).strip()
+        if not inv_id:
+            return "unknown"
+        data = await self._post("invoice/info/", {"id": inv_id})
+        return str(data.get("state") or "unknown").strip().lower()
+
+    @staticmethod
+    def verify_callback_signature(invoice_id: str, signature: str, salt: str) -> bool:
+        """Проверяет SHA-1 подпись callback-уведомления: sha1(f'{invoice_id}:{salt}')."""
+        if not invoice_id or not signature or not salt:
+            return False
+        raw = f"{invoice_id.strip()}:{salt.strip()}"
+        expected = hashlib.sha1(raw.encode("utf-8")).hexdigest().lower()
+        return hmac.compare_digest(expected, signature.strip().lower())

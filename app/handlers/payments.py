@@ -1,5 +1,7 @@
 import html
 import logging
+import math
+import os
 import re
 from datetime import datetime, timezone
 
@@ -33,6 +35,7 @@ from app.services.binance_watcher import (
 from app.services.delivery import deliver_item_content, notify_admins_manual_order
 from app.services.payment_gateways import (
     CryptoBotClient,
+    CrystalPayClient,
     calculate_order_pricing,
     format_milli_usdt,
 )
@@ -113,6 +116,122 @@ async def notify_purchase_bonuses(bot: Bot, db: Database, buyer_id: int) -> int:
             pass
 
     return buyer_bonus
+
+
+async def finalize_crystalpay_order(
+    bot: Bot, db: Database, config: Config, order_id: int
+) -> bool:
+    """
+    Атомарно завершает оплаченный заказ CrystalPay (вызывается и из webhook, и из кнопки проверки).
+    Возвращает True, если заказ был переведён в paid именно этим вызовом.
+    """
+    completed, keys = await db.complete_order_atomically(order_id)
+    if not completed:
+        return False
+
+    settings = await db.get_all_settings()
+    use_ce = settings.get("use_custom_emoji", "1") == "1"
+    user_id = int(completed["user_id"])
+
+    inv_chat_id = completed.get("invoice_chat_id")
+    inv_msg_id = completed.get("invoice_message_id")
+    if inv_chat_id and inv_msg_id:
+        try:
+            await bot.delete_message(chat_id=int(inv_chat_id), message_id=int(inv_msg_id))
+        except Exception:
+            pass
+
+    order_full = await db.get_order(order_id) or completed
+    u_name = order_full.get("username") or ""
+    full_name = order_full.get("full_name") or f"ID {user_id}"
+    uname_str = f"@{u_name}" if u_name else "без @username"
+
+    if completed["order_type"] == "topup":
+        u = await db.get_user(user_id)
+        amt_cents = int(completed["amount"])
+        bal = fmt_usd(int(u["balance_cents"])) if u else fmt_usd(amt_cents)
+        try:
+            await bot.send_message(
+                chat_id=user_id,
+                text=(
+                    f"{ce('check_box', use_ce)} <b>Баланс успешно пополнен на {fmt_usd(amt_cents)} через СБП!</b>\n"
+                    f"Счёт: <code>#{completed['order_code']}</code>\n"
+                    f"{ce('money_bag', use_ce)} Текущий баланс: <b>{bal}</b>"
+                ),
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+        for admin_id in config.admin_ids:
+            try:
+                await bot.send_message(
+                    admin_id,
+                    f"🏦 <b>Пополнение баланса по СБП (CrystalPay)!</b>\n"
+                    f"Счёт: <code>#{completed['order_code']}</code>\n"
+                    f"Сумма: <b>{fmt_usd(amt_cents)}</b>\n"
+                    f"Пользователь: <b>{html.escape(full_name)}</b> ({uname_str}, <code>{user_id}</code>)",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+        return True
+
+    item = (
+        await db.get_item(int(completed["item_id"]))
+        if completed.get("item_id")
+        else None
+    )
+    buyer_bonus = await notify_purchase_bonuses(bot, db, user_id)
+    qty = int(completed.get("quantity") or 1)
+    if item:
+        await deliver_item_content(
+            bot,
+            user_id,
+            item,
+            order_code=completed["order_code"],
+            delivered_keys=keys,
+            payment_kind="crystalpay",
+            bonus_earned=buyer_bonus,
+            use_ce=use_ce,
+            order_id=int(completed["id"]),
+            quantity=qty,
+        )
+
+    amt_str = (
+        f"{completed['amount']} ₽"
+        if completed.get("currency") == "RUB"
+        else fmt_usd(int(completed["amount"]))
+    )
+    item_title = item["title"] if item else str(order_full.get("item_title") or "Товар")
+    if item and item.get("stock_mode") == "manual_order":
+        await notify_admins_manual_order(
+            bot,
+            config.admin_ids,
+            order_id=int(completed["id"]),
+            order_code=completed["order_code"],
+            item_title=item_title,
+            quantity=qty,
+            payment_label="СБП (CrystalPay)",
+            amount_str=amt_str,
+            buyer_id=user_id,
+            buyer_name=full_name,
+            buyer_username=u_name,
+        )
+    else:
+        for admin_id in config.admin_ids:
+            try:
+                await bot.send_message(
+                    admin_id,
+                    f"🏦 <b>Авто-продажа по СБП (CrystalPay)!</b>\n"
+                    f"Заказ: <code>#{completed['order_code']}</code>\n"
+                    f"Товар: <b>{html.escape(item_title)}</b> (×{qty})\n"
+                    f"Сумма: <b>{amt_str}</b>\n"
+                    f"Покупатель: <b>{html.escape(full_name)}</b> ({uname_str}, <code>{user_id}</code>)",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+    return True
 
 
 def setup_payments_router(config: Config, db: Database) -> Router:
@@ -536,6 +655,104 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         )
         await render_screen(call, text, kb)
 
+    # ==========================================
+    # 2Б. CRYSTALPAY (АВТООПЛАТА СБП)
+    # ==========================================
+
+    @router.callback_query(F.data.startswith("pay:crystalpay:"))
+    async def cb_pay_crystalpay(call: CallbackQuery, bot: Bot) -> None:
+        parts = (call.data or "").split(":")
+        if len(parts) < 4 or not (parts[2].isdigit() and parts[3].isdigit()):
+            await call.answer()
+            return
+
+        item_id, qty = int(parts[2]), int(parts[3])
+        item = await db.get_item(item_id)
+        if not item or not item.get("is_active"):
+            await call.answer("Товар недоступен", show_alert=True)
+            return
+
+        if item.get("stock_mode") == "keys" and int(item.get("stock_count") or 0) < qty:
+            await call.answer("Недостаточно товара на складе!", show_alert=True)
+            return
+
+        settings = await db.get_all_settings()
+        use_ce = settings.get("use_custom_emoji", "1") == "1"
+        login = settings.get("crystalpay_login", "").strip()
+        sec = settings.get("crystalpay_secret", "").strip()
+        salt = settings.get("crystalpay_salt", "").strip()
+        if settings.get("enable_crystalpay") != "1" or not login or not sec:
+            await call.answer("Автооплата по СБП временно недоступна", show_alert=True)
+            return
+
+        pricing = calculate_order_pricing(item, qty, settings)
+        rub_amount = int(pricing["total_rub"])
+        if rub_amount <= 0:
+            await call.answer("Не задана цена в рублях", show_alert=True)
+            return
+
+        await call.answer("Создаю ссылку на оплату СБП...")
+        order_id, order_code = await db.create_order(
+            user_id=call.from_user.id,
+            item_id=item_id,
+            payment_method="crystalpay",
+            amount=rub_amount,
+            currency="RUB",
+            status="pending",
+            quantity=qty,
+        )
+
+        me = await bot.get_me()
+        bot_url = f"https://t.me/{me.username}" if me and me.username else ""
+        ext_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+        cb_url = f"{ext_url}/webhook/crystalpay" if ext_url else ""
+
+        client = CrystalPayClient(auth_login=login, auth_secret=sec, salt=salt)
+        try:
+            inv = await client.create_invoice(
+                amount_rub=rub_amount,
+                description=f"Заказ #{order_code}: {item['title']} (×{qty})",
+                extra=f"order:{order_id}:{order_code}",
+                redirect_url=bot_url,
+                callback_url=cb_url,
+            )
+            pool = db._require_pool()
+            await pool.execute(
+                "UPDATE orders SET external_invoice_id = $2 WHERE id = $1",
+                order_id,
+                inv["invoice_id"],
+            )
+            pay_url = inv["url"]
+        except Exception as exc:
+            logger.exception("CrystalPay create_invoice error: %s", exc)
+            await db.cancel_order(order_id, call.from_user.id)
+            if call.message:
+                await call.message.answer(
+                    "⚠️ Не удалось создать счёт СБП (CrystalPay). Попробуйте чуть позже или выберите другой способ оплаты."
+                )
+            return
+
+        text = (
+            f"{ce('pig', use_ce)} <b>Оплата заказа</b> <code>#{order_code}</code>\n"
+            f"{'─' * 22}\n\n"
+            f"{ce('id_card', use_ce)} <b>Способ: СБП (автооплата)</b>\n"
+            f"— К оплате: <code>{rub_amount} ₽</code>\n"
+            f"— Товар: <b>{html.escape(item['title'])}</b> (×{qty})\n\n"
+            f"<blockquote>{ce('warn', use_ce)} Нажмите «Перейти к оплате» ниже, выберите СБП и оплатите счёт — "
+            f"бот выдаст товар автоматически (или нажмите «Проверить оплату»).</blockquote>"
+        )
+        kb = build_invoice_kb(
+            order_id=order_id,
+            amount_copy="",
+            address_copy="",
+            pay_url=pay_url,
+            is_auto_check=True,
+            use_ce=use_ce,
+        )
+        sent_msg = await render_screen(call, text, kb)
+        if sent_msg:
+            await db.set_order_invoice_message(order_id, sent_msg.chat.id, sent_msg.message_id)
+
     @router.callback_query(F.data.startswith("pay:check:"))
     async def cb_pay_check(call: CallbackQuery, bot: Bot) -> None:
         raw_id = (call.data or "").split(":")[-1]
@@ -583,6 +800,50 @@ def setup_payments_router(config: Config, db: Database) -> Router:
                 return
             await call.answer(
                 "⏳ Платёж пока не найден. Убедитесь, что перевели точную сумму с 3 знаками после запятой, и нажмите ещё раз через 15–30 секунд!",
+                show_alert=True,
+            )
+            return
+
+        # Автопроверка для СБП (CrystalPay)
+        if order.get("payment_method") == "crystalpay":
+            settings = await db.get_all_settings()
+            login = settings.get("crystalpay_login", "").strip()
+            sec = settings.get("crystalpay_secret", "").strip()
+            salt = settings.get("crystalpay_salt", "").strip()
+            ext_id = str(order.get("external_invoice_id") or "").strip()
+            if not login or not sec or not ext_id:
+                await call.answer("Не удалось проверить счёт СБП", show_alert=True)
+                return
+
+            client = CrystalPayClient(auth_login=login, auth_secret=sec, salt=salt)
+            try:
+                inv_state = await client.get_invoice_state(ext_id)
+            except Exception as exc:
+                logger.warning("CrystalPay check error: %s", exc)
+                await call.answer(
+                    "Ошибка связи с CrystalPay, попробуйте через пару секунд",
+                    show_alert=True,
+                )
+                return
+
+            if inv_state == "payed":
+                done = await finalize_crystalpay_order(bot, db, config, order_id)
+                if done:
+                    await call.answer("✅ Оплата по СБП подтверждена!")
+                else:
+                    await call.answer("✅ Этот заказ уже оплачен и выдан!", show_alert=True)
+                return
+
+            if inv_state in ("failed", "cancelled", "canceled", "expired"):
+                await db.cancel_order(order_id, call.from_user.id)
+                await call.answer(
+                    "❌ Этот счёт отменён или истёк. Создайте новый счёт.",
+                    show_alert=True,
+                )
+                return
+
+            await call.answer(
+                "⏳ Оплата по СБП пока не поступила. Оплатите по ссылке и нажмите «Проверить оплату» через пару секунд!",
                 show_alert=True,
             )
             return
@@ -1244,9 +1505,28 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             stars_rate = max(1, int(settings.get("stars_per_usd", "77") or "77"))
         except ValueError:
             stars_rate = 77
+        try:
+            rub_rate = max(1, int(settings.get("rub_per_usd", "95") or "95"))
+        except ValueError:
+            rub_rate = 95
         stars_cost = max(1, round((usd_cents / 100.0) * stars_rate))
+        rub_cost = max(1, math.ceil((usd_cents / 100.0) * rub_rate))
 
         rows: list[list[InlineKeyboardButton]] = []
+        if (
+            settings.get("enable_crystalpay") == "1"
+            and settings.get("crystalpay_login", "").strip()
+            and settings.get("crystalpay_secret", "").strip()
+        ):
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"🏦 СБП · {rub_cost} ₽ (авто)",
+                        callback_data=f"topup:pay:crystalpay:{usd_cents}",
+                        style=ButtonStyle.SUCCESS,
+                    )
+                ]
+            )
         binance_row: list[InlineKeyboardButton] = []
         has_b_keys = bool(
             settings.get("binance_api_key", "").strip()
@@ -1337,6 +1617,75 @@ def setup_payments_router(config: Config, db: Database) -> Router:
                 currency="XTR",
                 prices=[LabeledPrice(label=f"Баланс {fmt_usd(usd_cents)}", amount=stars_cost)],
             )
+            return
+
+        if method == "crystalpay":
+            login = settings.get("crystalpay_login", "").strip()
+            sec = settings.get("crystalpay_secret", "").strip()
+            salt = settings.get("crystalpay_salt", "").strip()
+            if settings.get("enable_crystalpay") != "1" or not login or not sec:
+                await call.answer("Автооплата по СБП не настроена", show_alert=True)
+                return
+            try:
+                rub_rate = max(1, int(settings.get("rub_per_usd", "95") or "95"))
+            except ValueError:
+                rub_rate = 95
+            rub_amount = max(1, math.ceil((usd_cents / 100.0) * rub_rate))
+            await call.answer("Создаю ссылку на оплату СБП...")
+            order_id, code = await db.create_order(
+                user_id=call.from_user.id,
+                item_id=None,
+                payment_method="crystalpay",
+                amount=usd_cents,
+                currency="USD_CENTS",
+                status="pending",
+                order_type="topup",
+            )
+            me = await bot.get_me()
+            bot_url = f"https://t.me/{me.username}" if me and me.username else ""
+            ext_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+            cb_url = f"{ext_url}/webhook/crystalpay" if ext_url else ""
+
+            client = CrystalPayClient(auth_login=login, auth_secret=sec, salt=salt)
+            try:
+                inv = await client.create_invoice(
+                    amount_rub=rub_amount,
+                    description=f"Пополнение баланса #{code} ({fmt_usd(usd_cents)})",
+                    extra=f"topup:{order_id}:{code}",
+                    redirect_url=bot_url,
+                    callback_url=cb_url,
+                )
+                pool = db._require_pool()
+                await pool.execute(
+                    "UPDATE orders SET external_invoice_id = $2 WHERE id = $1",
+                    order_id,
+                    inv["invoice_id"],
+                )
+                pay_url = inv["url"]
+            except Exception as exc:
+                logger.warning("CrystalPay topup error: %s", exc)
+                await db.cancel_order(order_id, call.from_user.id)
+                await call.message.answer("⚠️ Ошибка создания счёта СБП (CrystalPay).")
+                return
+
+            sent_msg = await render_screen(
+                call,
+                f"{ce('pig', use_ce)} <b>Пополнение баланса</b> <code>#{code}</code>\n"
+                f"{'─' * 22}\n\n"
+                f"{ce('id_card', use_ce)} <b>Способ: СБП (автооплата)</b>\n"
+                f"— К оплате: <code>{rub_amount} ₽</code> (зачисление: <b>{fmt_usd(usd_cents)}</b>)\n\n"
+                f"<blockquote>{ce('warn', use_ce)} Оплатите по СБП — баланс пополнится автоматически (или нажмите «Проверить оплату»).</blockquote>",
+                build_invoice_kb(
+                    order_id=order_id,
+                    amount_copy="",
+                    address_copy="",
+                    pay_url=pay_url,
+                    is_auto_check=True,
+                    use_ce=use_ce,
+                ),
+            )
+            if sent_msg:
+                await db.set_order_invoice_message(order_id, sent_msg.chat.id, sent_msg.message_id)
             return
 
         if method == "cryptobot":
