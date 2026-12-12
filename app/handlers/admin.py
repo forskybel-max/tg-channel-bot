@@ -43,8 +43,10 @@ from app.services.payment_gateways import (
 from app.services.subhelp_client import SubHelpClient
 from app.services.subhelp_watcher import (
     dispatch_queued_jobs_from_stock,
+    handle_admin_refund_job,
     handle_completed_job,
     handle_terminal_failure,
+    request_client_reenter_creds,
     submit_job_to_activateit,
     submit_job_to_subhelp,
 )
@@ -2056,6 +2058,10 @@ def setup_admin_router(config: Config, db: Database) -> Router:
                         callback_data=f"adm:act_manual_ok:{jid}",
                     ),
                     InlineKeyboardButton(
+                        text="🔄 Данные",
+                        callback_data=f"adm:act_reenter:{jid}",
+                    ),
+                    InlineKeyboardButton(
                         text="↩️",
                         callback_data=f"adm:act_refund_ask:{jid}",
                         style=ButtonStyle.DANGER,
@@ -2136,6 +2142,9 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         message: Message, state: FSMContext, bot: Bot
     ) -> None:
         cdk = (message.text or "").strip()
+        # Если вставили полную ссылку вида https://subhelp.pro/gemini=G3M-..., берём сам код после '='
+        if cdk.startswith(("http://", "https://")) and "=" in cdk:
+            cdk = cdk.rsplit("=", 1)[-1].strip()
         try:
             await message.delete()
         except Exception:
@@ -2214,6 +2223,32 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             ),
         )
 
+    @router.callback_query(F.data.startswith("adm:act_reenter:"))
+    async def cb_act_reenter(call: CallbackQuery, bot: Bot) -> None:
+        raw_id = (call.data or "").split(":")[-1]
+        if not raw_id.isdigit():
+            await call.answer()
+            return
+        job_id = int(raw_id)
+        job = await db.get_activation_job(job_id)
+        if not job or job.get("status") != "queued":
+            await call.answer("Эта заявка уже не в очереди!", show_alert=True)
+            return
+        res = await request_client_reenter_creds(bot, db, config, job)
+        if not res:
+            await call.answer("Не удалось запросить повторный ввод", show_alert=True)
+            return
+        await call.answer("🔄 Запрос на повторный ввод отправлен клиенту!", show_alert=True)
+        try:
+            await call.message.edit_text(
+                f"🔄 <b>Запрошены новые данные у клиента по <code>{html.escape(job['job_code'])}</code></b>\n"
+                f"Аккаунт: <code>{html.escape(job['account_email'])}</code>\n"
+                f"Оплата сохранена, старые данные удалены. Клиенту отправлена кнопка «Ввести данные заново».",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+
     @router.callback_query(F.data.startswith("adm:act_refund_ok:"))
     async def cb_act_refund_ok(call: CallbackQuery, bot: Bot) -> None:
         raw_id = (call.data or "").split(":")[-1]
@@ -2226,12 +2261,11 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             await call.answer("Возврат уже выполнен ранее", show_alert=True)
             return
         await call.answer("Возвращаю средства на баланс...")
-        await handle_terminal_failure(
+        await handle_admin_refund_job(
             bot,
             db,
             config,
             job,
-            status="failed",
             reason_code="temporarily_unavailable",
             reason_message="Refunded by admin",
         )

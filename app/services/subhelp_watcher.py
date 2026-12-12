@@ -346,6 +346,8 @@ async def notify_admins_queued_job(
     bot: Bot,
     config: Config,
     job: dict[str, Any],
+    *,
+    failure_note: str = "",
 ) -> None:
     """Шлёт админам алерт о заказе с данными аккаунта под спойлером и выбором способа активации."""
     job_id = int(job["id"])
@@ -394,26 +396,57 @@ async def notify_admins_queued_job(
             ],
             [
                 InlineKeyboardButton(
+                    text="🔄 Запросить данные у клиента заново",
+                    callback_data=f"adm:act_reenter:{job_id}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
                     text="↩️ Вернуть деньги на баланс",
                     callback_data=f"adm:act_refund_ask:{job_id}",
                 )
             ],
         ]
     )
+    if failure_note:
+        header = f"⚠️ <b>Активация не прошла — заказ возвращён в выбор способа!</b>\n{failure_note}\n\n"
+    else:
+        header = "🚨 <b>Новая заявка на активацию!</b>\n\n"
     msg = (
-        f"🚨 <b>Новая заявка на активацию!</b>\n\n"
+        f"{header}"
         f"Заказ: <code>{job_code}</code>\n"
         f"Товар: <b>{title}</b> ({amount_str})\n"
         f"Аккаунт: <code>{email}</code>\n"
         f"Покупатель: {html.escape(uname)}\n"
         f"{creds_block}\n"
-        f"Выбери способ: вставь CDK от SubHelp / Лачуги или оформи вручную и нажми «Выполнено вручную»."
+        f"Выбери способ активации, запроси новые данные у клиента (если данные неверные) или оформи возврат."
     )
     for aid in config.admin_ids:
         try:
             await bot.send_message(aid, msg, parse_mode="HTML", reply_markup=kb)
         except Exception:
             pass
+
+
+async def _check_and_return_cdk(db: Database, job: dict[str, Any]) -> str:
+    """Проверяет привязанный SubHelp CDK и возвращает на склад, если он ещё valid=True."""
+    cdk_code = str(job.get("cdk_code") or "").strip()
+    if not cdk_code or not job.get("item_id"):
+        return "код не привязан"
+    if str(job.get("provider") or "subhelp") != "subhelp":
+        return f"код {mask_cdk(cdk_code)} (провайдер {job.get('provider')})"
+    api_key = (await db.get_setting("subhelp_api_key")).strip()
+    if not api_key:
+        return f"ключ API не задан, код {mask_cdk(cdk_code)} не проверен"
+    client = SubHelpClient(api_key)
+    chk = await client.check_code(str(job.get("product") or "gemini"), cdk_code)
+    valid_flag = (chk.get("data") or {}).get("valid") if chk.get("ok") else None
+    if valid_flag is True:
+        await db.return_stock_key(int(job["item_id"]), cdk_code)
+        return f"код {mask_cdk(cdk_code)} проверен (valid=true) и возвращён на склад ✅"
+    if valid_flag is False:
+        return f"код {mask_cdk(cdk_code)} помечен недоступным (valid=false) ⚠️"
+    return f"статус кода {mask_cdk(cdk_code)} не подтверждён (valid=null) — проверь вручную"
 
 
 async def handle_terminal_failure(
@@ -427,65 +460,110 @@ async def handle_terminal_failure(
     reason_message: str = "",
 ) -> dict[str, Any]:
     """
-    Обрабатывает ошибку активации БЕЗ автоматического возврата средств:
-    1. Атомарно переводит задачу в failed/action_required и затирает секреты (оплата остаётся активной).
-    2. Проверяет CDK через POST /codes/check — если valid=True, возвращает код обратно на склад.
-    3. Показывает клиенту карточку ошибки с кнопкой «🔑 Ввести данные заново» и уведомляет админа.
+    Обрабатывает ошибку активации БЕЗ отмены заказа и БЕЗ возврата средств:
+    1. Проверяет CDK через POST /codes/check — если valid=True, возвращает код на склад.
+    2. Возвращает заявку обратно в статус queued (сохраняя encrypted_creds и ротируя Idempotency-Key).
+    3. Отправляет админу меню выбора способа активации с причиной ошибки и кнопкой «Запросить данные у клиента заново».
     """
     job_id = int(job["id"])
+    cdk_status_note = await _check_and_return_cdk(db, job)
+    prev_subhelp_id = str(job.get("subhelp_activation_id") or "")
+
+    updated = await db.update_activation_job(
+        job_id,
+        status="queued",
+        cdk_code="",
+        subhelp_activation_id="",
+        reason_code=reason_code,
+        reason_message=reason_message,
+        rotate_idempotency_key=True,
+    )
+    queued_job = updated or job
+    queued_job["item_title"] = job.get("item_title") or "Google AI Pro · 3 мес. (авто)"
+    queued_job["username"] = job.get("username") or ""
+
+    # Карточку клиента держим в очереди без паники (не закрываем заказ)
+    await send_or_update_job_card(bot, db, queued_job, force_new_message=False)
+
+    err_detail = f"Причина: <code>{html.escape(reason_code or 'unknown')}</code>"
+    if reason_message:
+        err_detail += f"\nДетали: <i>{html.escape(str(reason_message)[:250])}</i>"
+    err_detail += f"\nCDK: {html.escape(cdk_status_note)}"
+    if prev_subhelp_id:
+        err_detail += f"\nID попытки: <code>{html.escape(prev_subhelp_id)}</code>"
+
+    await notify_admins_queued_job(bot, config, queued_job, failure_note=err_detail)
+    return queued_job
+
+
+async def request_client_reenter_creds(
+    bot: Bot,
+    db: Database,
+    config: Config,
+    job: dict[str, Any],
+    *,
+    reason_code: str = "",
+    reason_message: str = "",
+) -> dict[str, Any] | None:
+    """
+    По кнопке админа: затирает плохие данные, НЕ возвращает деньги,
+    освобождает слот заказа и отправляет клиенту карточку с кнопкой «Ввести данные заново».
+    """
+    job_id = int(job["id"])
+    r_code = reason_code or str(job.get("reason_code") or "invalid_account")
+    r_msg = reason_message or str(job.get("reason_message") or "")
     failed_job = await db.mark_activation_job_failed(
         job_id,
-        status=status,
+        status="action_required",
+        reason_code=r_code,
+        reason_message=r_msg,
+    )
+    if not failed_job:
+        return None
+    failed_job["item_title"] = job.get("item_title") or "Google AI Pro · 3 мес. (авто)"
+    failed_job["username"] = job.get("username") or ""
+    await send_or_update_job_card(bot, db, failed_job, force_new_message=True)
+    return failed_job
+
+
+async def handle_admin_refund_job(
+    bot: Bot,
+    db: Database,
+    config: Config,
+    job: dict[str, Any],
+    *,
+    reason_code: str = "temporarily_unavailable",
+    reason_message: str = "Refunded by admin",
+) -> dict[str, Any] | None:
+    """Ручной возврат средств на баланс клиента по подтверждению админа."""
+    job_id = int(job["id"])
+    cdk_status_note = await _check_and_return_cdk(db, job)
+    refunded_job = await db.refund_failed_activation_job(
+        job_id,
+        status="failed",
         reason_code=reason_code,
         reason_message=reason_message,
     )
-    if not failed_job:
-        # Уже был обработан ранее — просто перечитаем актуальное состояние
-        fresh = await db.get_activation_job(job_id)
-        return fresh or job
+    if not refunded_job:
+        return None
+    refunded_job["item_title"] = job.get("item_title") or "Google AI Pro · 3 мес. (авто)"
+    refunded_job["username"] = job.get("username") or ""
+    await send_or_update_job_card(bot, db, refunded_job, force_new_message=True)
 
-    # Сохраняем display-поля
-    failed_job["item_title"] = job.get("item_title") or "Google AI Pro · 3 мес. (авто)"
-    failed_job["username"] = job.get("username") or ""
-
-    # Пробуем проверить CDK-код и вернуть на склад, если не был израсходован
-    cdk_status_note = "код не привязан"
-    cdk_code = str(failed_job.get("cdk_code") or "").strip()
-    if cdk_code and failed_job.get("item_id") and str(failed_job.get("provider") or "subhelp") == "subhelp":
-        api_key = (await db.get_setting("subhelp_api_key")).strip()
-        if api_key:
-            client = SubHelpClient(api_key)
-            chk = await client.check_code(str(failed_job.get("product") or "gemini"), cdk_code)
-            valid_flag = (chk.get("data") or {}).get("valid") if chk.get("ok") else None
-            if valid_flag is True:
-                await db.return_stock_key(int(failed_job["item_id"]), cdk_code)
-                cdk_status_note = f"код {mask_cdk(cdk_code)} проверен (valid=true) и возвращён на склад ✅"
-            elif valid_flag is False:
-                cdk_status_note = f"код {mask_cdk(cdk_code)} помечен недоступным (valid=false) ⚠️"
-            else:
-                cdk_status_note = f"статус кода {mask_cdk(cdk_code)} не подтверждён (valid=null) — проверь вручную"
-        else:
-            cdk_status_note = f"ключ API не задан, код {mask_cdk(cdk_code)} не проверен"
-
-    await send_or_update_job_card(bot, db, failed_job, force_new_message=True)
-
-    # Уведомление админам (без секретов!)
+    amount_str = fmt_usd(int(refunded_job.get("refund_cents") or 0))
     for aid in config.admin_ids:
         try:
             await bot.send_message(
                 aid,
-                f"❌ <b>Автоактивация <code>{html.escape(failed_job['job_code'])}</code> не выполнена</b>\n"
-                f"Аккаунт: <code>{html.escape(failed_job['account_email'])}</code>\n"
-                f"Причина: <code>{html.escape(reason_code or 'unknown')}</code>\n"
-                f"Статус оплаты: <b>сохранена</b> (клиент может ввести данные повторно)\n"
-                f"CDK: {html.escape(cdk_status_note)}\n"
-                f"SubHelp ID: <code>{html.escape(failed_job.get('subhelp_activation_id') or '—')}</code>",
+                f"↩️ <b>Возврат по заявке <code>{html.escape(refunded_job['job_code'])}</code> выполнен</b>\n"
+                f"Аккаунт: <code>{html.escape(refunded_job['account_email'])}</code>\n"
+                f"Возвращено клиенту: <b>+{amount_str}</b> на баланс\n"
+                f"CDK: {html.escape(cdk_status_note)}",
                 parse_mode="HTML",
             )
         except Exception:
             pass
-
-    return failed_job
+    return refunded_job
 
 
 async def handle_completed_job(
@@ -634,7 +712,7 @@ async def submit_job_to_subhelp(
         retryable = bool(data.get("retryable", False))
         delay_sec = int(res.get("retry_after_sec") or 18)
 
-        # Мгновенно затираем encrypted_creds — SubHelp принял заявку!
+        # Не затираем encrypted_creds до завершения активации — при ошибке админ сможет повторить другим способом
         updated = await db.update_activation_job(
             job_id,
             status=act_status,
@@ -643,7 +721,7 @@ async def submit_job_to_subhelp(
             reason_message=r_msg,
             retryable=retryable,
             next_poll_delay_sec=delay_sec,
-            wipe_creds=True,
+            wipe_creds=False,
         )
         fresh = updated or job
         fresh["item_title"] = job.get("item_title") or "Google AI Pro · 3 мес. (авто)"
@@ -670,9 +748,8 @@ async def submit_job_to_subhelp(
     err_msg = str(err.get("message") or "")
 
     if err_code in _CDK_SIDE_ERROR_CODES:
-        # Проблема со стороны CDK/ключа админа — НЕ списываем деньги клиента впустую,
-        # возвращаем в очередь и ротируем Idempotency-Key под будущий новый код.
-        await db.update_activation_job(
+        # Проблема со стороны CDK/ключа админа — возвращаем в выбор активации
+        updated = await db.update_activation_job(
             job_id,
             status="queued",
             cdk_code="",
@@ -680,19 +757,15 @@ async def submit_job_to_subhelp(
             reason_message=err_msg,
             rotate_idempotency_key=True,
         )
-        for aid in config.admin_ids:
-            try:
-                await bot.send_message(
-                    aid,
-                    f"🚨 <b>Ошибка CDK/API для заказа <code>{html.escape(job['job_code'])}</code>!</b>\n"
-                    f"Код: <code>{html.escape(err_code)}</code>\n"
-                    f"CDK: <code>{mask_cdk(cdk_code)}</code>\n"
-                    f"Сообщение: {html.escape(err_msg[:200])}\n\n"
-                    f"Заказ возвращён в очередь — вставь рабочий CDK в /admin → ⚡ SubHelp API.",
-                    parse_mode="HTML",
-                )
-            except Exception:
-                pass
+        queued_job = updated or job
+        queued_job["item_title"] = job.get("item_title") or "Google AI Pro · 3 мес. (авто)"
+        queued_job["username"] = job.get("username") or ""
+        note = (
+            f"Ошибка CDK SubHelp: <code>{html.escape(err_code)}</code>\n"
+            f"CDK: <code>{mask_cdk(cdk_code)}</code>"
+            + (f"\nДетали: <i>{html.escape(err_msg[:200])}</i>" if err_msg else "")
+        )
+        await notify_admins_queued_job(bot, config, queued_job, failure_note=note)
         return False, err_code
 
     # Ошибка валидации аккаунта (invalid_account и т.п.) -> возврат на баланс клиенту + возврат CDK на склад
@@ -831,7 +904,7 @@ async def submit_job_to_activateit(
             reason_code=st_l if mapped_status == "failed" else "",
             reason_message=str(data.get("message") or ""),
             next_poll_delay_sec=int(res.get("retry_after_sec") or 18),
-            wipe_creds=True,
+            wipe_creds=False,
         )
         fresh = updated or job
         fresh["item_title"] = job.get("item_title") or "Google AI Pro · 3 мес. (авто)"
@@ -855,26 +928,22 @@ async def submit_job_to_activateit(
     err_code = err_code or f"http_{res.get('http_status', 0)}"
     err_msg = str(res.get("error_message") or "")
     if err_code in _ACTIVATEIT_CDK_ERRORS:
-        await db.update_activation_job(
+        updated = await db.update_activation_job(
             job_id,
             status="queued",
             cdk_code="",
             reason_code=err_code,
             reason_message=err_msg,
         )
-        for aid in config.admin_ids:
-            try:
-                await bot.send_message(
-                    aid,
-                    f"🚨 <b>Ошибка CDK ActivateIt для заказа <code>{html.escape(job['job_code'])}</code>!</b>\n"
-                    f"Код: <code>{html.escape(err_code)}</code>\n"
-                    f"CDK: <code>{mask_cdk(cdk_code)}</code>\n"
-                    f"Сообщение: {html.escape(err_msg[:200])}\n\n"
-                    f"Заказ возвращён в очередь — вставь рабочий CDK в /admin → ⚡ SubHelp API.",
-                    parse_mode="HTML",
-                )
-            except Exception:
-                pass
+        queued_job = updated or job
+        queued_job["item_title"] = job.get("item_title") or "Google AI Pro · 3 мес. (авто)"
+        queued_job["username"] = job.get("username") or ""
+        note = (
+            f"Ошибка CDK ActivateIt: <code>{html.escape(err_code)}</code>\n"
+            f"CDK: <code>{mask_cdk(cdk_code)}</code>"
+            + (f"\nДетали: <i>{html.escape(err_msg[:200])}</i>" if err_msg else "")
+        )
+        await notify_admins_queued_job(bot, config, queued_job, failure_note=note)
         return False, err_code
 
     await handle_terminal_failure(
