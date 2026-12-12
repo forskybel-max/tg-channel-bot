@@ -1241,9 +1241,9 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         settings = await db.get_all_settings()
         use_ce = settings.get("use_custom_emoji", "1") == "1"
         try:
-            stars_rate = max(1, int(settings.get("stars_per_usd", "55") or "55"))
+            stars_rate = max(1, int(settings.get("stars_per_usd", "77") or "77"))
         except ValueError:
-            stars_rate = 55
+            stars_rate = 77
         stars_cost = max(1, round((usd_cents / 100.0) * stars_rate))
 
         rows: list[list[InlineKeyboardButton]] = []
@@ -1326,7 +1326,7 @@ def setup_payments_router(config: Config, db: Database) -> Router:
 
         if method == "stars":
             await call.answer()
-            stars_rate = max(1, int(settings.get("stars_per_usd", "55") or "55"))
+            stars_rate = max(1, int(settings.get("stars_per_usd", "77") or "77"))
             stars_cost = max(1, round((usd_cents / 100.0) * stars_rate))
             await bot.send_invoice(
                 chat_id=call.message.chat.id,

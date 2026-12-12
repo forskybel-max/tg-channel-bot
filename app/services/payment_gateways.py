@@ -39,9 +39,9 @@ def calculate_order_pricing(
 ) -> dict[str, int]:
     qty = max(1, int(quantity))
     try:
-        stars_per_usd = max(1, int(settings.get("stars_per_usd", "55") or "55"))
+        stars_per_usd = max(1, int(settings.get("stars_per_usd", "77") or "77"))
     except ValueError:
-        stars_per_usd = 55
+        stars_per_usd = 77
     try:
         rub_per_usd = max(1, int(settings.get("rub_per_usd", "95") or "95"))
     except ValueError:

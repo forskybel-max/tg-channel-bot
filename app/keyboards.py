@@ -1234,7 +1234,7 @@ def build_admin_pay_settings_kb(settings: dict[str, str]) -> InlineKeyboardMarku
             ],
             [
                 InlineKeyboardButton(
-                    text=f"⭐️ Курс: {settings.get('stars_per_usd', '55')} ⭐️ / $1",
+                    text=f"⭐️ Курс: {settings.get('stars_per_usd', '77')} ⭐️ / $1",
                     callback_data="adm:set_edit:stars_per_usd",
                 ),
                 InlineKeyboardButton(

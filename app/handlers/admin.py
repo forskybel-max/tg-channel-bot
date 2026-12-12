@@ -1706,7 +1706,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             "bep20_address": "🟡 Отправьте ваш кошелёк <b>USDT BEP-20</b> (или <code>-</code>):",
             "binance_uid": "🟡 Отправьте ваш <b>Binance UID</b> (или <code>-</code>):",
             "payment_requisites": "🏦 Отправьте реквизиты <b>СБП / карты</b> (или <code>-</code>):",
-            "stars_per_usd": "⭐️ Сколько Telegram Stars брать за $1 (например: <code>55</code>):",
+            "stars_per_usd": "⭐️ Сколько Telegram Stars брать за $1 (например: <code>77</code>):",
             "rub_per_usd": "₽ Курс рубля к $1 для расчёта СБП (например: <code>95</code>):",
             "welcome_text": "👋 Отправьте новый приветственный текст для /start:",
             "info_text": "ℹ️ Отправьте новый текст «О проекте»:",
@@ -2414,7 +2414,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             return cents, 0, f"{fmt_usd(cents)} на баланс"
         settings = await db.get_all_settings()
         if currency == "XTR":
-            rate = max(1, int(settings.get("stars_per_usd", "55") or "55"))
+            rate = max(1, int(settings.get("stars_per_usd", "77") or "77"))
             cents = max(1, round((amount / rate) * 100))
             return cents, 0, f"{fmt_usd(cents)} на баланс"
         if currency == "RUB":

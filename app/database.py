@@ -316,7 +316,7 @@ class Database:
                     "Переведите точную сумму по реквизитам выше, затем нажмите "
                     "<b>«✅ Я оплатил»</b> и отправьте скриншот чека."
                 ),
-                "stars_per_usd": "55",
+                "stars_per_usd": "77",
                 "rub_per_usd": "95",
                 "ref_join_bonus": "1",
                 "ref_first_buy_bonus": "15",
