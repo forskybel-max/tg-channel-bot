@@ -1445,7 +1445,8 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             f"<code>email|password|12345678|87654321</code>\n"
             f"• Ваше сообщение с паролем будет <b>сразу удалено из чата</b> после получения.\n"
             f"• При ошибке активации <b>деньги автоматически вернутся на баланс</b>."
-            f"</blockquote>"
+            f"</blockquote>\n\n"
+            f'📖 <a href="https://telegra.ph/Instrukciya-Google-AI-Pro-NeuroAdmin-12-11-2">Подробная инструкция (как получить ключ 2FA)</a>'
         )
         await render_screen(call, text, build_cancel_kb("nav:my_items"))
 
