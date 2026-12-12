@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from aiogram import Bot
+from aiogram.enums import ButtonStyle
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -111,12 +112,17 @@ def render_activation_card(
                 str(job.get("reason_code") or ""),
                 str(job.get("reason_message") or ""),
             )
-        refund_line = (
-            f"{ce('check_box', use_ce)} <b>+{amount_str} вернулись на баланс.</b>"
-            if job.get("refunded")
-            else f"⏳ Возврат <b>{amount_str}</b> обрабатывается."
-        )
-        status_label = "Не выполнен · Возврат на баланс" if job.get("refunded") else "Не выполнен"
+        is_refunded = bool(job.get("refunded"))
+        order_id = job.get("order_id")
+        if is_refunded:
+            footer_line = f"{ce('check_box', use_ce)} <b>+{amount_str} вернулись на баланс.</b>"
+            status_label = "Не выполнен · Возврат на баланс"
+        else:
+            footer_line = (
+                "💡 <b>Оплата сохранена</b> — исправьте данные и отправьте их заново "
+                "(повторно платить не нужно)."
+            )
+            status_label = "Ошибка активации · Повторите ввод"
         text = (
             f"❌ <b>Заказ <code>{job_code}</code> не выполнен</b>\n"
             f"{item_title}\n\n"
@@ -127,25 +133,44 @@ def render_activation_card(
             f"Прошло  <b>{elapsed}</b>"
             f"</blockquote>\n\n"
             f"<b>Решение:</b> {solution_html}\n\n"
-            f"{refund_line}"
+            f"{footer_line}"
         )
         rows: list[list[InlineKeyboardButton]] = []
-        if show_profile_btn and profile_guide_url:
+        if not is_refunded and order_id:
             rows.append(
                 [
                     InlineKeyboardButton(
-                        text="📜 Как удалить профиль",
-                        url=profile_guide_url,
+                        text="🔑 Ввести данные заново",
+                        callback_data=f"act:enter:{int(order_id)}",
+                        style=ButtonStyle.SUCCESS,
                     )
                 ]
             )
+        guide_row: list[InlineKeyboardButton] = [
+            InlineKeyboardButton(
+                text="📖 Инструкция 2FA",
+                url="https://telegra.ph/Instrukciya-Google-AI-Pro-NeuroAdmin-12-11-2",
+            )
+        ]
+        if show_profile_btn and profile_guide_url:
+            guide_row.append(
+                InlineKeyboardButton(
+                    text="📜 Как удалить профиль",
+                    url=profile_guide_url,
+                )
+            )
+        rows.append(guide_row)
         bottom_row: list[InlineKeyboardButton] = []
-        if item_id:
+        if is_refunded and item_id:
             bottom_row.append(
                 InlineKeyboardButton(
                     text="⌛️ Попробовать снова",
                     callback_data=f"item:view:{int(item_id)}",
                 )
+            )
+        else:
+            bottom_row.append(
+                InlineKeyboardButton(text="💬 Поддержка", callback_data="nav:support")
             )
         bottom_row.append(InlineKeyboardButton(text="↩️ Меню", callback_data="nav:home"))
         rows.append(bottom_row)
@@ -402,38 +427,38 @@ async def handle_terminal_failure(
     reason_message: str = "",
 ) -> dict[str, Any]:
     """
-    Обрабатывает окончательную ошибку активации:
-    1. Атомарно возвращает refund_cents на баланс пользователя (ровно 1 раз) и затирает секреты.
+    Обрабатывает ошибку активации БЕЗ автоматического возврата средств:
+    1. Атомарно переводит задачу в failed/action_required и затирает секреты (оплата остаётся активной).
     2. Проверяет CDK через POST /codes/check — если valid=True, возвращает код обратно на склад.
-    3. Показывает клиенту карточку ошибки и возврата (Скрины 2–3) и уведомляет админа.
+    3. Показывает клиенту карточку ошибки с кнопкой «🔑 Ввести данные заново» и уведомляет админа.
     """
     job_id = int(job["id"])
-    refunded_job = await db.refund_failed_activation_job(
+    failed_job = await db.mark_activation_job_failed(
         job_id,
         status=status,
         reason_code=reason_code,
         reason_message=reason_message,
     )
-    if not refunded_job:
+    if not failed_job:
         # Уже был обработан ранее — просто перечитаем актуальное состояние
         fresh = await db.get_activation_job(job_id)
         return fresh or job
 
     # Сохраняем display-поля
-    refunded_job["item_title"] = job.get("item_title") or "Google AI Pro · 3 мес. (авто)"
-    refunded_job["username"] = job.get("username") or ""
+    failed_job["item_title"] = job.get("item_title") or "Google AI Pro · 3 мес. (авто)"
+    failed_job["username"] = job.get("username") or ""
 
     # Пробуем проверить CDK-код и вернуть на склад, если не был израсходован
     cdk_status_note = "код не привязан"
-    cdk_code = str(refunded_job.get("cdk_code") or "").strip()
-    if cdk_code and refunded_job.get("item_id") and str(refunded_job.get("provider") or "subhelp") == "subhelp":
+    cdk_code = str(failed_job.get("cdk_code") or "").strip()
+    if cdk_code and failed_job.get("item_id") and str(failed_job.get("provider") or "subhelp") == "subhelp":
         api_key = (await db.get_setting("subhelp_api_key")).strip()
         if api_key:
             client = SubHelpClient(api_key)
-            chk = await client.check_code(str(refunded_job.get("product") or "gemini"), cdk_code)
+            chk = await client.check_code(str(failed_job.get("product") or "gemini"), cdk_code)
             valid_flag = (chk.get("data") or {}).get("valid") if chk.get("ok") else None
             if valid_flag is True:
-                await db.return_stock_key(int(refunded_job["item_id"]), cdk_code)
+                await db.return_stock_key(int(failed_job["item_id"]), cdk_code)
                 cdk_status_note = f"код {mask_cdk(cdk_code)} проверен (valid=true) и возвращён на склад ✅"
             elif valid_flag is False:
                 cdk_status_note = f"код {mask_cdk(cdk_code)} помечен недоступным (valid=false) ⚠️"
@@ -442,26 +467,25 @@ async def handle_terminal_failure(
         else:
             cdk_status_note = f"ключ API не задан, код {mask_cdk(cdk_code)} не проверен"
 
-    await send_or_update_job_card(bot, db, refunded_job, force_new_message=True)
+    await send_or_update_job_card(bot, db, failed_job, force_new_message=True)
 
     # Уведомление админам (без секретов!)
-    amount_str = fmt_usd(int(refunded_job.get("refund_cents") or 0))
     for aid in config.admin_ids:
         try:
             await bot.send_message(
                 aid,
-                f"❌ <b>Автоактивация <code>{html.escape(refunded_job['job_code'])}</code> не выполнена</b>\n"
-                f"Аккаунт: <code>{html.escape(refunded_job['account_email'])}</code>\n"
+                f"❌ <b>Автоактивация <code>{html.escape(failed_job['job_code'])}</code> не выполнена</b>\n"
+                f"Аккаунт: <code>{html.escape(failed_job['account_email'])}</code>\n"
                 f"Причина: <code>{html.escape(reason_code or 'unknown')}</code>\n"
-                f"Возврат клиенту: <b>+{amount_str}</b> на баланс\n"
+                f"Статус оплаты: <b>сохранена</b> (клиент может ввести данные повторно)\n"
                 f"CDK: {html.escape(cdk_status_note)}\n"
-                f"SubHelp ID: <code>{html.escape(refunded_job.get('subhelp_activation_id') or '—')}</code>",
+                f"SubHelp ID: <code>{html.escape(failed_job.get('subhelp_activation_id') or '—')}</code>",
                 parse_mode="HTML",
             )
         except Exception:
             pass
 
-    return refunded_job
+    return failed_job
 
 
 async def handle_completed_job(

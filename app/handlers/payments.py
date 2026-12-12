@@ -1414,8 +1414,12 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             return
 
         existing_jobs = await db.get_activation_jobs_by_order(order_id)
+        used_jobs = [
+            j for j in existing_jobs
+            if j.get("status") not in ("failed", "action_required") or j.get("refunded")
+        ]
         qty = max(1, int(order.get("quantity") or 1))
-        remaining = qty - len(existing_jobs)
+        remaining = qty - len(used_jobs)
         if remaining <= 0:
             await call.answer("Все аккаунты по этому заказу уже отправлены в работу!", show_alert=True)
             return
@@ -1444,7 +1448,7 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             f"• Также поддерживаются 2 разных 8-значных резервных кода: "
             f"<code>email|password|12345678|87654321</code>\n"
             f"• Ваше сообщение с паролем будет <b>сразу удалено из чата</b> после получения.\n"
-            f"• При ошибке активации <b>деньги автоматически вернутся на баланс</b>."
+            f"• При ошибке активации <b>оплата сохраняется</b> — можно исправить данные и повторить ввод."
             f"</blockquote>\n\n"
             f'📖 <a href="https://telegra.ph/Instrukciya-Google-AI-Pro-NeuroAdmin-12-11-2">Подробная инструкция (как получить ключ 2FA)</a>'
         )
@@ -1476,8 +1480,12 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             return
 
         existing_jobs = await db.get_activation_jobs_by_order(order_id)
+        used_jobs = [
+            j for j in existing_jobs
+            if j.get("status") not in ("failed", "action_required") or j.get("refunded")
+        ]
         qty = max(1, int(order.get("quantity") or 1))
-        remaining = qty - len(existing_jobs)
+        remaining = qty - len(used_jobs)
         if remaining <= 0:
             await state.clear()
             await message.answer("Все аккаунты по этому заказу уже приняты в работу.")

@@ -1957,7 +1957,9 @@ class Database:
                    COUNT(j.id)::int AS submitted_count
             FROM orders o
             JOIN items i ON i.id = o.item_id
-            LEFT JOIN activation_jobs j ON j.order_id = o.id
+            LEFT JOIN activation_jobs j
+              ON j.order_id = o.id
+             AND (j.status NOT IN ('failed', 'action_required') OR j.refunded = TRUE)
             WHERE o.user_id = $1
               AND o.status = 'paid'
               AND o.order_type = 'item'
@@ -2034,6 +2036,52 @@ class Database:
             "SELECT COUNT(*) FROM activation_jobs WHERE status = 'queued'"
         )
         return int(val or 0)
+
+    async def mark_activation_job_failed(
+        self,
+        job_id: int,
+        *,
+        status: str = "failed",
+        reason_code: str | None = None,
+        reason_message: str | None = None,
+    ) -> dict[str, Any] | None:
+        """
+        Атомарно переводит задачу в failed/action_required и затирает секреты БЕЗ возврата средств.
+        Позволяет пользователю исправить данные и повторно отправить аккаунт по тому же заказу.
+        """
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    """
+                    SELECT * FROM activation_jobs
+                    WHERE id = $1
+                    FOR UPDATE
+                    """,
+                    job_id,
+                )
+                if not row:
+                    return None
+                if row["status"] in ("failed", "action_required", "completed") or row["refunded"]:
+                    return None
+
+                updated = await conn.fetchrow(
+                    """
+                    UPDATE activation_jobs
+                    SET status = $2,
+                        reason_code = COALESCE($3, reason_code),
+                        reason_message = COALESCE($4, reason_message),
+                        encrypted_creds = '',
+                        updated_at = NOW()
+                    WHERE id = $1
+                    RETURNING *
+                    """,
+                    job_id,
+                    status,
+                    reason_code,
+                    reason_message,
+                )
+                return dict(updated) if updated else None
 
     async def refund_failed_activation_job(
         self,
