@@ -298,10 +298,6 @@ class Database:
                 "enable_cryptobot": "0",
                 "cryptobot_token": "",
                 "cryptobot_testnet": "0",
-                "enable_crystalpay": "0",
-                "crystalpay_login": "",
-                "crystalpay_secret": "",
-                "crystalpay_salt": "",
                 "enable_trc20": "0",
                 "trc20_address": "",
                 "enable_bep20": "0",
@@ -1552,28 +1548,6 @@ class Database:
             WHERE o.id = $1
             """,
             order_id,
-        )
-        return dict(row) if row else None
-
-    async def get_order_by_external_invoice_id(
-        self, external_invoice_id: str
-    ) -> dict[str, Any] | None:
-        ext_id = str(external_invoice_id or "").strip()
-        if not ext_id:
-            return None
-        pool = self._require_pool()
-        row = await pool.fetchrow(
-            """
-            SELECT o.*, COALESCE(i.title, 'Пополнение баланса') AS item_title,
-                   u.username, u.full_name
-            FROM orders o
-            LEFT JOIN items i ON i.id = o.item_id
-            JOIN users u ON u.user_id = o.user_id
-            WHERE o.external_invoice_id = $1
-            ORDER BY o.id DESC
-            LIMIT 1
-            """,
-            ext_id,
         )
         return dict(row) if row else None
 

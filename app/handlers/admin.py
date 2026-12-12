@@ -2,7 +2,6 @@ import asyncio
 import html
 import json
 import logging
-import os
 from typing import Any
 
 from aiogram import Bot, F, Router
@@ -39,7 +38,6 @@ from app.services.payment_gateways import (
     BinanceClient,
     BinanceGeoBlockError,
     CryptoBotClient,
-    CrystalPayClient,
     parse_bulk_discounts,
 )
 from app.services.subhelp_client import SubHelpClient
@@ -259,25 +257,12 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         b_sec = "✅ задан" if s.get("binance_api_secret") else "❌ нет"
         b_prx = "✅ задан" if s.get("binance_proxy") else "нет (напрямую)"
         cb_status = "✅ токен задан" if s.get("cryptobot_token") else "❌ нет токена"
-        cp_login = f"<code>{html.escape(s['crystalpay_login'])}</code>" if s.get("crystalpay_login") else "❌ нет"
-        cp_sec = "✅ задан" if s.get("crystalpay_secret") else "❌ нет"
-        cp_salt = "✅ задан" if s.get("crystalpay_salt") else "❌ нет"
-        ext_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
-        cp_webhook = (
-            f"<code>{html.escape(ext_url)}/webhook/crystalpay</code>"
-            if ext_url
-            else "<code>https://ВАШ-ДОМЕН/webhook/crystalpay</code>"
-        )
         trc_s = f"<code>{html.escape(s['trc20_address'])}</code>" if s.get("trc20_address") else "не задан"
         bep_s = f"<code>{html.escape(s['bep20_address'])}</code>" if s.get("bep20_address") else "не задан"
         uid_s = f"<code>{html.escape(s['binance_uid'])}</code>" if s.get("binance_uid") else "не задан"
 
         text = (
             "💳 <b>Автоматические платёжные системы</b>\n\n"
-            f"🏦 <b>СБП Автооплата (CrystalPay):</b>\n"
-            f"• Логин кассы: {cp_login}\n"
-            f"• Secret: {cp_sec} | Salt: {cp_salt}\n"
-            f"• Callback URL: {cp_webhook}\n\n"
             f"🟡 <b>Binance Auto-Pay (без проверки чеков!):</b>\n"
             f"• API Key: {b_key} | Secret: {b_sec}\n"
             f"• Прокси: {b_prx}\n"
@@ -285,47 +270,10 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             f"• USDT BEP-20: {bep_s}\n"
             f"• USDT TRC-20: {trc_s}\n\n"
             f"💎 <b>CryptoBot API:</b> {cb_status}\n\n"
-            f"<i>💡 Для CrystalPay вставьте Логин кассы, Secret и Salt, нажмите «🧪 Тест CrystalPay» и включите переключатель.</i>"
+            f"<i>💡 Создайте в Binance → Управление API ключ с <b>ЕДИНСТВЕННОЙ</b> галочкой "
+            f"<b>Enable Reading (Только чтение)</b>, вставьте Key + Secret, укажите свой UID/адреса и нажмите «🧪 Проверить подключение Binance»!</i>"
         )
         await render_screen(event, text, build_admin_pay_settings_kb(s))
-
-    @router.callback_query(F.data == "adm:crystalpay_test")
-    async def cb_crystalpay_test(call: CallbackQuery) -> None:
-        s = await db.get_all_settings()
-        login = s.get("crystalpay_login", "").strip()
-        sec = s.get("crystalpay_secret", "").strip()
-        salt = s.get("crystalpay_salt", "").strip()
-        if not login or not sec:
-            await call.answer(
-                "Сначала укажите Логин кассы и Secret от CrystalPay!",
-                show_alert=True,
-            )
-            return
-
-        await call.answer("Проверяю подключение к api.crystalpay.io...")
-        client = CrystalPayClient(auth_login=login, auth_secret=sec, salt=salt)
-        try:
-            info = await client.get_me()
-            name = html.escape(str(info.get("name") or login))
-            salt_note = (
-                "🔒 Salt задан (вебхуки защищены подписью)."
-                if salt
-                else "⚠️ Salt не указан — добавьте Salt, чтобы работала мгновенная автовыдача по вебхуку!"
-            )
-            if call.message:
-                await call.message.answer(
-                    f"✅ <b>CrystalPay подключен!</b>\n"
-                    f"• Касса: <b>{name}</b> (<code>{html.escape(login)}</code>)\n"
-                    f"{salt_note}\n\n"
-                    f"Включите переключатель <b>🟢 СБП Авто (CrystalPay)</b>, чтобы кнопка появилась у покупателей.",
-                    parse_mode="HTML",
-                )
-        except Exception as exc:
-            if call.message:
-                await call.message.answer(
-                    f"❌ <b>Ошибка подключения CrystalPay:</b>\n<code>{html.escape(str(exc))}</code>",
-                    parse_mode="HTML",
-                )
 
     @router.callback_query(F.data == "adm:binance_test")
     async def cb_binance_test(call: CallbackQuery) -> None:
@@ -1697,9 +1645,6 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             "binance_api_secret",
             "binance_proxy",
             "cryptobot_token",
-            "crystalpay_login",
-            "crystalpay_secret",
-            "crystalpay_salt",
             "trc20_address",
             "bep20_address",
             "binance_uid",
@@ -1759,22 +1704,6 @@ def setup_admin_router(config: Config, db: Database) -> Router:
                 "Формат: <code>http://user:pass@ip:port</code> (или <code>-</code>, чтобы работать напрямую):"
             ),
             "cryptobot_token": "🔑 Отправьте API Token из <code>@CryptoBot → Crypto Pay → Мои приложения</code> (или <code>-</code> чтобы очистить):",
-            "crystalpay_login": (
-                "👤 <b>CrystalPay Логин кассы</b>\n\n"
-                "Отправьте логин вашей кассы CrystalPay (например: <code>neuroadmin</code>), "
-                "или <code>-</code>, чтобы очистить."
-            ),
-            "crystalpay_secret": (
-                "🔐 <b>CrystalPay Secret</b>\n\n"
-                "Отправьте ваш <code>Secret</code> ключ от кассы CrystalPay (или <code>-</code>, чтобы очистить).\n"
-                "<i>Сообщение автоматически удалится из чата после сохранения.</i>"
-            ),
-            "crystalpay_salt": (
-                "🧂 <b>CrystalPay Salt</b>\n\n"
-                "Отправьте ваш <code>Salt</code> ключ от кассы CrystalPay (нужен для проверки подписи вебхуков, "
-                "или <code>-</code>, чтобы очистить).\n"
-                "<i>Сообщение автоматически удалится из чата после сохранения.</i>"
-            ),
             "trc20_address": "🔺 Отправьте ваш кошелёк <b>USDT TRC-20</b> (или <code>-</code>):",
             "bep20_address": "🟡 Отправьте ваш кошелёк <b>USDT BEP-20</b> (или <code>-</code>):",
             "binance_uid": "🟡 Отправьте ваш <b>Binance UID</b> (или <code>-</code>):",
@@ -1827,14 +1756,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             val = "" if raw == "-" else raw
 
         # Удаляем сообщение с секретными ключами из истории чата Telegram
-        if key in (
-            "binance_api_key",
-            "binance_api_secret",
-            "cryptobot_token",
-            "crystalpay_secret",
-            "crystalpay_salt",
-            "subhelp_api_key",
-        ):
+        if key in ("binance_api_key", "binance_api_secret", "cryptobot_token", "subhelp_api_key"):
             try:
                 await message.delete()
             except Exception:
@@ -2664,7 +2586,6 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         method_labels = {
             "stars": "Stars",
             "cryptobot": "CryptoBot",
-            "crystalpay": "СБП (CrystalPay)",
             "binance_uid": "Binance UID",
             "bep20": "BEP20",
             "trc20": "TRC20",

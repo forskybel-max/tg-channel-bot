@@ -9,13 +9,12 @@ from aiogram import Bot, Dispatcher
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BotCommand, BotCommandScopeChat, BotCommandScopeDefault
 
-from app.config import Config, load_config
+from app.config import load_config
 from app.database import Database
 from app.handlers.admin import setup_admin_router
-from app.handlers.payments import finalize_crystalpay_order, setup_payments_router
+from app.handlers.payments import setup_payments_router
 from app.handlers.user import setup_user_router
 from app.services.binance_watcher import binance_watcher_task
-from app.services.payment_gateways import CrystalPayClient
 from app.services.subhelp_watcher import subhelp_watcher_task
 
 
@@ -29,77 +28,19 @@ def setup_logging() -> None:
     logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
 
 
-async def start_healthcheck_server(
-    port: int, bot: Bot, db: Database, config: Config
-) -> web.AppRunner:
-    """HTTP-сервер для Healthcheck (Render / Koyeb / Railway) и вебхуков оплаты (CrystalPay)."""
-    log = logging.getLogger("webhook")
-
+async def start_healthcheck_server(port: int) -> web.AppRunner:
+    """HTTP Healthcheck для облачного деплоя (Render / Koyeb / Railway)."""
     async def handle_health(_request: web.Request) -> web.Response:
         return web.json_response({"status": "ok", "service": "tg_channel_bot"})
-
-    async def handle_crystalpay_webhook(request: web.Request) -> web.Response:
-        try:
-            data = await request.json()
-        except Exception:
-            return web.Response(status=400, text="invalid json")
-
-        inv_id = str(data.get("id") or "").strip()
-        signature = str(data.get("signature") or "").strip()
-        state = str(data.get("state") or "").strip().lower()
-        extra = str(data.get("extra") or "").strip()
-
-        settings = await db.get_all_settings()
-        salt = settings.get("crystalpay_salt", "").strip()
-        if not CrystalPayClient.verify_callback_signature(inv_id, signature, salt):
-            log.warning("CrystalPay webhook rejected: invalid signature for id=%s", inv_id)
-            return web.Response(status=401, text="invalid signature")
-
-        log.info(
-            "CrystalPay webhook received: id=%s state=%s extra=%s",
-            inv_id,
-            state,
-            extra,
-        )
-
-        if state != "payed":
-            return web.json_response({"ok": True, "ignored_state": state})
-
-        order_id: int | None = None
-        if extra.startswith(("order:", "topup:")):
-            parts = extra.split(":")
-            if len(parts) >= 2 and parts[1].isdigit():
-                order_id = int(parts[1])
-
-        if order_id is None and inv_id:
-            order_row = await db.get_order_by_external_invoice_id(inv_id)
-            if order_row:
-                order_id = int(order_row["id"])
-
-        if order_id is not None:
-            try:
-                await finalize_crystalpay_order(bot, db, config, order_id)
-            except Exception as exc:
-                log.exception(
-                    "CrystalPay finalize_crystalpay_order(%s) error: %s",
-                    order_id,
-                    exc,
-                )
-                return web.Response(status=500, text="internal error")
-
-        return web.json_response({"ok": True})
 
     app = web.Application()
     app.router.add_get("/", handle_health)
     app.router.add_get("/health", handle_health)
-    app.router.add_post("/webhook/crystalpay", handle_crystalpay_webhook)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, host="0.0.0.0", port=port)
     await site.start()
-    logging.getLogger("main").info(
-        "HTTP-сервер (health + /webhook/crystalpay) запущен на порту %d", port
-    )
+    logging.getLogger("main").info("Healthcheck HTTP-сервер запущен на порту %d", port)
     return runner
 
 
@@ -179,7 +120,7 @@ async def main() -> None:
     health_runner: web.AppRunner | None = None
     port_env = os.getenv("PORT", "").strip()
     if port_env.isdigit():
-        health_runner = await start_healthcheck_server(int(port_env), bot, db, config)
+        health_runner = await start_healthcheck_server(int(port_env))
 
     await configure_bot_commands(bot, config.admin_ids)
     await refresh_bot_profile_counter(bot, db)
