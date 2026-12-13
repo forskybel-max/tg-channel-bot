@@ -425,14 +425,13 @@ def format_item_card_text(
         if is_keys:
             if stock_cnt > 0:
                 parts.append(
-                    f"📦 <b>В наличии: {stock_cnt} шт. · выдача кода сразу после оплаты</b>\n"
-                    f'🌐 Активация: <a href="{ACTIVATION_SITE_URL}">{ACTIVATION_SITE_URL}</a>'
+                    f"📦 <b>В наличии: {stock_cnt} шт.</b> · выдача сразу после оплаты\n"
+                    f'🌐 Активация: <a href="{ACTIVATION_SITE_URL}">neurostore.work.gd</a>'
                 )
             else:
                 parts.append(
-                    "⏳ <b>Выдача кода:</b> после пополнения склада "
-                    "(заказ не отменяется, выполнение может занять некоторое время)\n"
-                    f'🌐 Активация: <a href="{ACTIVATION_SITE_URL}">{ACTIVATION_SITE_URL}</a>'
+                    "⏳ <b>Под пополнение</b> · заказ не отменяется, код придёт после загрузки\n"
+                    f'🌐 Активация: <a href="{ACTIVATION_SITE_URL}">neurostore.work.gd</a>'
                 )
 
     return "\n\n".join(parts)

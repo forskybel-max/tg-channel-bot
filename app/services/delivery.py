@@ -172,7 +172,7 @@ async def deliver_item_content(
             "Заказ <b>не отменён</b>, но выполнение может занять некоторое время. Администратор уже получил уведомление и пополняет склад.",
             "Как только коды поступят, бот <b>автоматически</b> отправит их вам сюда в чат.",
             "",
-            f'🌐 После получения вы сможете активировать код на сайте: <a href="{ACTIVATION_SITE_URL}">{ACTIVATION_SITE_URL}</a>',
+            f'🌐 После получения вы сможете активировать код на сайте: <a href="{ACTIVATION_SITE_URL}">neurostore.work.gd</a>',
         ]
         if bonus_earned > 0:
             lines.append("")
@@ -254,7 +254,7 @@ async def deliver_item_content(
         lines.append("")
         lines.append(
             f'🌐 <b>Активация:</b> перейдите на наш сайт '
-            f'<a href="{ACTIVATION_SITE_URL}">{ACTIVATION_SITE_URL}</a> и введите полученный код.\n'
+            f'<a href="{ACTIVATION_SITE_URL}">neurostore.work.gd</a> и введите полученный код.\n'
             f"⏳ <i>Активация на сайте может занять некоторое время (обычно 5–15 мин., в часы нагрузки — дольше).</i>"
         )
     elif body:
