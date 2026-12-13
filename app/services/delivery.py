@@ -7,6 +7,7 @@ from aiogram.enums import ButtonStyle
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup
 
+from app.config import SUPPORT_URL
 from app.emojis import ce, ce_id, plural_ru, strip_custom_emoji_from_markup
 
 logger = logging.getLogger(__name__)
@@ -66,7 +67,7 @@ def build_delivery_keyboard(
                 emoji_key="chat",
                 fallback="💬",
                 use_ce=use_ce,
-                callback_data="nav:support",
+                url=SUPPORT_URL,
             )
         ]
     )
@@ -183,7 +184,7 @@ async def deliver_item_content(
             )
         rows.append(
             [
-                InlineKeyboardButton(text="💬 Помощь", callback_data="nav:support"),
+                InlineKeyboardButton(text="💬 Помощь", url=SUPPORT_URL),
                 InlineKeyboardButton(text="↩️ Главное меню", callback_data="nav:home"),
             ]
         )
@@ -240,7 +241,7 @@ async def deliver_item_content(
                     emoji_key="chat",
                     fallback="💬",
                     use_ce=use_ce,
-                    callback_data="nav:support",
+                    url=SUPPORT_URL,
                 )
             ]
         )

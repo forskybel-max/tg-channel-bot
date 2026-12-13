@@ -1,6 +1,5 @@
 import html
 import logging
-import re
 import time
 from typing import Any, Awaitable, Callable
 
@@ -60,14 +59,6 @@ def _format_sub_gate_text(settings: dict[str, str]) -> str:
     if vcode:
         return f"{SUB_GATE_TEXT}\n\n<code>{html.escape(vcode)}</code>"
     return SUB_GATE_TEXT
-
-
-def _plain_short_desc(raw: str, max_len: int = 95) -> str:
-    text = re.sub(r"<[^>]+>", " ", raw or "")
-    text = re.sub(r"\s+", " ", text).strip()
-    if len(text) > max_len:
-        text = text[: max_len - 1].rstrip() + "…"
-    return text
 
 
 class UserStates(StatesGroup):
@@ -1032,64 +1023,6 @@ def setup_user_router(config: Config, db: Database) -> Router:
             ),
         )
 
-    @router.callback_query(F.data == "nav:tariffs")
-    async def cb_tariffs(call: CallbackQuery) -> None:
-        await call.answer()
-        settings = await db.get_all_settings()
-        use_ce = settings.get("use_custom_emoji", "1") == "1"
-        max_tx_rub = get_max_tx_rub(settings)
-        items = await db.get_catalog_items(is_paid=True)
-
-        lines: list[str] = [
-            f"{ce('receipt', use_ce)} <b>Актуальные цены и тарифы</b>\n",
-            "Все цифровые товары, гайды и услуги активации подписок в сервисе <b>НейроАдмин</b>:\n",
-        ]
-        if not items:
-            lines.append("<i>Список платных позиций сейчас обновляется.</i>")
-        else:
-            for idx, it in enumerate(items, start=1):
-                p = calculate_order_pricing(it, 1, settings)
-                price_parts: list[str] = []
-                if p["unit_rub"] > 0:
-                    price_parts.append(f"<b>{format_rub(p['unit_rub'])}</b>")
-                if int(it.get("price_usd_cents") or 0) > 0:
-                    price_parts.append(fmt_usd(int(it["price_usd_cents"])))
-                elif int(it.get("price_stars") or 0) > 0:
-                    price_parts.append(f"{it['price_stars']} ⭐️")
-                price_label = " / ".join(price_parts) if price_parts else "По бонусам"
-
-                title_esc = html.escape(it.get("title") or "Позиция")
-                short_d = _plain_short_desc(it.get("description") or "")
-                entry = f"{idx}. <b>{title_esc}</b> — {price_label}"
-                if short_d:
-                    entry += f"\n    <i>{html.escape(short_d)}</i>"
-                if sum(len(x) for x in lines) + len(entry) > 3300:
-                    lines.append("<i>…и другие позиции в разделе «Каталог».</i>")
-                    break
-                lines.append(entry)
-
-        lines.append(
-            f"\n{'─' * 22}\n"
-            f"• <b>Лимит одной операции:</b> до <b>{format_rub(max_tx_rub)}</b>\n"
-            f"• <b>Поддержка:</b> {SUPPORT_USERNAME} (или кнопка «Поддержка» в боте)"
-        )
-        vcode = (settings.get("verification_code") or "").strip()
-        if vcode:
-            lines.append(f"\n<code>{html.escape(vcode)}</code>")
-
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text="🛒 Перейти в каталог", callback_data="nav:shop")],
-                [
-                    InlineKeyboardButton(text="💬 Тикет в боте", callback_data="nav:support"),
-                    InlineKeyboardButton(text=f"✉️ {SUPPORT_USERNAME}", url=SUPPORT_URL),
-                ],
-                build_legal_docs_row(),
-                [InlineKeyboardButton(text="↩️ Главное меню", callback_data="nav:home")],
-            ]
-        )
-        await render_screen(call, "\n".join(lines), kb)
-
     @router.callback_query(F.data == "nav:info")
     async def cb_info(call: CallbackQuery) -> None:
         await call.answer()
@@ -1105,11 +1038,7 @@ def setup_user_router(config: Config, db: Database) -> Router:
             extra += f"\n\n<code>{html.escape(vcode)}</code>"
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
-                [InlineKeyboardButton(text="🧾 Цены и тарифы", callback_data="nav:tariffs")],
-                [
-                    InlineKeyboardButton(text="💬 Поддержка", callback_data="nav:support"),
-                    InlineKeyboardButton(text=f"✉️ {SUPPORT_USERNAME}", url=SUPPORT_URL),
-                ],
+                [InlineKeyboardButton(text="💬 Поддержка", url=SUPPORT_URL)],
                 build_legal_docs_row(),
                 [InlineKeyboardButton(text="↩️ Главное меню", callback_data="nav:home")],
             ]
@@ -1118,15 +1047,13 @@ def setup_user_router(config: Config, db: Database) -> Router:
 
     @router.callback_query(F.data == "nav:support")
     async def cb_support_start(call: CallbackQuery, state: FSMContext) -> None:
+        await state.clear()
         await call.answer()
-        await state.set_state(UserStates.waiting_support_msg)
         settings = await db.get_all_settings()
         use_ce = settings.get("use_custom_emoji", "1") == "1"
         text = (
             f"{ce('chat', use_ce)} <b>Поддержка и помощь по заказам</b>\n\n"
-            f"• <b>Прямой контакт поддержки:</b> {SUPPORT_USERNAME}\n"
-            "• <b>Тикет-система:</b> напишите ваш вопрос, номер заказа или предложение прямо сюда одним сообщением "
-            "(можно прикрепить скриншот) — оператор ответит прямо в боте:"
+            f"Напишите напрямую в поддержку: <b>{SUPPORT_USERNAME}</b>"
         )
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
@@ -1137,13 +1064,7 @@ def setup_user_router(config: Config, db: Database) -> Router:
                         style=ButtonStyle.PRIMARY,
                     )
                 ],
-                [
-                    InlineKeyboardButton(
-                        text="✖️ Отмена",
-                        callback_data="nav:home",
-                        style=ButtonStyle.DANGER,
-                    )
-                ],
+                [InlineKeyboardButton(text="↩️ Главное меню", callback_data="nav:home")],
             ]
         )
         await render_screen(call, text, kb)

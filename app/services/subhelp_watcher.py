@@ -9,7 +9,7 @@ from aiogram.enums import ButtonStyle
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from app.config import Config
+from app.config import Config, SUPPORT_URL
 from app.database import Database
 from app.emojis import ce, fmt_usd, strip_custom_emoji_from_markup
 from app.services.activateit_client import (
@@ -93,7 +93,7 @@ def render_activation_card(
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
                 [
-                    InlineKeyboardButton(text="💬 Поддержка", callback_data="nav:support"),
+                    InlineKeyboardButton(text="💬 Поддержка", url=SUPPORT_URL),
                     InlineKeyboardButton(text="↩️ Меню", callback_data="nav:home"),
                 ]
             ]
@@ -170,7 +170,7 @@ def render_activation_card(
             )
         else:
             bottom_row.append(
-                InlineKeyboardButton(text="💬 Поддержка", callback_data="nav:support")
+                InlineKeyboardButton(text="💬 Поддержка", url=SUPPORT_URL)
             )
         bottom_row.append(InlineKeyboardButton(text="↩️ Меню", callback_data="nav:home"))
         rows.append(bottom_row)

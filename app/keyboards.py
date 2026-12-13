@@ -8,7 +8,7 @@ from aiogram.types import (
     InlineKeyboardMarkup,
 )
 
-from app.config import PRIVACY_POLICY_URL, TERMS_OF_SERVICE_URL
+from app.config import PRIVACY_POLICY_URL, SUPPORT_URL, TERMS_OF_SERVICE_URL
 from app.emojis import ce_id, fmt_usd, item_icon_for_button, plural_ru
 from app.services.payment_gateways import (
     calculate_order_pricing,
@@ -157,18 +157,6 @@ def build_main_menu_kb(
         ]
     )
 
-    rows.append(
-        [
-            _btn(
-                text="Цены и тарифы",
-                emoji_key="receipt",
-                fallback_prefix="🧾",
-                use_ce=use_ce,
-                callback_data="nav:tariffs",
-            )
-        ]
-    )
-
     if channel_url:
         contact_row = [
             _btn(
@@ -176,7 +164,7 @@ def build_main_menu_kb(
                 emoji_key="chat",
                 fallback_prefix="💬",
                 use_ce=use_ce,
-                callback_data="nav:support",
+                url=SUPPORT_URL,
             ),
             _btn(
                 text="Наш канал",
@@ -193,7 +181,7 @@ def build_main_menu_kb(
                 emoji_key="chat",
                 fallback_prefix="💬",
                 use_ce=use_ce,
-                callback_data="nav:support",
+                url=SUPPORT_URL,
             ),
             _btn(
                 text="О проекте",
