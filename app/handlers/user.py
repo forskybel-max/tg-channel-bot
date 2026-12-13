@@ -434,6 +434,10 @@ def format_item_card_text(
                 )
             else:
                 parts.append(footer_links)
+            parts.append(
+                f"<blockquote>‼️ <b>НЕ НАШЛИ ПОДХОДЯЩИЙ СПОСОБ ОПЛАТЫ?</b>\n"
+                f'Напишите в поддержку <a href="{SUPPORT_URL}">{SUPPORT_USERNAME}</a> — подберём удобный вариант!</blockquote>'
+            )
 
     return "\n\n".join(parts)
 

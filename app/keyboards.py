@@ -823,6 +823,19 @@ def build_checkout_kb(
             ]
         )
 
+    rows.append(
+        [
+            _btn(
+                text="Нет нужной оплаты? В поддержку",
+                emoji_key="chat",
+                fallback_prefix="💬",
+                use_ce=use_ce,
+                url=SUPPORT_URL,
+                style=ButtonStyle.PRIMARY,
+            )
+        ]
+    )
+
     back_label = (
         "↩️ Изменить количество"
         if item.get("stock_mode") == "keys" or item.get("is_paid")

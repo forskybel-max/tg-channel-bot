@@ -15,7 +15,7 @@ from aiogram.types import (
     PreCheckoutQuery,
 )
 
-from app.config import Config
+from app.config import Config, SUPPORT_URL, SUPPORT_USERNAME
 from app.database import Database
 from app.emojis import ce, fmt_usd, plural_ru
 from app.handlers.user import SubscriptionGateMiddleware, render_screen
@@ -181,6 +181,8 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             f"{ce('green_dot', use_ce)} Количество: <b>{qty}</b>\n"
             f"{ce('chart', use_ce)} Итого: {total_str}\n"
             f"Цена за 1 шт.: {unit_str}\n\n"
+            f"<blockquote>‼️ <b>НЕ НАШЛИ ПОДХОДЯЩИЙ СПОСОБ ОПЛАТЫ?</b>\n"
+            f'Напишите в поддержку <a href="{SUPPORT_URL}">{SUPPORT_USERNAME}</a> — подберём удобный вариант!</blockquote>\n\n'
             f"Выберите способ оплаты:"
         )
         kb = build_checkout_kb(
