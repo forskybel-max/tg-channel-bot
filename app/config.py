@@ -8,11 +8,19 @@ load_dotenv(BASE_DIR / ".env")
 
 DEFAULT_WELCOME_TEXT = "<b>o/ Добро пожаловать в НейроАдмин!</b>"
 
+PRIVACY_POLICY_URL = "https://telegra.ph/Politika-konfidencialnosti-12-13-50"
+TERMS_OF_SERVICE_URL = "https://telegra.ph/Polzovatelskoe-soglashenie-12-13-26"
+SUPPORT_USERNAME = "@neuroadminhelp"
+SUPPORT_URL = "https://t.me/neuroadminhelp"
+DEFAULT_MAX_TX_RUB = 10000
+DEFAULT_VERIFICATION_CODE = "Platega test"
+
 DEFAULT_INFO_TEXT = (
     "ℹ️ <b>О проекте и навигация</b>\n\n"
-    "Здесь регулярно выходят практические гайды, чек-листы и полезные материалы.\n\n"
-    "• По вопросам рекламы и сотрудничества — нажмите кнопку <b>«💬 Связь с автором»</b> в главном меню."
-)
+    "Здесь регулярно выходят практические гайды, чек-листы, полезные материалы и цифровые подписки.\n\n"
+    f"• Поддержка и вопросы по заказам: <b>{SUPPORT_USERNAME}</b> или кнопка <b>«💬 Поддержка»</b> в главном меню.\n"
+    f"• Максимальная сумма одной транзакции: <b>{DEFAULT_MAX_TX_RUB:,} ₽</b>."
+).replace(",", " ")
 
 
 @dataclass

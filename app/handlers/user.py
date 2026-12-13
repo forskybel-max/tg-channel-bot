@@ -1,5 +1,6 @@
 import html
 import logging
+import re
 import time
 from typing import Any, Awaitable, Callable
 
@@ -18,7 +19,7 @@ from aiogram.types import (
     TelegramObject,
 )
 
-from app.config import Config
+from app.config import Config, SUPPORT_URL, SUPPORT_USERNAME
 from app.database import Database
 from app.emojis import ce, fmt_usd, item_icon_html, plural_ru, strip_custom_emoji_from_markup
 from app.keyboards import (
@@ -27,6 +28,7 @@ from app.keyboards import (
     build_catalog_kb,
     build_exchange_kb,
     build_item_card_kb,
+    build_legal_docs_row,
     build_main_menu_kb,
     build_my_items_kb,
     build_profile_kb,
@@ -34,7 +36,13 @@ from app.keyboards import (
     format_price_badge,
 )
 from app.services.delivery import deliver_item_content
-from app.services.payment_gateways import parse_bulk_discounts
+from app.services.payment_gateways import (
+    calculate_order_pricing,
+    format_rub,
+    get_max_tx_rub,
+    parse_bulk_discounts,
+    rub_for_usd_cents,
+)
 from app.services.subscription import check_user_subscription
 
 logger = logging.getLogger(__name__)
@@ -45,6 +53,21 @@ SUB_GATE_TEXT = (
     "Чтобы открывать бесплатные гайды, пользоваться каталогом и получать бонусные звёзды, "
     'подпишитесь на наш канал и нажмите кнопку проверки ниже <tg-emoji emoji-id="5406745015365943482">⬇️</tg-emoji>'
 )
+
+
+def _format_sub_gate_text(settings: dict[str, str]) -> str:
+    vcode = (settings.get("verification_code") or "").strip()
+    if vcode:
+        return f"{SUB_GATE_TEXT}\n\n<code>{html.escape(vcode)}</code>"
+    return SUB_GATE_TEXT
+
+
+def _plain_short_desc(raw: str, max_len: int = 95) -> str:
+    text = re.sub(r"<[^>]+>", " ", raw or "")
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > max_len:
+        text = text[: max_len - 1].rstrip() + "…"
+    return text
 
 
 class UserStates(StatesGroup):
@@ -178,7 +201,7 @@ class SubscriptionGateMiddleware(BaseMiddleware):
                     )
                     await render_screen(
                         event,
-                        SUB_GATE_TEXT,
+                        _format_sub_gate_text(settings),
                         build_sub_gate_kb(
                             ch_url, f"sub:check:{retry_target}", use_ce=use_ce
                         ),
@@ -218,7 +241,7 @@ class SubscriptionGateMiddleware(BaseMiddleware):
 
                 await render_screen(
                     event,
-                    SUB_GATE_TEXT,
+                    _format_sub_gate_text(settings),
                     build_sub_gate_kb(
                         ch_url, f"sub:check:{retry_target}", use_ce=use_ce
                     ),
@@ -367,18 +390,27 @@ def format_item_card_text(
     elif not item.get("is_paid") and int(item.get("price_bonus_stars") or 0) <= 0:
         parts.append(f"{ce('free', use_ce)} <b>Доступно бесплатно</b>")
     else:
+        pricing = calculate_order_pricing(item, 1, settings)
         usd_cents = int(item.get("price_usd_cents") or 0)
         stars_price = int(item.get("price_stars") or 0)
-        rub_price = int(item.get("price_rub") or 0)
+        rub_price = pricing["unit_rub"]
         bonus_price = int(item.get("price_bonus_stars") or 0)
 
         price_lines: list[str] = []
-        if usd_cents > 0:
-            price_lines.append(f"{ce('dollar', use_ce)} <b>Стоимость: {fmt_usd(usd_cents)}</b>")
+        if rub_price > 0 and usd_cents > 0:
+            price_lines.append(
+                f"{ce('dollar', use_ce)} <b>Стоимость: {format_rub(rub_price)} ({fmt_usd(usd_cents)})</b>"
+            )
+        elif rub_price > 0:
+            price_lines.append(
+                f"{ce('dollar', use_ce)} <b>Стоимость: {format_rub(rub_price)}</b>"
+            )
+        elif usd_cents > 0:
+            price_lines.append(
+                f"{ce('dollar', use_ce)} <b>Стоимость: {fmt_usd(usd_cents)}</b>"
+            )
         elif stars_price > 0:
             price_lines.append(f"{star_ic} <b>Стоимость: {stars_price} Stars</b>")
-        elif rub_price > 0:
-            price_lines.append(f"{ce('dollar', use_ce)} <b>Стоимость: {rub_price} ₽</b>")
 
         if bonus_price > 0:
             b_word = plural_ru(bonus_price, ("бонус", "бонуса", "бонусов"))
@@ -395,8 +427,9 @@ def format_item_card_text(
         if (is_keys or is_auto or is_manual_order) and discounts:
             d_lines = [f"{ce('tag', use_ce)} <b>СКИДКИ ПРИ ОПТОВОЙ ПОКУПКЕ:</b>"]
             for d in discounts:
+                d_rub = rub_for_usd_cents(d["price_cents"], settings)
                 d_lines.append(
-                    f"• Купите {d['min_qty']}+ → <b>{fmt_usd(d['price_cents'])}</b> каждый"
+                    f"• Купите {d['min_qty']}+ → <b>{format_rub(d_rub)}</b> ({fmt_usd(d['price_cents'])}) каждый"
                 )
             parts.append("\n".join(d_lines))
 
@@ -454,6 +487,10 @@ def setup_user_router(config: Config, db: Database) -> Router:
                 f"{welcome_text}\n\n"
                 f"<b>Выберите раздел ниже</b> {ce('arrow_down', use_ce)}"
             )
+
+        vcode = (settings.get("verification_code") or "").strip()
+        if vcode:
+            full_text = f"{full_text}\n\n<code>{html.escape(vcode)}</code>"
 
         kb = build_main_menu_kb(
             show_paid_section=show_paid,
@@ -995,18 +1032,89 @@ def setup_user_router(config: Config, db: Database) -> Router:
             ),
         )
 
+    @router.callback_query(F.data == "nav:tariffs")
+    async def cb_tariffs(call: CallbackQuery) -> None:
+        await call.answer()
+        settings = await db.get_all_settings()
+        use_ce = settings.get("use_custom_emoji", "1") == "1"
+        max_tx_rub = get_max_tx_rub(settings)
+        items = await db.get_catalog_items(is_paid=True)
+
+        lines: list[str] = [
+            f"{ce('receipt', use_ce)} <b>Актуальные цены и тарифы</b>\n",
+            "Все цифровые товары, гайды и услуги активации подписок в сервисе <b>НейроАдмин</b>:\n",
+        ]
+        if not items:
+            lines.append("<i>Список платных позиций сейчас обновляется.</i>")
+        else:
+            for idx, it in enumerate(items, start=1):
+                p = calculate_order_pricing(it, 1, settings)
+                price_parts: list[str] = []
+                if p["unit_rub"] > 0:
+                    price_parts.append(f"<b>{format_rub(p['unit_rub'])}</b>")
+                if int(it.get("price_usd_cents") or 0) > 0:
+                    price_parts.append(fmt_usd(int(it["price_usd_cents"])))
+                elif int(it.get("price_stars") or 0) > 0:
+                    price_parts.append(f"{it['price_stars']} ⭐️")
+                price_label = " / ".join(price_parts) if price_parts else "По бонусам"
+
+                title_esc = html.escape(it.get("title") or "Позиция")
+                short_d = _plain_short_desc(it.get("description") or "")
+                entry = f"{idx}. <b>{title_esc}</b> — {price_label}"
+                if short_d:
+                    entry += f"\n    <i>{html.escape(short_d)}</i>"
+                if sum(len(x) for x in lines) + len(entry) > 3300:
+                    lines.append("<i>…и другие позиции в разделе «Каталог».</i>")
+                    break
+                lines.append(entry)
+
+        lines.append(
+            f"\n{'─' * 22}\n"
+            f"• <b>Лимит одной операции:</b> до <b>{format_rub(max_tx_rub)}</b>\n"
+            f"• <b>Поддержка:</b> {SUPPORT_USERNAME} (или кнопка «Поддержка» в боте)"
+        )
+        vcode = (settings.get("verification_code") or "").strip()
+        if vcode:
+            lines.append(f"\n<code>{html.escape(vcode)}</code>")
+
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🛒 Перейти в каталог", callback_data="nav:shop")],
+                [
+                    InlineKeyboardButton(text="💬 Тикет в боте", callback_data="nav:support"),
+                    InlineKeyboardButton(text=f"✉️ {SUPPORT_USERNAME}", url=SUPPORT_URL),
+                ],
+                build_legal_docs_row(),
+                [InlineKeyboardButton(text="↩️ Главное меню", callback_data="nav:home")],
+            ]
+        )
+        await render_screen(call, "\n".join(lines), kb)
+
     @router.callback_query(F.data == "nav:info")
     async def cb_info(call: CallbackQuery) -> None:
         await call.answer()
         settings = await db.get_all_settings()
+        max_tx_rub = get_max_tx_rub(settings)
         info_text = settings.get("info_text", "ℹ️ Информация скоро появится.")
+        extra = (
+            f"\n\n💬 <b>Поддержка:</b> {SUPPORT_USERNAME}\n"
+            f"🛡 <b>Лимит одной транзакции:</b> до {format_rub(max_tx_rub)}"
+        )
+        vcode = (settings.get("verification_code") or "").strip()
+        if vcode:
+            extra += f"\n\n<code>{html.escape(vcode)}</code>"
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
-                [InlineKeyboardButton(text="💬 Поддержка", callback_data="nav:support")],
+                [InlineKeyboardButton(text="🧾 Цены и тарифы", callback_data="nav:tariffs")],
+                [
+                    InlineKeyboardButton(text="💬 Поддержка", callback_data="nav:support"),
+                    InlineKeyboardButton(text=f"✉️ {SUPPORT_USERNAME}", url=SUPPORT_URL),
+                ],
+                build_legal_docs_row(),
                 [InlineKeyboardButton(text="↩️ Главное меню", callback_data="nav:home")],
             ]
         )
-        await render_screen(call, info_text, kb)
+        await render_screen(call, info_text + extra, kb)
 
     @router.callback_query(F.data == "nav:support")
     async def cb_support_start(call: CallbackQuery, state: FSMContext) -> None:
@@ -1016,10 +1124,29 @@ def setup_user_router(config: Config, db: Database) -> Router:
         use_ce = settings.get("use_custom_emoji", "1") == "1"
         text = (
             f"{ce('chat', use_ce)} <b>Поддержка и помощь по заказам</b>\n\n"
-            "Напишите ваш вопрос, номер заказа или предложение одним сообщением "
-            "(можно прикрепить скриншот) — я сразу передам его автору:"
+            f"• <b>Прямой контакт поддержки:</b> {SUPPORT_USERNAME}\n"
+            "• <b>Тикет-система:</b> напишите ваш вопрос, номер заказа или предложение прямо сюда одним сообщением "
+            "(можно прикрепить скриншот) — оператор ответит прямо в боте:"
         )
-        await render_screen(call, text, build_cancel_kb("nav:home"))
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text=f"💬 Написать {SUPPORT_USERNAME}",
+                        url=SUPPORT_URL,
+                        style=ButtonStyle.PRIMARY,
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="✖️ Отмена",
+                        callback_data="nav:home",
+                        style=ButtonStyle.DANGER,
+                    )
+                ],
+            ]
+        )
+        await render_screen(call, text, kb)
 
     @router.message(UserStates.waiting_support_msg)
     async def process_support_msg(

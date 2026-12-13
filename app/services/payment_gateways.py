@@ -10,7 +10,81 @@ from urllib.parse import urlencode
 
 import aiohttp
 
+from app.config import DEFAULT_MAX_TX_RUB
+
 logger = logging.getLogger(__name__)
+
+
+def get_rub_per_usd(settings: dict[str, str]) -> int:
+    try:
+        return max(1, int(settings.get("rub_per_usd", "95") or "95"))
+    except ValueError:
+        return 95
+
+
+def get_max_tx_rub(settings: dict[str, str]) -> int:
+    try:
+        return max(100, int(settings.get("max_tx_rub", str(DEFAULT_MAX_TX_RUB)) or str(DEFAULT_MAX_TX_RUB)))
+    except ValueError:
+        return DEFAULT_MAX_TX_RUB
+
+
+def rub_for_usd_cents(usd_cents: int, settings: dict[str, str]) -> int:
+    """Точный пересчёт USD-центов в целые рубли (с округлением вверх)."""
+    if usd_cents <= 0:
+        return 0
+    rub_per_usd = get_rub_per_usd(settings)
+    return max(1, (int(usd_cents) * rub_per_usd + 99) // 100)
+
+
+def get_max_topup_usd_cents(settings: dict[str, str]) -> int:
+    """Максимальная сумма пополнения в USD-центах, не превышающая лимит max_tx_rub."""
+    max_rub = get_max_tx_rub(settings)
+    rub_per_usd = get_rub_per_usd(settings)
+    return (max_rub * 100) // rub_per_usd
+
+
+def max_qty_within_rub_limit(
+    item: dict[str, Any],
+    settings: dict[str, str],
+    hard_cap: int,
+) -> int:
+    """Возвращает максимальное количество шт. (<= hard_cap), при котором итог в ₽ <= max_tx_rub."""
+    cap = max(0, int(hard_cap))
+    if cap == 0:
+        return 0
+
+    max_rub = get_max_tx_rub(settings)
+    base_pricing = calculate_order_pricing(item, 1, settings)
+    if base_pricing["unit_rub"] <= 0:
+        return cap
+
+    discounts = parse_bulk_discounts(item.get("bulk_discounts_json") or "[]")
+    # Проверяем границы по каждому оптовому тарифу:
+    # На каждом диапазоне [tier_start, tier_end] unit_rub постоянен.
+    tier_starts = [1] + [d["min_qty"] for d in discounts if 1 < d["min_qty"] <= cap]
+    tier_starts = sorted(set(tier_starts))
+
+    best_qty = 0
+    for idx, start_q in enumerate(tier_starts):
+        end_q = (tier_starts[idx + 1] - 1) if (idx + 1 < len(tier_starts)) else cap
+        end_q = min(end_q, cap)
+        if start_q > end_q:
+            continue
+        p = calculate_order_pricing(item, start_q, settings)
+        u_rub = p["unit_rub"]
+        if u_rub <= 0:
+            best_qty = max(best_qty, end_q)
+            continue
+        fit_q = min(end_q, max_rub // u_rub)
+        if fit_q >= start_q:
+            best_qty = max(best_qty, fit_q)
+    return best_qty
+
+
+def format_rub(amount: int) -> str:
+    """10000 -> '10 000 ₽'."""
+    return f"{int(amount):,} ₽".replace(",", " ")
 
 
 class BinanceGeoBlockError(RuntimeError):
@@ -70,13 +144,15 @@ def calculate_order_pricing(
         unit_rub = (
             max(1, round(base_rub * discount_ratio))
             if base_rub > 0
-            else max(1, math.ceil((unit_usd_cents / 100.0) * rub_per_usd))
+            else rub_for_usd_cents(unit_usd_cents, settings)
         )
     else:
         unit_stars = base_stars
         unit_rub = base_rub
         if base_stars > 0:
             unit_usd_cents = max(1, round((base_stars / stars_per_usd) * 100))
+            if unit_rub <= 0:
+                unit_rub = rub_for_usd_cents(unit_usd_cents, settings)
         elif base_rub > 0:
             unit_usd_cents = max(1, round((base_rub / rub_per_usd) * 100))
 

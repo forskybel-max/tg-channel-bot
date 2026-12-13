@@ -9,7 +9,12 @@ from typing import Any
 from urllib.parse import urlparse
 import asyncpg
 
-from app.config import DEFAULT_INFO_TEXT, DEFAULT_WELCOME_TEXT
+from app.config import (
+    DEFAULT_INFO_TEXT,
+    DEFAULT_MAX_TX_RUB,
+    DEFAULT_VERIFICATION_CODE,
+    DEFAULT_WELCOME_TEXT,
+)
 
 ALLOWED_ITEM_FIELDS = {
     "category_id",
@@ -318,6 +323,8 @@ class Database:
                 ),
                 "stars_per_usd": "77",
                 "rub_per_usd": "95",
+                "max_tx_rub": str(DEFAULT_MAX_TX_RUB),
+                "verification_code": DEFAULT_VERIFICATION_CODE,
                 "ref_join_bonus": "1",
                 "ref_first_buy_bonus": "15",
                 "ref_repeat_buy_bonus": "5",

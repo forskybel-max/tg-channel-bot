@@ -35,6 +35,11 @@ from app.services.payment_gateways import (
     CryptoBotClient,
     calculate_order_pricing,
     format_milli_usdt,
+    format_rub,
+    get_max_topup_usd_cents,
+    get_max_tx_rub,
+    max_qty_within_rub_limit,
+    rub_for_usd_cents,
 )
 from app.services.subhelp_client import encrypt_creds, parse_gemini_accounts
 from app.services.subhelp_watcher import (
@@ -148,12 +153,29 @@ def setup_payments_router(config: Config, db: Database) -> Router:
 
         settings = await db.get_all_settings()
         use_ce = settings.get("use_custom_emoji", "1") == "1"
+        max_tx_rub = get_max_tx_rub(settings)
         u = await db.get_user(user_id)
         bal_cents = int(u["balance_cents"]) if u else 0
         bonus_stars = int(u["bonus_stars"]) if u else 0
         pricing = calculate_order_pricing(item, qty, settings)
 
-        if pricing["total_usd_cents"] > 0:
+        if pricing["total_rub"] > max_tx_rub:
+            err_msg = (
+                f"❌ Сумма заказа ({format_rub(pricing['total_rub'])}) превышает лимит одной транзакции "
+                f"({format_rub(max_tx_rub)}). Выберите меньшее количество."
+            )
+            if isinstance(event, CallbackQuery):
+                await event.answer(err_msg, show_alert=True)
+            else:
+                await event.answer(err_msg)
+            return
+
+        if pricing["total_rub"] > 0 and pricing["total_usd_cents"] > 0:
+            total_str = f"<b>{format_rub(pricing['total_rub'])}</b> ({fmt_usd(pricing['total_usd_cents'])})"
+            unit_str = f"<b>{format_rub(pricing['unit_rub'])}</b> ({fmt_usd(pricing['unit_usd_cents'])})"
+            if pricing["total_stars"] > 0:
+                total_str += f" <i>({pricing['total_stars']} ⭐️)</i>"
+        elif pricing["total_usd_cents"] > 0:
             total_str = f"<b>{fmt_usd(pricing['total_usd_cents'])}</b>"
             unit_str = f"<b>{fmt_usd(pricing['unit_usd_cents'])}</b>"
             if pricing["total_stars"] > 0:
@@ -162,8 +184,8 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             total_str = f"<b>{pricing['total_stars']}</b> {ce('star', use_ce)}"
             unit_str = f"<b>{pricing['unit_stars']}</b> {ce('star', use_ce)}"
         elif pricing["total_rub"] > 0:
-            total_str = f"<b>{pricing['total_rub']} ₽</b>"
-            unit_str = f"<b>{pricing['unit_rub']} ₽</b>"
+            total_str = f"<b>{format_rub(pricing['total_rub'])}</b>"
+            unit_str = f"<b>{format_rub(pricing['unit_rub'])}</b>"
         else:
             b_word = plural_ru(pricing["total_bonus"], ("бонус", "бонуса", "бонусов"))
             total_str = f"<b>{pricing['total_bonus']} {b_word}</b> {ce('star', use_ce)}"
@@ -211,23 +233,29 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         if not item:
             await call.answer("Товар не найден", show_alert=True)
             return
+        settings = await db.get_all_settings()
+        max_tx_rub = get_max_tx_rub(settings)
         is_auto = item.get("stock_mode") == "subhelp_auto"
         is_manual_order = item.get("stock_mode") == "manual_order"
-        max_qty = 20 if (is_auto or is_manual_order) else int(item.get("stock_count") or 0)
-        if max_qty < 1:
+        hard_cap = 20 if (is_auto or is_manual_order) else int(item.get("stock_count") or 0)
+        if hard_cap < 1:
             await call.answer("Товар закончился на складе!", show_alert=True)
+            return
+        max_qty = max_qty_within_rub_limit(item, settings, hard_cap=hard_cap)
+        if max_qty < 1:
+            await call.answer(
+                f"Стоимость товара превышает лимит одной транзакции ({format_rub(max_tx_rub)})!",
+                show_alert=True,
+            )
             return
         await call.answer()
         await state.set_state(PaymentStates.waiting_custom_qty)
         await state.update_data(qty_item_id=item_id, qty_max=max_qty)
+        unit_label = "аккаунтов" if is_auto else "шт."
         hint_line = (
-            "Максимум за 1 заказ: <b>20 аккаунтов</b> (введите число от 1 до 20):"
-            if is_auto
-            else (
-                "Максимум за 1 заказ: <b>20 шт.</b> (введите число от 1 до 20):"
-                if is_manual_order
-                else f"Доступно на складе: <b>{max_qty} шт.</b> (введите число от 1 до {max_qty}):"
-            )
+            f"Максимум за 1 заказ: <b>{max_qty} {unit_label}</b> "
+            f"(с учётом лимита <b>{format_rub(max_tx_rub)}</b> на 1 операцию).\n"
+            f"Введите число от 1 до {max_qty}:"
         )
         await render_screen(
             call,
@@ -247,8 +275,21 @@ def setup_payments_router(config: Config, db: Database) -> Router:
                 f"Введите целое число от <b>1</b> до <b>{max_qty}</b>.", parse_mode="HTML"
             )
             return
+        qty = int(raw)
+        item = await db.get_item(item_id)
+        settings = await db.get_all_settings()
+        max_tx_rub = get_max_tx_rub(settings)
+        if item:
+            pricing = calculate_order_pricing(item, qty, settings)
+            if pricing["total_rub"] > max_tx_rub:
+                await message.answer(
+                    f"❌ Сумма заказа ({format_rub(pricing['total_rub'])}) превышает лимит одной операции "
+                    f"<b>{format_rub(max_tx_rub)}</b>. Введите меньшее количество.",
+                    parse_mode="HTML",
+                )
+                return
         await state.clear()
-        await show_checkout_screen(message, message.from_user.id, item_id, int(raw))
+        await show_checkout_screen(message, message.from_user.id, item_id, qty)
 
     # ==========================================
     # 1. TELEGRAM STARS (XTR) — ПОКУПКА И ПОПОЛНЕНИЕ
@@ -281,7 +322,14 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             return
 
         settings = await db.get_all_settings()
+        max_tx_rub = get_max_tx_rub(settings)
         pricing = calculate_order_pricing(item, qty, settings)
+        if pricing["total_rub"] > max_tx_rub:
+            await call.answer(
+                f"Сумма заказа превышает лимит одной транзакции ({format_rub(max_tx_rub)})!",
+                show_alert=True,
+            )
+            return
         stars_amount = pricing["total_stars"]
         if settings.get("enable_stars", "1") != "1" or stars_amount <= 0:
             await call.answer(
@@ -475,7 +523,14 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             await call.answer("Оплата через CryptoBot временно недоступна", show_alert=True)
             return
 
+        max_tx_rub = get_max_tx_rub(settings)
         pricing = calculate_order_pricing(item, qty, settings)
+        if pricing["total_rub"] > max_tx_rub:
+            await call.answer(
+                f"Сумма заказа превышает лимит одной транзакции ({format_rub(max_tx_rub)})!",
+                show_alert=True,
+            )
+            return
         usd_amount = pricing["total_usd_cents"] / 100.0
         if usd_amount <= 0:
             await call.answer("Не задана цена в USD", show_alert=True)
@@ -699,7 +754,14 @@ def setup_payments_router(config: Config, db: Database) -> Router:
 
         settings = await db.get_all_settings()
         use_ce = settings.get("use_custom_emoji", "1") == "1"
+        max_tx_rub = get_max_tx_rub(settings)
         pricing = calculate_order_pricing(item, qty, settings)
+        if pricing["total_rub"] > max_tx_rub:
+            await call.answer(
+                f"Сумма заказа превышает лимит одной транзакции ({format_rub(max_tx_rub)})!",
+                show_alert=True,
+            )
+            return
         cost_cents = pricing["total_usd_cents"]
 
         ok, status, info = await db.pay_with_balance(
@@ -985,7 +1047,14 @@ def setup_payments_router(config: Config, db: Database) -> Router:
 
         settings = await db.get_all_settings()
         use_ce = settings.get("use_custom_emoji", "1") == "1"
+        max_tx_rub = get_max_tx_rub(settings)
         pricing = calculate_order_pricing(item, qty, settings)
+        if pricing["total_rub"] > max_tx_rub:
+            await call.answer(
+                f"Сумма заказа превышает лимит одной транзакции ({format_rub(max_tx_rub)})!",
+                show_alert=True,
+            )
+            return
 
         # Полная автоматика через Binance API (без проверки чеков!)
         if method in BINANCE_METHODS:
@@ -1186,39 +1255,54 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         await call.answer()
         settings = await db.get_all_settings()
         use_ce = settings.get("use_custom_emoji", "1") == "1"
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(text="$3", callback_data="topup:amt:300"),
-                    InlineKeyboardButton(text="$5", callback_data="topup:amt:500"),
-                    InlineKeyboardButton(text="$10", callback_data="topup:amt:1000"),
-                ],
-                [
-                    InlineKeyboardButton(text="$25", callback_data="topup:amt:2500"),
-                    InlineKeyboardButton(text="$50", callback_data="topup:amt:5000"),
-                ],
+        max_tx_rub = get_max_tx_rub(settings)
+        max_cents = get_max_topup_usd_cents(settings)
+
+        preset_cents = [
+            c for c in (300, 500, 1000, 2500, 5000)
+            if rub_for_usd_cents(c, settings) <= max_tx_rub
+        ]
+        rows: list[list[InlineKeyboardButton]] = []
+        for idx in range(0, len(preset_cents), 2):
+            chunk = preset_cents[idx : idx + 2]
+            rows.append(
                 [
                     InlineKeyboardButton(
-                        text="✏️ Другая сумма ($)", callback_data="topup:custom"
+                        text=f"{fmt_usd(c)} (~{format_rub(rub_for_usd_cents(c, settings))})",
+                        callback_data=f"topup:amt:{c}",
                     )
-                ],
-                [InlineKeyboardButton(text="↩️ В профиль", callback_data="nav:profile")],
+                    for c in chunk
+                ]
+            )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"✏️ Другая сумма (до {fmt_usd(max_cents)})",
+                    callback_data="topup:custom",
+                )
             ]
         )
+        rows.append([InlineKeyboardButton(text="↩️ В профиль", callback_data="nav:profile")])
+
         await render_screen(
             call,
             f"{ce('money_bag', use_ce)} <b>Пополнение баланса</b>\n\n"
-            f"Выберите сумму пополнения в USD {ce('arrow_down', use_ce)}",
-            kb,
+            f"Выберите сумму пополнения {ce('arrow_down', use_ce)}\n"
+            f"<i>Лимит одной операции: до <b>{format_rub(max_tx_rub)}</b> (до {fmt_usd(max_cents)})</i>",
+            InlineKeyboardMarkup(inline_keyboard=rows),
         )
 
     @router.callback_query(F.data == "topup:custom")
     async def cb_topup_custom(call: CallbackQuery, state: FSMContext) -> None:
         await call.answer()
+        settings = await db.get_all_settings()
+        max_tx_rub = get_max_tx_rub(settings)
+        max_cents = get_max_topup_usd_cents(settings)
         await state.set_state(PaymentStates.waiting_topup_amount)
         await render_screen(
             call,
-            "✏️ Введите сумму пополнения в USD (например: <code>5</code> или <code>12.5</code>):",
+            f"✏️ Введите сумму пополнения в USD (от <code>1</code> до <code>{max_cents / 100:.2f}</code>):\n\n"
+            f"<i>Лимит одной транзакции: не более <b>{format_rub(max_tx_rub)}</b>.</i>",
             build_cancel_kb("nav:profile"),
         )
 
@@ -1231,8 +1315,15 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             await message.answer("Введите корректное число в USD, например: <code>5</code>", parse_mode="HTML")
             return
         cents = round(val * 100)
-        if cents < 100 or cents > 1000000:
-            await message.answer("Сумма должна быть от $1 до $10 000.")
+        settings = await db.get_all_settings()
+        max_tx_rub = get_max_tx_rub(settings)
+        max_cents = get_max_topup_usd_cents(settings)
+        if cents < 100 or cents > max_cents or rub_for_usd_cents(cents, settings) > max_tx_rub:
+            await message.answer(
+                f"Сумма одного пополнения должна быть от <b>$1</b> до <b>{fmt_usd(max_cents)}</b> "
+                f"(лимит одной транзакции — <b>{format_rub(max_tx_rub)}</b>).",
+                parse_mode="HTML",
+            )
             return
         await state.clear()
         await show_topup_methods(message, cents)
@@ -1240,6 +1331,15 @@ def setup_payments_router(config: Config, db: Database) -> Router:
     async def show_topup_methods(event: Message | CallbackQuery, usd_cents: int) -> None:
         settings = await db.get_all_settings()
         use_ce = settings.get("use_custom_emoji", "1") == "1"
+        max_tx_rub = get_max_tx_rub(settings)
+        rub_equiv = rub_for_usd_cents(usd_cents, settings)
+        if usd_cents < 100 or rub_equiv > max_tx_rub:
+            err = f"❌ Сумма пополнения превышает лимит одной транзакции ({format_rub(max_tx_rub)})."
+            if isinstance(event, CallbackQuery):
+                await event.answer(err, show_alert=True)
+            else:
+                await event.answer(err)
+            return
         try:
             stars_rate = max(1, int(settings.get("stars_per_usd", "77") or "77"))
         except ValueError:
@@ -1289,7 +1389,7 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         rows.append([InlineKeyboardButton(text="↩️ Назад", callback_data="topup:start")])
         await render_screen(
             event,
-            f"{ce('money_bag', use_ce)} <b>Пополнение баланса на {fmt_usd(usd_cents)}</b>\n\nВыберите способ оплаты:",
+            f"{ce('money_bag', use_ce)} <b>Пополнение баланса на {fmt_usd(usd_cents)} (~{format_rub(rub_equiv)})</b>\n\nВыберите способ оплаты:",
             InlineKeyboardMarkup(inline_keyboard=rows),
         )
 
@@ -1311,6 +1411,13 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         method, usd_cents = parts[2], int(parts[3])
         settings = await db.get_all_settings()
         use_ce = settings.get("use_custom_emoji", "1") == "1"
+        max_tx_rub = get_max_tx_rub(settings)
+        if usd_cents < 100 or rub_for_usd_cents(usd_cents, settings) > max_tx_rub:
+            await call.answer(
+                f"Сумма пополнения превышает лимит одной транзакции ({format_rub(max_tx_rub)})!",
+                show_alert=True,
+            )
+            return
 
         if method in BINANCE_METHODS:
             await _create_and_show_binance_invoice(

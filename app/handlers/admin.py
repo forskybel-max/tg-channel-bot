@@ -38,7 +38,12 @@ from app.services.payment_gateways import (
     BinanceClient,
     BinanceGeoBlockError,
     CryptoBotClient,
+    calculate_order_pricing,
+    format_rub,
+    get_max_topup_usd_cents,
+    get_max_tx_rub,
     parse_bulk_discounts,
+    rub_for_usd_cents,
 )
 from app.services.subhelp_client import SubHelpClient
 from app.services.subhelp_watcher import (
@@ -217,13 +222,22 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             else "нет"
         )
 
+        settings = await db.get_all_settings()
+        max_tx_rub = get_max_tx_rub(settings)
+        unit_pricing = calculate_order_pricing(item, 1, settings)
+        limit_warn = (
+            f"\n⚠️ <b>Цена товара ({format_rub(unit_pricing['unit_rub'])}) превышает лимит 1 операции ({format_rub(max_tx_rub)})!</b>"
+            if item.get("is_paid") and unit_pricing["unit_rub"] > max_tx_rub
+            else ""
+        )
+
         text = (
             f"🛠 <b>Товар #{item['id']}: {html.escape(item['title'])}</b>\n\n"
             f"• <b>Раздел:</b> {kind_str} | {status_str}\n"
             f"• <b>Категория:</b> {cat_str}\n"
             f"• <b>Режим выдачи:</b> {stock_str}\n"
-            f"• <b>Цены:</b> <b>{fmt_usd(int(item.get('price_usd_cents') or 0))}</b> | "
-            f"⭐️ {item.get('price_stars', 0)} | 🎁 {item.get('price_bonus_stars', 0)} бон. | {item.get('price_rub', 0)} ₽\n"
+            f"• <b>Цены:</b> <b>{format_rub(unit_pricing['unit_rub'])}</b> ({fmt_usd(int(item.get('price_usd_cents') or 0))}) | "
+            f"⭐️ {item.get('price_stars', 0)} | 🎁 {item.get('price_bonus_stars', 0)} бон. | фикс. {item.get('price_rub', 0)} ₽{limit_warn}\n"
             f"• <b>Опт:</b> {disc_str}\n"
             f"• <b>Инструкция:</b> {'✅ есть' if item.get('instruction_text') else 'нет'} | "
             f"<b>Файл:</b> {'✅ ' + item['file_type'] if item.get('file_id') else 'нет'}\n"
@@ -263,6 +277,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
 
         text = (
             "💳 <b>Автоматические платёжные системы</b>\n\n"
+            f"🛡 <b>Лимит одной транзакции:</b> {format_rub(get_max_tx_rub(s))}\n\n"
             f"🟡 <b>Binance Auto-Pay (без проверки чеков!):</b>\n"
             f"• API Key: {b_key} | Secret: {b_sec}\n"
             f"• Прокси: {b_prx}\n"
@@ -745,6 +760,17 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             await message.answer("Укажите корректную цену в USD, например <code>3</code> или <code>2.5</code>.", parse_mode="HTML")
             return
 
+        settings = await db.get_all_settings()
+        max_tx_rub = get_max_tx_rub(settings)
+        max_cents = get_max_topup_usd_cents(settings)
+        if usd_cents > 0 and rub_for_usd_cents(usd_cents, settings) > max_tx_rub:
+            await message.answer(
+                f"❌ Цена превышает лимит одной транзакции <b>{format_rub(max_tx_rub)}</b> "
+                f"(максимум <b>{fmt_usd(max_cents)}</b>). Введите меньшую сумму:",
+                parse_mode="HTML",
+            )
+            return
+
         data = await state.get_data()
         await state.clear()
         item_id = await db.create_item(
@@ -1092,6 +1118,16 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             if cents is None:
                 await message.answer("Введите корректное число в USD (например: <code>3</code> или <code>2.50</code>).", parse_mode="HTML")
                 return
+            settings = await db.get_all_settings()
+            max_tx_rub = get_max_tx_rub(settings)
+            max_cents = get_max_topup_usd_cents(settings)
+            if cents > 0 and rub_for_usd_cents(cents, settings) > max_tx_rub:
+                await message.answer(
+                    f"❌ Цена превышает лимит 1 операции <b>{format_rub(max_tx_rub)}</b> "
+                    f"(максимум <b>{fmt_usd(max_cents)}</b>). Введите меньшую цену:",
+                    parse_mode="HTML",
+                )
+                return
             val: Any = cents
         elif field == "bulk_discounts_json":
             raw = (message.text or "").strip()
@@ -1117,6 +1153,15 @@ def setup_admin_router(config: Config, db: Database) -> Router:
                 await message.answer("Введите целое неотрицательное число.")
                 return
             val = int(raw_num)
+            if field == "price_rub":
+                settings = await db.get_all_settings()
+                max_tx_rub = get_max_tx_rub(settings)
+                if val > max_tx_rub:
+                    await message.answer(
+                        f"❌ Цена не может превышать лимит одной транзакции <b>{format_rub(max_tx_rub)}</b>.",
+                        parse_mode="HTML",
+                    )
+                    return
         elif field in ("description", "content_text", "instruction_text"):
             txt = _extract_html(message)
             val = "" if txt == "-" else txt
@@ -1608,11 +1653,14 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         ch_id = html.escape(s.get("channel_id") or "не задан")
         ch_url = html.escape(s.get("channel_url") or "не задана")
         w_photo = "установлен ✅" if s.get("welcome_photo_id") else "нет"
+        vcode = (s.get("verification_code") or "").strip()
+        vcode_str = f"<code>{html.escape(vcode)}</code>" if vcode else "выключен"
         text = (
             "⚙️ <b>Общие настройки бота</b>\n\n"
             f"• <b>Канал подписки:</b> <code>{ch_id}</code>\n"
             f"• <b>Ссылка на канал:</b> {ch_url}\n"
-            f"• <b>Баннер /start:</b> {w_photo}"
+            f"• <b>Баннер /start:</b> {w_photo}\n"
+            f"• <b>Код проверки (Platega):</b> {vcode_str}"
         )
         await render_screen(event, text, build_admin_settings_kb(s))
 
@@ -1651,6 +1699,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             "payment_requisites",
             "stars_per_usd",
             "rub_per_usd",
+            "max_tx_rub",
         }
         subhelp_keys = {
             "subhelp_api_key",
@@ -1710,8 +1759,13 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             "payment_requisites": "🏦 Отправьте реквизиты <b>СБП / карты</b> (или <code>-</code>):",
             "stars_per_usd": "⭐️ Сколько Telegram Stars брать за $1 (например: <code>77</code>):",
             "rub_per_usd": "₽ Курс рубля к $1 для расчёта СБП (например: <code>95</code>):",
+            "max_tx_rub": "🛡 Максимальная сумма одной транзакции в рублях (по требованиям Platega — <code>10000</code>):",
             "welcome_text": "👋 Отправьте новый приветственный текст для /start:",
             "info_text": "ℹ️ Отправьте новый текст «О проекте»:",
+            "verification_code": (
+                "🏷 <b>Кодовое слово для проверки кассы</b>\n\n"
+                "Отправьте текст (например <code>Platega test</code>) или <code>-</code>, чтобы полностью убрать его после согласования:"
+            ),
             "ref_join_bonus": "👥 Сколько бонусных звёзд за приглашённого друга (например <code>1</code>):",
             "ref_first_buy_bonus": "🔥 Сколько звёзд рефереру за ПЕРВУЮ покупку друга (например <code>15</code>):",
             "ref_repeat_buy_bonus": "🔄 Сколько звёзд рефереру за следующие покупки друга (например <code>5</code>):",
@@ -1737,11 +1791,15 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             "self_repeat_buy_bonus",
             "stars_per_usd",
             "rub_per_usd",
+            "max_tx_rub",
         }
         if key in int_keys:
             raw_num = (message.text or "").strip()
             if not raw_num.isdigit():
                 await message.answer("Введите целое число.")
+                return
+            if key == "max_tx_rub" and int(raw_num) < 100:
+                await message.answer("Лимит транзакции должен быть не менее 100 ₽.")
                 return
             val = raw_num
         elif key == "channel_id" and message.forward_from_chat:

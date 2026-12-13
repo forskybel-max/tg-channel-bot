@@ -8,8 +8,14 @@ from aiogram.types import (
     InlineKeyboardMarkup,
 )
 
+from app.config import PRIVACY_POLICY_URL, TERMS_OF_SERVICE_URL
 from app.emojis import ce_id, fmt_usd, item_icon_for_button, plural_ru
-from app.services.payment_gateways import calculate_order_pricing
+from app.services.payment_gateways import (
+    calculate_order_pricing,
+    format_rub,
+    get_max_tx_rub,
+    max_qty_within_rub_limit,
+)
 
 
 def _btn(
@@ -31,18 +37,21 @@ def format_price_badge(item: dict[str, Any], settings: dict[str, str]) -> str:
     if not item.get("is_paid") and int(item.get("price_bonus_stars") or 0) <= 0:
         return "Бесплатно"
 
+    pricing = calculate_order_pricing(item, 1, settings)
     usd_cents = int(item.get("price_usd_cents") or 0)
     stars = int(item.get("price_stars") or 0)
-    rub = int(item.get("price_rub") or 0)
+    rub = pricing["unit_rub"]
     bonus = int(item.get("price_bonus_stars") or 0)
 
     parts: list[str] = []
-    if usd_cents > 0:
+    if rub > 0 and usd_cents > 0:
+        parts.append(f"{format_rub(rub)} ({fmt_usd(usd_cents)})")
+    elif rub > 0:
+        parts.append(format_rub(rub))
+    elif usd_cents > 0:
         parts.append(fmt_usd(usd_cents))
     elif stars > 0:
         parts.append(f"{stars} ⭐️")
-    elif rub > 0:
-        parts.append(f"{rub} ₽")
 
     if bonus > 0 and not parts:
         b_word = plural_ru(bonus, ("бонус", "бонуса", "бонусов"))
@@ -51,6 +60,20 @@ def format_price_badge(item: dict[str, Any], settings: dict[str, str]) -> str:
         parts.append(f"{bonus} бон.")
 
     return " / ".join(parts) if parts else "Скоро"
+
+
+def build_legal_docs_row() -> list[InlineKeyboardButton]:
+    """Компактный ряд кнопок Политики конфиденциальности и Пользовательского соглашения."""
+    return [
+        InlineKeyboardButton(
+            text="📄 Политика",
+            url=PRIVACY_POLICY_URL,
+        ),
+        InlineKeyboardButton(
+            text="📜 Соглашение",
+            url=TERMS_OF_SERVICE_URL,
+        ),
+    ]
 
 
 def build_main_menu_kb(
@@ -134,6 +157,18 @@ def build_main_menu_kb(
         ]
     )
 
+    rows.append(
+        [
+            _btn(
+                text="Цены и тарифы",
+                emoji_key="receipt",
+                fallback_prefix="🧾",
+                use_ce=use_ce,
+                callback_data="nav:tariffs",
+            )
+        ]
+    )
+
     if channel_url:
         contact_row = [
             _btn(
@@ -169,6 +204,7 @@ def build_main_menu_kb(
             ),
         ]
     rows.append(contact_row)
+    rows.append(build_legal_docs_row())
 
     if is_admin:
         rows.append(
@@ -363,6 +399,7 @@ def build_sub_gate_kb(
             )
         ]
     )
+    rows.append(build_legal_docs_row())
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -559,6 +596,10 @@ def build_item_card_kb(
     )
     bonus_cost = int(item.get("price_bonus_stars") or 0)
 
+    max_tx_rub = get_max_tx_rub(settings)
+    single_pricing = calculate_order_pricing(item, 1, settings)
+    exceeds_single_limit = has_money_price and single_pricing["total_rub"] > max_tx_rub
+
     if not is_keys and not is_auto and not is_manual_order and has_access:
         rows.append(
             [
@@ -604,47 +645,22 @@ def build_item_card_kb(
             ]
         )
     elif is_auto:
-        # Автоактивация SubHelp API: всегда доступна (до 20 акк. за заказ)
-        rows.append(
-            [
-                _btn(
-                    text="Купить (1 акк.)",
-                    emoji_key="cart",
-                    fallback_prefix="🛒",
-                    use_ce=use_ce,
-                    callback_data=f"checkout:{item_id}:1",
-                    style=ButtonStyle.SUCCESS,
-                )
-            ]
-        )
-        auto_bulk_presets = [2, 3, 5, 10]
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=f"{q} акк.",
-                    callback_data=f"checkout:{item_id}:{q}",
-                )
-                for q in auto_bulk_presets
-            ]
-        )
-        rows.append(
-            [
-                _btn(
-                    text="Указать другое количество (до 20)",
-                    emoji_key="receipt",
-                    fallback_prefix="📋",
-                    use_ce=use_ce,
-                    callback_data=f"checkout_custom:{item_id}",
-                )
-            ]
-        )
-    elif is_manual_order:
-        # Товар под заказ (ручная выдача админом после оплаты)
-        if has_money_price:
+        # Автоактивация SubHelp API: с учётом лимита 10 000 ₽ на 1 транзакцию
+        if exceeds_single_limit:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"⚠️ Превышает лимит {format_rub(max_tx_rub)}",
+                        disabled=DisabledButton(),
+                    )
+                ]
+            )
+        else:
+            max_allowed = max_qty_within_rub_limit(item, settings, hard_cap=20)
             rows.append(
                 [
                     _btn(
-                        text="Купить (1 шт.)",
+                        text="Купить (1 акк.)",
                         emoji_key="cart",
                         fallback_prefix="🛒",
                         use_ce=use_ce,
@@ -653,26 +669,86 @@ def build_item_card_kb(
                     )
                 ]
             )
-            rows.append(
-                [
-                    InlineKeyboardButton(
-                        text=f"{q} шт.",
-                        callback_data=f"checkout:{item_id}:{q}",
-                    )
-                    for q in (2, 3, 5)
+            auto_bulk_presets = [
+                q for q in (2, 3, 5, 10)
+                if q <= max_allowed
+                and calculate_order_pricing(item, q, settings)["total_rub"] <= max_tx_rub
+            ]
+            if auto_bulk_presets:
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            text=f"{q} акк.",
+                            callback_data=f"checkout:{item_id}:{q}",
+                        )
+                        for q in auto_bulk_presets
+                    ]
+                )
+            if max_allowed > 1:
+                rows.append(
+                    [
+                        _btn(
+                            text=f"Указать другое количество (до {max_allowed})",
+                            emoji_key="receipt",
+                            fallback_prefix="📋",
+                            use_ce=use_ce,
+                            callback_data=f"checkout_custom:{item_id}",
+                        )
+                    ]
+                )
+    elif is_manual_order:
+        # Товар под заказ (ручная выдача админом после оплаты)
+        if has_money_price:
+            if exceeds_single_limit:
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            text=f"⚠️ Превышает лимит {format_rub(max_tx_rub)}",
+                            disabled=DisabledButton(),
+                        )
+                    ]
+                )
+            else:
+                max_allowed = max_qty_within_rub_limit(item, settings, hard_cap=20)
+                rows.append(
+                    [
+                        _btn(
+                            text="Купить (1 шт.)",
+                            emoji_key="cart",
+                            fallback_prefix="🛒",
+                            use_ce=use_ce,
+                            callback_data=f"checkout:{item_id}:1",
+                            style=ButtonStyle.SUCCESS,
+                        )
+                    ]
+                )
+                manual_presets = [
+                    q for q in (2, 3, 5)
+                    if q <= max_allowed
+                    and calculate_order_pricing(item, q, settings)["total_rub"] <= max_tx_rub
                 ]
-            )
-            rows.append(
-                [
-                    _btn(
-                        text="Указать другое количество (до 20)",
-                        emoji_key="receipt",
-                        fallback_prefix="📋",
-                        use_ce=use_ce,
-                        callback_data=f"checkout_custom:{item_id}",
+                if manual_presets:
+                    rows.append(
+                        [
+                            InlineKeyboardButton(
+                                text=f"{q} шт.",
+                                callback_data=f"checkout:{item_id}:{q}",
+                            )
+                            for q in manual_presets
+                        ]
                     )
-                ]
-            )
+                if max_allowed > 1:
+                    rows.append(
+                        [
+                            _btn(
+                                text=f"Указать другое количество (до {max_allowed})",
+                                emoji_key="receipt",
+                                fallback_prefix="📋",
+                                use_ce=use_ce,
+                                callback_data=f"checkout_custom:{item_id}",
+                            )
+                        ]
+                    )
         if bonus_cost > 0:
             b_word = plural_ru(bonus_cost, ("бонус", "бонуса", "бонусов"))
             rows.append(
@@ -688,49 +764,73 @@ def build_item_card_kb(
                 ]
             )
     elif is_keys:
-        # Сетка выбора количества (как на Скрине 8!)
-        presets = [1, 5, 10, 20, 30, 50, 100]
-        avail_presets = [q for q in presets if q <= stock_count]
-        if not avail_presets:
-            avail_presets = [1]
-        for idx in range(0, len(avail_presets), 3):
-            chunk = avail_presets[idx : idx + 3]
+        if exceeds_single_limit:
             rows.append(
                 [
                     InlineKeyboardButton(
-                        text=str(q),
-                        callback_data=f"checkout:{item_id}:{q}",
-                    )
-                    for q in chunk
-                ]
-            )
-        if stock_count > 1:
-            rows.append(
-                [
-                    _btn(
-                        text="Указать другое количество",
-                        emoji_key="receipt",
-                        fallback_prefix="📋",
-                        use_ce=use_ce,
-                        callback_data=f"checkout_custom:{item_id}",
+                        text=f"⚠️ Превышает лимит {format_rub(max_tx_rub)}",
+                        disabled=DisabledButton(),
                     )
                 ]
             )
+        else:
+            max_allowed = max_qty_within_rub_limit(item, settings, hard_cap=stock_count)
+            presets = [1, 5, 10, 20, 30, 50, 100]
+            avail_presets = [
+                q for q in presets
+                if q <= max_allowed
+                and calculate_order_pricing(item, q, settings)["total_rub"] <= max_tx_rub
+            ]
+            if not avail_presets and max_allowed >= 1:
+                avail_presets = [1]
+            for idx in range(0, len(avail_presets), 3):
+                chunk = avail_presets[idx : idx + 3]
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            text=str(q),
+                            callback_data=f"checkout:{item_id}:{q}",
+                        )
+                        for q in chunk
+                    ]
+                )
+            if max_allowed > 1:
+                rows.append(
+                    [
+                        _btn(
+                            text=f"Указать другое количество (до {max_allowed})",
+                            emoji_key="receipt",
+                            fallback_prefix="📋",
+                            use_ce=use_ce,
+                            callback_data=f"checkout_custom:{item_id}",
+                        )
+                    ]
+                )
     else:
         # Безлимитный товар (файл / курс / доступ) — сразу к оплате или обмену
         if has_money_price:
-            rows.append(
-                [
-                    _btn(
-                        text="Купить",
-                        emoji_key="cart",
-                        fallback_prefix="🛒",
-                        use_ce=use_ce,
-                        callback_data=f"checkout:{item_id}:1",
-                        style=ButtonStyle.PRIMARY,
-                    )
-                ]
-            )
+            if exceeds_single_limit:
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            text=f"⚠️ Превышает лимит {format_rub(max_tx_rub)}",
+                            disabled=DisabledButton(),
+                        )
+                    ]
+                )
+            else:
+                rows.append(
+                    [
+                        _btn(
+                            text="Купить",
+                            emoji_key="cart",
+                            fallback_prefix="🛒",
+                            use_ce=use_ce,
+                            callback_data=f"checkout:{item_id}:1",
+                            style=ButtonStyle.PRIMARY,
+                        )
+                    ]
+                )
         if bonus_cost > 0:
             b_word = plural_ru(bonus_cost, ("бонус", "бонуса", "бонусов"))
             rows.append(
@@ -1244,6 +1344,12 @@ def build_admin_pay_settings_kb(settings: dict[str, str]) -> InlineKeyboardMarku
             ],
             [
                 InlineKeyboardButton(
+                    text=f"🛡 Лимит 1 операции: {format_rub(get_max_tx_rub(settings))}",
+                    callback_data="adm:set_edit:max_tx_rub",
+                )
+            ],
+            [
+                InlineKeyboardButton(
                     text="💰 Пополнить баланс юзеру по ID",
                     callback_data="adm:balance_give",
                 )
@@ -1320,7 +1426,11 @@ def build_admin_settings_kb(settings: dict[str, str]) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(
                     text="ℹ️ Текст «О проекте»",
                     callback_data="adm:set_edit:info_text",
-                )
+                ),
+                InlineKeyboardButton(
+                    text=f"🏷 Код: {settings.get('verification_code', '').strip() or 'выкл'}"[:30],
+                    callback_data="adm:set_edit:verification_code",
+                ),
             ],
             [
                 InlineKeyboardButton(
