@@ -1048,8 +1048,14 @@ class Database:
         )
 
     async def add_stock_items(self, item_id: int, payloads: list[str]) -> tuple[int, int]:
-        """Добавляет уникальные строки/ключи на склад. Возвращает (добавлено, всего_в_наличии)."""
-        clean = [p.strip() for p in payloads if p.strip()]
+        """Добавляет уникальные строки/ключи на склад (без дублей среди непроданных). Возвращает (добавлено, всего_в_наличии)."""
+        seen: set[str] = set()
+        clean: list[str] = []
+        for raw in payloads:
+            s = raw.strip()
+            if s and s not in seen:
+                seen.add(s)
+                clean.append(s)
         if not clean:
             avail = await self.get_stock_count(item_id)
             return 0, avail
@@ -1057,10 +1063,21 @@ class Database:
         pool = self._require_pool()
         async with pool.acquire() as conn:
             async with conn.transaction():
-                await conn.executemany(
-                    "INSERT INTO item_stock (item_id, payload) VALUES ($1, $2)",
-                    [(item_id, line) for line in clean],
+                existing_rows = await conn.fetch(
+                    """
+                    SELECT payload FROM item_stock
+                    WHERE item_id = $1 AND is_sold = FALSE AND payload = ANY($2::text[])
+                    """,
+                    item_id,
+                    clean,
                 )
+                existing_set = {str(r["payload"]) for r in existing_rows}
+                to_insert = [line for line in clean if line not in existing_set]
+                if to_insert:
+                    await conn.executemany(
+                        "INSERT INTO item_stock (item_id, payload) VALUES ($1, $2)",
+                        [(item_id, line) for line in to_insert],
+                    )
                 await conn.execute(
                     "UPDATE items SET stock_mode = 'keys' WHERE id = $1 AND stock_mode = 'unlimited'",
                     item_id,
@@ -1069,7 +1086,7 @@ class Database:
                     "SELECT COUNT(*) FROM item_stock WHERE item_id = $1 AND is_sold = FALSE",
                     item_id,
                 )
-                return len(clean), int(avail or 0)
+                return len(to_insert), int(avail or 0)
 
     async def get_stock_count(self, item_id: int) -> int:
         pool = self._require_pool()
@@ -1078,6 +1095,72 @@ class Database:
             item_id,
         )
         return int(cnt or 0)
+
+    async def get_unsold_stock_page(
+        self, item_id: int, limit: int = 10, offset: int = 0
+    ) -> tuple[list[dict[str, Any]], int, int]:
+        """Возвращает (список_кодов_на_странице, всего_в_наличии, всего_выдано)."""
+        pool = self._require_pool()
+        counts = await pool.fetchrow(
+            """
+            SELECT
+                COUNT(*) FILTER (WHERE is_sold = FALSE) AS unsold_cnt,
+                COUNT(*) FILTER (WHERE is_sold = TRUE) AS sold_cnt
+            FROM item_stock
+            WHERE item_id = $1
+            """,
+            item_id,
+        )
+        unsold_cnt = int(counts["unsold_cnt"] or 0) if counts else 0
+        sold_cnt = int(counts["sold_cnt"] or 0) if counts else 0
+        rows = await pool.fetch(
+            """
+            SELECT id, payload, created_at
+            FROM item_stock
+            WHERE item_id = $1 AND is_sold = FALSE
+            ORDER BY id ASC
+            LIMIT $2 OFFSET $3
+            """,
+            item_id,
+            max(1, int(limit)),
+            max(0, int(offset)),
+        )
+        return [dict(r) for r in rows], unsold_cnt, sold_cnt
+
+    async def delete_stock_row(self, stock_id: int, item_id: int) -> str | None:
+        """Удаляет один непроданный код по его ID. Возвращает удалённый payload или None."""
+        pool = self._require_pool()
+        payload = await pool.fetchval(
+            """
+            DELETE FROM item_stock
+            WHERE id = $1 AND item_id = $2 AND is_sold = FALSE
+            RETURNING payload
+            """,
+            stock_id,
+            item_id,
+        )
+        return str(payload) if payload is not None else None
+
+    async def delete_stock_by_payloads(
+        self, item_id: int, payloads: list[str]
+    ) -> tuple[int, list[str]]:
+        """Удаляет непроданные коды по точному совпадению строк. Возвращает (удалено, не_найденные)."""
+        clean = list(dict.fromkeys(p.strip() for p in payloads if p.strip()))
+        if not clean:
+            return 0, []
+        pool = self._require_pool()
+        rows = await pool.fetch(
+            """
+            DELETE FROM item_stock
+            WHERE item_id = $1 AND is_sold = FALSE AND payload = ANY($2::text[])
+            RETURNING payload
+            """,
+            item_id,
+            clean,
+        )
+        deleted_set = {str(r["payload"]) for r in rows}
+        not_found = [c for c in clean if c not in deleted_set]
+        return len(rows), not_found
 
     async def clear_unsold_stock(self, item_id: int) -> int:
         pool = self._require_pool()

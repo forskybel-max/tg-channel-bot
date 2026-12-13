@@ -1332,10 +1332,15 @@ def build_admin_item_manage_kb(
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"📦 Пополнить коды (в наличии: {stock_cnt} шт.)",
+                    text=f"📦 Пополнить коды ({stock_cnt} шт.)",
                     callback_data=f"adm:stock_add:{item_id}",
                     style=ButtonStyle.SUCCESS,
-                )
+                ),
+                InlineKeyboardButton(
+                    text="🗂 Коды в базе",
+                    callback_data=f"adm:stock_list:{item_id}:0",
+                    style=ButtonStyle.PRIMARY,
+                ),
             ]
         )
         rows.append(

@@ -65,6 +65,7 @@ class AdminStates(StatesGroup):
     edit_item_cover = State()
     edit_item_icon = State()
     add_stock_keys = State()
+    del_stock_keys = State()
 
     # Категории
     new_cat_title = State()
@@ -820,6 +821,257 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             parse_mode="HTML",
             reply_markup=kb,
         )
+
+    # ==========================================
+    # УПРАВЛЕНИЕ КОДАМИ НА СКЛАДЕ (ПРОСМОТР / УДАЛЕНИЕ)
+    # ==========================================
+
+    async def show_stock_manage_screen(
+        event: Message | CallbackQuery, item_id: int, page: int = 0
+    ) -> None:
+        item = await db.get_item(item_id)
+        if not item:
+            if isinstance(event, CallbackQuery):
+                await event.answer("Товар не найден", show_alert=True)
+            return
+
+        per_page = 10
+        page = max(0, int(page))
+        stock_rows, unsold_total, sold_total = await db.get_unsold_stock_page(
+            item_id, limit=per_page, offset=page * per_page
+        )
+        total_pages = max(1, (unsold_total + per_page - 1) // per_page)
+        if page >= total_pages:
+            page = total_pages - 1
+            stock_rows, unsold_total, sold_total = await db.get_unsold_stock_page(
+                item_id, limit=per_page, offset=page * per_page
+            )
+
+        lines = [
+            f"🗂 <b>Коды в базе — {html.escape(item['title'])}</b>",
+            f"📦 Свободных: <b>{unsold_total} шт.</b> · Выдано: <b>{sold_total} шт.</b>"
+            + (f" · стр. {page + 1}/{total_pages}" if unsold_total > per_page else ""),
+            "",
+        ]
+
+        kb_rows: list[list[InlineKeyboardButton]] = []
+        if not stock_rows:
+            lines.append("<i>Свободных кодов на складе сейчас нет.</i>")
+        else:
+            lines.append("<i>Нажмите на код ниже, чтобы удалить его из базы (порядок выдачи — сверху вниз):</i>")
+            for idx, r in enumerate(stock_rows, start=page * per_page + 1):
+                sid = int(r["id"])
+                code_raw = str(r["payload"])
+                dt_s = (
+                    r["created_at"].strftime("%d.%m %H:%M")
+                    if r.get("created_at")
+                    else ""
+                )
+                lines.append(
+                    f"{idx}. <code>{html.escape(code_raw)}</code>"
+                    + (f" <i>({dt_s})</i>" if dt_s else "")
+                )
+                short_code = (
+                    code_raw if len(code_raw) <= 32 else f"{code_raw[:16]}…{code_raw[-10:]}"
+                )
+                kb_rows.append(
+                    [
+                        InlineKeyboardButton(
+                            text=f"🗑 #{idx} · {short_code}"[:64],
+                            callback_data=f"adm:stock_del:{sid}:{item_id}:{page}",
+                        )
+                    ]
+                )
+
+        if total_pages > 1:
+            nav_row: list[InlineKeyboardButton] = []
+            if page > 0:
+                nav_row.append(
+                    InlineKeyboardButton(
+                        text="⬅️ Назад",
+                        callback_data=f"adm:stock_list:{item_id}:{page - 1}",
+                    )
+                )
+            nav_row.append(
+                InlineKeyboardButton(
+                    text="🔄 Обновить",
+                    callback_data=f"adm:stock_list:{item_id}:{page}",
+                )
+            )
+            if page + 1 < total_pages:
+                nav_row.append(
+                    InlineKeyboardButton(
+                        text="Вперёд ➡️",
+                        callback_data=f"adm:stock_list:{item_id}:{page + 1}",
+                    )
+                )
+            kb_rows.append(nav_row)
+
+        kb_rows.append(
+            [
+                InlineKeyboardButton(
+                    text="➕ Добавить коды",
+                    callback_data=f"adm:stock_add:{item_id}",
+                    style=ButtonStyle.SUCCESS,
+                ),
+                InlineKeyboardButton(
+                    text="✂️ Удалить по списку",
+                    callback_data=f"adm:stock_del_bulk:{item_id}",
+                    style=ButtonStyle.PRIMARY,
+                ),
+            ]
+        )
+        if unsold_total > 0:
+            kb_rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"🗑 Очистить все свободные ({unsold_total} шт.)",
+                        callback_data=f"adm:stock_clear_ask:{item_id}",
+                        style=ButtonStyle.DANGER,
+                    )
+                ]
+            )
+        kb_rows.append(
+            [InlineKeyboardButton(text="⬅️ К товару", callback_data=f"adm:item:{item_id}")]
+        )
+
+        await render_screen(
+            event,
+            "\n".join(lines)[:4096],
+            InlineKeyboardMarkup(inline_keyboard=kb_rows),
+        )
+
+    @router.callback_query(F.data.startswith("adm:stock_list:"))
+    async def cb_stock_list(call: CallbackQuery, state: FSMContext) -> None:
+        await state.clear()
+        parts = (call.data or "").split(":")
+        if len(parts) < 3 or not parts[2].isdigit():
+            await call.answer()
+            return
+        item_id = int(parts[2])
+        page = int(parts[3]) if len(parts) >= 4 and parts[3].isdigit() else 0
+        await call.answer()
+        await show_stock_manage_screen(call, item_id, page=page)
+
+    @router.callback_query(F.data.startswith("adm:stock_del:"))
+    async def cb_stock_delete_one(call: CallbackQuery) -> None:
+        parts = (call.data or "").split(":")
+        if len(parts) < 4 or not (parts[2].isdigit() and parts[3].isdigit()):
+            await call.answer()
+            return
+        stock_id = int(parts[2])
+        item_id = int(parts[3])
+        page = int(parts[4]) if len(parts) >= 5 and parts[4].isdigit() else 0
+        deleted_code = await db.delete_stock_row(stock_id, item_id)
+        if deleted_code is not None:
+            await call.answer(f"🗑 Удалён: {deleted_code[:40]}")
+        else:
+            await call.answer("Код уже удалён или был выдан покупателю", show_alert=True)
+        await show_stock_manage_screen(call, item_id, page=page)
+
+    @router.callback_query(F.data.startswith("adm:stock_del_bulk:"))
+    async def cb_stock_del_bulk_start(call: CallbackQuery, state: FSMContext) -> None:
+        raw_id = (call.data or "").split(":")[-1]
+        if not raw_id.isdigit():
+            await call.answer()
+            return
+        item_id = int(raw_id)
+        item = await db.get_item(item_id)
+        title = html.escape(item["title"]) if item else f"#{item_id}"
+        await call.answer()
+        await state.set_state(AdminStates.del_stock_keys)
+        await state.update_data(del_stock_item_id=item_id)
+        await render_screen(
+            call,
+            f"✂️ <b>Удаление неактивных кодов — {title}</b>\n\n"
+            "Отправьте коды, которые нужно удалить из базы — <b>каждый код с новой строки</b> "
+            "(или прикрепите <code>.txt</code> файл).\n\n"
+            "<i>Удаляются только свободные (невыданные) коды по точному совпадению.</i>",
+            build_cancel_kb(f"adm:stock_list:{item_id}:0"),
+        )
+
+    @router.message(AdminStates.del_stock_keys)
+    async def process_stock_del_bulk(
+        message: Message, state: FSMContext, bot: Bot
+    ) -> None:
+        data = await state.get_data()
+        item_id = int(data.get("del_stock_item_id") or 0)
+        lines = await _extract_stock_lines(message, bot)
+        if not lines:
+            await message.answer("Не найдено ни одной строки. Отправьте коды текстом или .txt файлом.")
+            return
+        await state.clear()
+        deleted_cnt, not_found = await db.delete_stock_by_payloads(item_id, lines)
+        left = await db.get_stock_count(item_id)
+        note = f"🗑 <b>Удалено кодов из базы: {deleted_cnt} шт.</b>\n📦 Осталось на складе: <b>{left} шт.</b>"
+        if not_found:
+            preview_nf = "\n".join(f"• <code>{html.escape(x[:60])}</code>" for x in not_found[:10])
+            more = f"\n<i>…и ещё {len(not_found) - 10}</i>" if len(not_found) > 10 else ""
+            note += f"\n\n⚠️ <b>Не найдены среди свободных ({len(not_found)}):</b>\n{preview_nf}{more}"
+        await message.answer(
+            note,
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="🗂 К списку кодов",
+                            callback_data=f"adm:stock_list:{item_id}:0",
+                            style=ButtonStyle.PRIMARY,
+                        )
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            text="⬅️ К товару",
+                            callback_data=f"adm:item:{item_id}",
+                        )
+                    ],
+                ]
+            ),
+        )
+
+    @router.callback_query(F.data.startswith("adm:stock_clear_ask:"))
+    async def cb_stock_clear_ask(call: CallbackQuery) -> None:
+        raw_id = (call.data or "").split(":")[-1]
+        if not raw_id.isdigit():
+            await call.answer()
+            return
+        item_id = int(raw_id)
+        cnt = await db.get_stock_count(item_id)
+        await call.answer()
+        await render_screen(
+            call,
+            f"⚠️ <b>Удалить ВСЕ свободные коды ({cnt} шт.) у товара #{item_id}?</b>\n\n"
+            "<i>Уже выданные покупателям коды не затрагиваются.</i>",
+            InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text=f"🗑 Да, удалить все ({cnt} шт.)",
+                            callback_data=f"adm:stock_clear_yes:{item_id}",
+                            style=ButtonStyle.DANGER,
+                        )
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            text="✖️ Отмена",
+                            callback_data=f"adm:stock_list:{item_id}:0",
+                        )
+                    ],
+                ]
+            ),
+        )
+
+    @router.callback_query(F.data.startswith("adm:stock_clear_yes:"))
+    async def cb_stock_clear_yes(call: CallbackQuery) -> None:
+        raw_id = (call.data or "").split(":")[-1]
+        if not raw_id.isdigit():
+            await call.answer()
+            return
+        item_id = int(raw_id)
+        deleted = await db.clear_unsold_stock(item_id)
+        await call.answer(f"🗑 Удалено кодов: {deleted} шт.", show_alert=True)
+        await show_stock_manage_screen(call, item_id, page=0)
 
     @router.callback_query(F.data.startswith("adm:restock_ask:"))
     async def cb_restock_ask(call: CallbackQuery) -> None:
