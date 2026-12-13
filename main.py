@@ -15,7 +15,6 @@ from app.handlers.admin import setup_admin_router
 from app.handlers.payments import setup_payments_router
 from app.handlers.user import setup_user_router
 from app.services.binance_watcher import binance_watcher_task
-from app.services.subhelp_watcher import subhelp_watcher_task
 
 
 def setup_logging() -> None:
@@ -126,7 +125,6 @@ async def main() -> None:
     await refresh_bot_profile_counter(bot, db)
     ping_task = asyncio.create_task(keep_alive_task(bot, db))
     binance_task = asyncio.create_task(binance_watcher_task(bot, db, config))
-    subhelp_task = asyncio.create_task(subhelp_watcher_task(bot, db, config))
 
     me = await bot.get_me()
     logger.info("====================================================")
@@ -140,7 +138,6 @@ async def main() -> None:
         logger.info("Остановка бота...")
         ping_task.cancel()
         binance_task.cancel()
-        subhelp_task.cancel()
         if health_runner:
             await health_runner.cleanup()
         await db.close()

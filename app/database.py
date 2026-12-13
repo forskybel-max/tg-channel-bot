@@ -1,9 +1,7 @@
 import random
 import secrets
 import ssl
-import string
 import time
-import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlparse
@@ -28,7 +26,6 @@ ALLOWED_ITEM_FIELDS = {
     "file_type",
     "copy_snippet",
     "stock_mode",
-    "subhelp_product",
     "is_paid",
     "price_usd_cents",
     "price_rub",
@@ -156,11 +153,18 @@ class Database:
                 ALTER TABLE items
                     ADD COLUMN IF NOT EXISTS icon_emoji_id TEXT NOT NULL DEFAULT '',
                     ADD COLUMN IF NOT EXISTS stock_mode TEXT NOT NULL DEFAULT 'unlimited',
-                    ADD COLUMN IF NOT EXISTS subhelp_product TEXT NOT NULL DEFAULT '',
                     ADD COLUMN IF NOT EXISTS price_usd_cents INTEGER NOT NULL DEFAULT 0,
                     ADD COLUMN IF NOT EXISTS instruction_text TEXT NOT NULL DEFAULT '',
                     ADD COLUMN IF NOT EXISTS price_bonus_stars INTEGER NOT NULL DEFAULT 0,
                     ADD COLUMN IF NOT EXISTS bulk_discounts_json TEXT NOT NULL DEFAULT '[]';
+
+                UPDATE items
+                SET stock_mode = 'keys'
+                WHERE is_paid = TRUE AND stock_mode != 'keys';
+
+                UPDATE items
+                SET stock_mode = 'keys'
+                WHERE stock_mode IN ('subhelp_auto', 'manual_order');
 
                 CREATE TABLE IF NOT EXISTS user_items (
                     user_id BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
@@ -181,6 +185,7 @@ class Database:
                     amount INTEGER NOT NULL,
                     currency TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'pending',
+                    delivery_status TEXT NOT NULL DEFAULT 'delivered',
                     external_invoice_id TEXT NOT NULL DEFAULT '',
                     delivered_payload TEXT NOT NULL DEFAULT '',
                     receipt_file_id TEXT NOT NULL DEFAULT '',
@@ -200,7 +205,8 @@ class Database:
                     ADD COLUMN IF NOT EXISTS invoice_chat_id BIGINT,
                     ADD COLUMN IF NOT EXISTS invoice_message_id BIGINT,
                     ADD COLUMN IF NOT EXISTS external_invoice_id TEXT NOT NULL DEFAULT '',
-                    ADD COLUMN IF NOT EXISTS delivered_payload TEXT NOT NULL DEFAULT '';
+                    ADD COLUMN IF NOT EXISTS delivered_payload TEXT NOT NULL DEFAULT '',
+                    ADD COLUMN IF NOT EXISTS delivery_status TEXT NOT NULL DEFAULT 'delivered';
 
                 CREATE TABLE IF NOT EXISTS used_payment_txs (
                     tx_id TEXT PRIMARY KEY,
@@ -229,35 +235,6 @@ class Database:
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 );
 
-                CREATE TABLE IF NOT EXISTS activation_jobs (
-                    id SERIAL PRIMARY KEY,
-                    job_code TEXT NOT NULL DEFAULT '',
-                    order_id INTEGER REFERENCES orders(id) ON DELETE CASCADE,
-                    user_id BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
-                    item_id INTEGER REFERENCES items(id) ON DELETE SET NULL,
-                    product TEXT NOT NULL DEFAULT 'gemini',
-                    account_email TEXT NOT NULL DEFAULT '',
-                    encrypted_creds TEXT NOT NULL DEFAULT '',
-                    cdk_code TEXT NOT NULL DEFAULT '',
-                    provider TEXT NOT NULL DEFAULT 'subhelp',
-                    idempotency_key TEXT NOT NULL UNIQUE,
-                    subhelp_activation_id TEXT NOT NULL DEFAULT '',
-                    status TEXT NOT NULL DEFAULT 'queued',
-                    reason_code TEXT NOT NULL DEFAULT '',
-                    reason_message TEXT NOT NULL DEFAULT '',
-                    retryable BOOLEAN NOT NULL DEFAULT FALSE,
-                    refund_cents INTEGER NOT NULL DEFAULT 0,
-                    refunded BOOLEAN NOT NULL DEFAULT FALSE,
-                    status_chat_id BIGINT,
-                    status_message_id BIGINT,
-                    next_poll_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                );
-
-                ALTER TABLE activation_jobs
-                    ADD COLUMN IF NOT EXISTS provider TEXT NOT NULL DEFAULT 'subhelp';
-
                 CREATE INDEX IF NOT EXISTS idx_users_referred_by ON users(referred_by);
                 CREATE INDEX IF NOT EXISTS idx_items_category_id ON items(category_id);
                 CREATE INDEX IF NOT EXISTS idx_items_paid_active ON items(is_paid, is_active, sort_order);
@@ -269,10 +246,8 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_orders_item_id ON orders(item_id);
                 CREATE INDEX IF NOT EXISTS idx_orders_code ON orders(order_code);
                 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_orders_waiting_codes ON orders(item_id, created_at ASC, id ASC) WHERE status = 'paid' AND delivery_status = 'waiting_codes';
                 CREATE INDEX IF NOT EXISTS idx_bonus_tx_user_id ON bonus_transactions(user_id, created_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_activation_jobs_poll ON activation_jobs(status, next_poll_at);
-                CREATE INDEX IF NOT EXISTS idx_activation_jobs_order ON activation_jobs(order_id);
-                CREATE INDEX IF NOT EXISTS idx_activation_jobs_user ON activation_jobs(user_id, created_at DESC);
 
                 ALTER TABLE bot_settings ENABLE ROW LEVEL SECURITY;
                 ALTER TABLE users ENABLE ROW LEVEL SECURITY;
@@ -283,7 +258,6 @@ class Database:
                 ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
                 ALTER TABLE used_payment_txs ENABLE ROW LEVEL SECURITY;
                 ALTER TABLE bonus_transactions ENABLE ROW LEVEL SECURITY;
-                ALTER TABLE activation_jobs ENABLE ROW LEVEL SECURITY;
                 """
             )
 
@@ -313,8 +287,6 @@ class Database:
                 "binance_api_secret": "",
                 "binance_proxy": "",
                 "binance_invoice_ttl_min": "30",
-                "subhelp_api_key": "",
-                "subhelp_profile_guide_url": "https://pay.google.com",
                 "enable_manual_pay": "0",
                 "payment_requisites": "",
                 "payment_instructions": (
@@ -570,7 +542,8 @@ class Database:
         self, user_id: int, item_id: int, quantity: int = 1
     ) -> tuple[bool, str, dict[str, Any] | None]:
         """
-        Обмен бонусных звёзд на товар (поддерживает и безлимитные, и штучный склад ключей!).
+        Обмен бонусных звёзд на товар (поддерживает и бесплатные гайды, и выдачу кодов со склада).
+        Если кодов на складе не хватает — заказ НЕ отменяется, а переходит в delivery_status='waiting_codes'.
         Возвращает (ok, status_msg, order_info).
         """
         qty = max(1, int(quantity))
@@ -584,9 +557,8 @@ class Database:
                 if not item or not item["is_active"]:
                     return False, "unavailable", None
 
-                is_keys = item["stock_mode"] == "keys"
-                is_multi = item["stock_mode"] in ("keys", "subhelp_auto", "manual_order")
-                if not is_multi:
+                is_keys = item["stock_mode"] == "keys" or bool(item["is_paid"])
+                if not is_keys:
                     already = await conn.fetchval(
                         "SELECT 1 FROM user_items WHERE user_id = $1 AND item_id = $2",
                         user_id,
@@ -610,6 +582,10 @@ class Database:
                     return False, f"insufficient:{balance}:{total_cost}", None
 
                 claimed_keys: list[str] = []
+                stock_ids: list[int] = []
+                delivery_status = "delivered"
+                missing_count = 0
+
                 if is_keys:
                     stock_rows = await conn.fetch(
                         """
@@ -622,23 +598,23 @@ class Database:
                         item_id,
                         qty,
                     )
-                    if len(stock_rows) < qty:
-                        return False, f"out_of_stock:{len(stock_rows)}", None
                     claimed_keys = [r["payload"] for r in stock_rows]
                     stock_ids = [r["id"] for r in stock_rows]
-                else:
-                    stock_ids = []
+                    if len(stock_rows) < qty:
+                        delivery_status = "waiting_codes"
+                        missing_count = qty - len(stock_rows)
 
                 order_code = generate_order_code()
-                delivered_str = "\n".join(claimed_keys)
+                delivered_out = claimed_keys if delivery_status == "delivered" else []
+                delivered_str = "\n".join(delivered_out)
                 order_id = await conn.fetchval(
                     """
                     INSERT INTO orders (
                         order_code, order_type, user_id, item_id, quantity,
-                        payment_method, amount, currency, status,
+                        payment_method, amount, currency, status, delivery_status,
                         delivered_payload, receipt_note
                     )
-                    VALUES ($1, 'item', $2, $3, $4, 'bonus', $5, 'BONUS', 'paid', $6, 'Bonus exchange')
+                    VALUES ($1, 'item', $2, $3, $4, 'bonus', $5, 'BONUS', 'paid', $6, $7, 'Bonus exchange')
                     RETURNING id
                     """,
                     order_code,
@@ -646,6 +622,7 @@ class Database:
                     item_id,
                     qty,
                     total_cost,
+                    delivery_status,
                     delivered_str,
                 )
 
@@ -695,7 +672,10 @@ class Database:
                         "order_id": int(order_id),
                         "order_code": order_code,
                         "total_cost": total_cost,
-                        "keys": claimed_keys,
+                        "keys": delivered_out,
+                        "delivery_status": delivery_status,
+                        "reserved_count": len(stock_ids),
+                        "missing_count": missing_count,
                     },
                 )
 
@@ -712,9 +692,8 @@ class Database:
                 if not item or not item["is_active"]:
                     return False, "unavailable", None
 
-                is_keys = item["stock_mode"] == "keys"
-                is_multi = item["stock_mode"] in ("keys", "subhelp_auto", "manual_order")
-                if not is_multi:
+                is_keys = item["stock_mode"] == "keys" or bool(item["is_paid"])
+                if not is_keys:
                     qty = 1
 
                 u = await conn.fetchrow(
@@ -727,6 +706,9 @@ class Database:
 
                 claimed_keys: list[str] = []
                 stock_ids: list[int] = []
+                delivery_status = "delivered"
+                missing_count = 0
+
                 if is_keys:
                     stock_rows = await conn.fetch(
                         """
@@ -739,21 +721,23 @@ class Database:
                         item_id,
                         qty,
                     )
-                    if len(stock_rows) < qty:
-                        return False, f"out_of_stock:{len(stock_rows)}", None
                     claimed_keys = [r["payload"] for r in stock_rows]
                     stock_ids = [r["id"] for r in stock_rows]
+                    if len(stock_rows) < qty:
+                        delivery_status = "waiting_codes"
+                        missing_count = qty - len(stock_rows)
 
                 order_code = generate_order_code()
-                delivered_str = "\n".join(claimed_keys)
+                delivered_out = claimed_keys if delivery_status == "delivered" else []
+                delivered_str = "\n".join(delivered_out)
                 order_id = await conn.fetchval(
                     """
                     INSERT INTO orders (
                         order_code, order_type, user_id, item_id, quantity,
-                        payment_method, amount, currency, status,
+                        payment_method, amount, currency, status, delivery_status,
                         delivered_payload, receipt_note
                     )
-                    VALUES ($1, 'item', $2, $3, $4, 'balance', $5, 'USD_CENTS', 'paid', $6, 'Paid from balance')
+                    VALUES ($1, 'item', $2, $3, $4, 'balance', $5, 'USD_CENTS', 'paid', $6, $7, 'Paid from balance')
                     RETURNING id
                     """,
                     order_code,
@@ -761,6 +745,7 @@ class Database:
                     item_id,
                     qty,
                     cost_cents,
+                    delivery_status,
                     delivered_str,
                 )
                 if stock_ids:
@@ -799,7 +784,10 @@ class Database:
                     {
                         "order_id": int(order_id),
                         "order_code": order_code,
-                        "keys": claimed_keys,
+                        "keys": delivered_out,
+                        "delivery_status": delivery_status,
+                        "reserved_count": len(stock_ids),
+                        "missing_count": missing_count,
                     },
                 )
 
@@ -1436,6 +1424,9 @@ class Database:
 
                 order = dict(order_row)
                 claimed_keys: list[str] = []
+                delivery_status = "delivered"
+                reserved_count = 0
+                missing_count = 0
 
                 if order["order_type"] == "topup":
                     await conn.execute(
@@ -1445,11 +1436,14 @@ class Database:
                     )
                 elif order["item_id"] is not None:
                     item_row = await conn.fetchrow(
-                        "SELECT stock_mode FROM items WHERE id = $1",
+                        "SELECT stock_mode, is_paid FROM items WHERE id = $1",
                         order["item_id"],
                     )
                     qty = max(1, int(order.get("quantity") or 1))
-                    if item_row and item_row["stock_mode"] == "keys":
+                    is_keys = bool(item_row) and (
+                        item_row["stock_mode"] == "keys" or bool(item_row["is_paid"])
+                    )
+                    if is_keys:
                         stock_rows = await conn.fetch(
                             """
                             SELECT id, payload FROM item_stock
@@ -1462,6 +1456,7 @@ class Database:
                             qty,
                         )
                         claimed_keys = [r["payload"] for r in stock_rows]
+                        reserved_count = len(stock_rows)
                         if stock_rows:
                             await conn.execute(
                                 """
@@ -1473,6 +1468,9 @@ class Database:
                                 order["user_id"],
                                 order_id,
                             )
+                        if reserved_count < qty:
+                            delivery_status = "waiting_codes"
+                            missing_count = qty - reserved_count
 
                     await conn.execute(
                         """
@@ -1490,24 +1488,30 @@ class Database:
                         qty,
                     )
 
-                delivered_str = "\n".join(claimed_keys)
+                delivered_out = claimed_keys if delivery_status == "delivered" else []
+                delivered_str = "\n".join(delivered_out)
                 await conn.execute(
                     """
                     UPDATE orders
                     SET status = 'paid',
-                        external_invoice_id = $2,
-                        delivered_payload = $3,
+                        delivery_status = $2,
+                        external_invoice_id = $3,
+                        delivered_payload = $4,
                         updated_at = NOW()
                     WHERE id = $1
                     """,
                     order_id,
+                    delivery_status,
                     tx_id,
                     delivered_str,
                 )
                 order["status"] = "paid"
+                order["delivery_status"] = delivery_status
                 order["external_invoice_id"] = tx_id
                 order["delivered_payload"] = delivered_str
-                return order, claimed_keys
+                order["reserved_count"] = reserved_count
+                order["missing_count"] = missing_count
+                return order, delivered_out
 
     async def attach_receipt_to_order(
         self,
@@ -1600,6 +1604,9 @@ class Database:
 
                 order = dict(order_row)
                 claimed_keys: list[str] = []
+                delivery_status = "delivered"
+                reserved_count = 0
+                missing_count = 0
 
                 if order["order_type"] == "topup":
                     await conn.execute(
@@ -1609,11 +1616,14 @@ class Database:
                     )
                 elif order["item_id"] is not None:
                     item_row = await conn.fetchrow(
-                        "SELECT stock_mode FROM items WHERE id = $1",
+                        "SELECT stock_mode, is_paid FROM items WHERE id = $1",
                         order["item_id"],
                     )
                     qty = max(1, int(order.get("quantity") or 1))
-                    if item_row and item_row["stock_mode"] == "keys":
+                    is_keys = bool(item_row) and (
+                        item_row["stock_mode"] == "keys" or bool(item_row["is_paid"])
+                    )
+                    if is_keys:
                         stock_rows = await conn.fetch(
                             """
                             SELECT id, payload FROM item_stock
@@ -1626,6 +1636,7 @@ class Database:
                             qty,
                         )
                         claimed_keys = [r["payload"] for r in stock_rows]
+                        reserved_count = len(stock_rows)
                         if stock_rows:
                             await conn.execute(
                                 """
@@ -1637,6 +1648,9 @@ class Database:
                                 order["user_id"],
                                 order_id,
                             )
+                        if reserved_count < qty:
+                            delivery_status = "waiting_codes"
+                            missing_count = qty - reserved_count
 
                     await conn.execute(
                         """
@@ -1654,20 +1668,29 @@ class Database:
                         qty,
                     )
 
-                delivered_str = "\n".join(claimed_keys)
+                delivered_out = claimed_keys if delivery_status == "delivered" else []
+                delivered_str = "\n".join(delivered_out)
                 await conn.execute(
                     """
                     UPDATE orders
-                    SET status = 'paid', reviewed_by = $2, delivered_payload = $3, updated_at = NOW()
+                    SET status = 'paid',
+                        delivery_status = $2,
+                        reviewed_by = $3,
+                        delivered_payload = $4,
+                        updated_at = NOW()
                     WHERE id = $1
                     """,
                     order_id,
+                    delivery_status,
                     reviewer_id,
                     delivered_str,
                 )
                 order["status"] = "paid"
+                order["delivery_status"] = delivery_status
                 order["delivered_payload"] = delivered_str
-                return order, claimed_keys
+                order["reserved_count"] = reserved_count
+                order["missing_count"] = missing_count
+                return order, delivered_out
 
     async def resolve_order(
         self, order_id: int, new_status: str, admin_id: int
@@ -1688,334 +1711,30 @@ class Database:
         )
         return (dict(row), []) if row else (None, [])
 
-    # --- Автоактивации SubHelp API (activation_jobs) ---
+    # --- Очередь заказов, ожидающих пополнения кодов (waiting_codes) ---
 
-    async def claim_next_stock_key(
-        self, item_id: int, user_id: int, order_id: int | None
-    ) -> str | None:
-        """Атомарно забирает 1 неиспользованный CDK-код со склада для автоактивации."""
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                row = await conn.fetchrow(
-                    """
-                    SELECT id, payload FROM item_stock
-                    WHERE item_id = $1 AND is_sold = FALSE
-                    ORDER BY id ASC
-                    LIMIT 1
-                    FOR UPDATE SKIP LOCKED
-                    """,
-                    item_id,
-                )
-                if not row:
-                    return None
-                await conn.execute(
-                    """
-                    UPDATE item_stock
-                    SET is_sold = TRUE, sold_to_user_id = $2, order_id = $3, sold_at = NOW()
-                    WHERE id = $1
-                    """,
-                    row["id"],
-                    user_id,
-                    order_id,
-                )
-                return str(row["payload"]).strip()
-
-    async def return_stock_key(self, item_id: int, payload: str) -> None:
-        """Возвращает неиспользованный CDK-код обратно на склад."""
-        clean = (payload or "").strip()
-        if not clean or not item_id:
-            return
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                existing = await conn.fetchval(
-                    """
-                    SELECT id FROM item_stock
-                    WHERE item_id = $1 AND payload = $2
-                    ORDER BY id DESC
-                    LIMIT 1
-                    """,
-                    item_id,
-                    clean,
-                )
-                if existing is not None:
-                    await conn.execute(
-                        """
-                        UPDATE item_stock
-                        SET is_sold = FALSE, sold_to_user_id = NULL, order_id = NULL, sold_at = NULL
-                        WHERE id = $1
-                        """,
-                        existing,
-                    )
-                else:
-                    await conn.execute(
-                        "INSERT INTO item_stock (item_id, payload) VALUES ($1, $2)",
-                        item_id,
-                        clean,
-                    )
-
-    async def create_activation_job(
-        self,
-        *,
-        order_id: int,
-        user_id: int,
-        item_id: int,
-        product: str,
-        account_email: str,
-        encrypted_creds: str,
-        refund_cents: int,
-        cdk_code: str = "",
-        status: str = "queued",
-    ) -> dict[str, Any]:
-        """Создаёт задачу автоактивации с заранее сохранённым Idempotency-Key."""
-        pool = self._require_pool()
-        idem_key = f"subhelp-{uuid.uuid4()}"
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                row = await conn.fetchrow(
-                    """
-                    INSERT INTO activation_jobs (
-                        job_code, order_id, user_id, item_id, product,
-                        account_email, encrypted_creds, cdk_code,
-                        idempotency_key, status, refund_cents
-                    )
-                    VALUES ('', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-                    RETURNING *
-                    """,
-                    order_id,
-                    user_id,
-                    item_id,
-                    product.strip().lower() or "gemini",
-                    account_email.strip(),
-                    encrypted_creds,
-                    cdk_code.strip(),
-                    idem_key,
-                    status,
-                    max(0, int(refund_cents)),
-                )
-                job_id = int(row["id"])
-                job_code = f"ORD-{1000 + job_id}"
-                updated = await conn.fetchrow(
-                    """
-                    UPDATE activation_jobs
-                    SET job_code = $2
-                    WHERE id = $1
-                    RETURNING *
-                    """,
-                    job_id,
-                    job_code,
-                )
-                return dict(updated)
-
-    async def set_job_status_message(
-        self, job_id: int, chat_id: int, message_id: int
-    ) -> None:
-        pool = self._require_pool()
-        await pool.execute(
-            """
-            UPDATE activation_jobs
-            SET status_chat_id = $2, status_message_id = $3, updated_at = NOW()
-            WHERE id = $1
-            """,
-            job_id,
-            chat_id,
-            message_id,
-        )
-
-    async def attach_cdk_to_job(
-        self, job_id: int, cdk_code: str, provider: str = "subhelp"
-    ) -> dict[str, Any] | None:
-        """Привязывает CDK и провайдера к ожидающей задаче (queued -> submitting)."""
-        pool = self._require_pool()
-        clean_provider = (provider or "subhelp").strip().lower() or "subhelp"
-        row = await pool.fetchrow(
-            """
-            UPDATE activation_jobs
-            SET cdk_code = $2, provider = $3, status = 'submitting', updated_at = NOW()
-            WHERE id = $1 AND status = 'queued'
-            RETURNING *
-            """,
-            job_id,
-            cdk_code.strip(),
-            clean_provider,
-        )
-        return dict(row) if row else None
-
-    async def update_activation_job(
-        self,
-        job_id: int,
-        *,
-        status: str | None = None,
-        provider: str | None = None,
-        subhelp_activation_id: str | None = None,
-        reason_code: str | None = None,
-        reason_message: str | None = None,
-        retryable: bool | None = None,
-        next_poll_delay_sec: int | None = None,
-        wipe_creds: bool = False,
-        cdk_code: str | None = None,
-        rotate_idempotency_key: bool = False,
-    ) -> dict[str, Any] | None:
-        sets: list[str] = ["updated_at = NOW()"]
-        params: list[Any] = [job_id]
-        idx = 2
-
-        if status is not None:
-            sets.append(f"status = ${idx}")
-            params.append(status)
-            idx += 1
-        if provider is not None:
-            sets.append(f"provider = ${idx}")
-            params.append(provider.strip().lower() or "subhelp")
-            idx += 1
-        if subhelp_activation_id is not None:
-            sets.append(f"subhelp_activation_id = ${idx}")
-            params.append(subhelp_activation_id)
-            idx += 1
-        if reason_code is not None:
-            sets.append(f"reason_code = ${idx}")
-            params.append(reason_code)
-            idx += 1
-        if reason_message is not None:
-            sets.append(f"reason_message = ${idx}")
-            params.append(reason_message)
-            idx += 1
-        if retryable is not None:
-            sets.append(f"retryable = ${idx}")
-            params.append(bool(retryable))
-            idx += 1
-        if next_poll_delay_sec is not None:
-            delay = max(12, int(next_poll_delay_sec))
-            sets.append(f"next_poll_at = NOW() + make_interval(secs => ${idx})")
-            params.append(delay)
-            idx += 1
-        if wipe_creds:
-            sets.append("encrypted_creds = ''")
-        if cdk_code is not None:
-            sets.append(f"cdk_code = ${idx}")
-            params.append(cdk_code.strip())
-            idx += 1
-        if rotate_idempotency_key:
-            sets.append(f"idempotency_key = ${idx}")
-            params.append(f"subhelp-{uuid.uuid4()}")
-            idx += 1
-
-        pool = self._require_pool()
-        row = await pool.fetchrow(
-            f"UPDATE activation_jobs SET {', '.join(sets)} WHERE id = $1 RETURNING *",
-            *params,
-        )
-        return dict(row) if row else None
-
-    async def get_activation_job(self, job_id: int) -> dict[str, Any] | None:
-        pool = self._require_pool()
-        row = await pool.fetchrow(
-            """
-            SELECT j.*, COALESCE(i.title, 'Автоактивация') AS item_title,
-                   u.username, u.full_name
-            FROM activation_jobs j
-            LEFT JOIN items i ON i.id = j.item_id
-            LEFT JOIN users u ON u.user_id = j.user_id
-            WHERE j.id = $1
-            """,
-            job_id,
-        )
-        return dict(row) if row else None
-
-    async def get_activation_jobs_by_order(self, order_id: int) -> list[dict[str, Any]]:
-        pool = self._require_pool()
-        rows = await pool.fetch(
-            """
-            SELECT j.*, COALESCE(i.title, 'Автоактивация') AS item_title
-            FROM activation_jobs j
-            LEFT JOIN items i ON i.id = j.item_id
-            WHERE j.order_id = $1
-            ORDER BY j.id ASC
-            """,
-            order_id,
-        )
-        return [dict(r) for r in rows]
-
-    async def get_user_activation_jobs(
-        self, user_id: int, limit: int = 15
-    ) -> list[dict[str, Any]]:
-        pool = self._require_pool()
-        rows = await pool.fetch(
-            """
-            SELECT j.*, COALESCE(i.title, 'Автоактивация') AS item_title
-            FROM activation_jobs j
-            LEFT JOIN items i ON i.id = j.item_id
-            WHERE j.user_id = $1
-            ORDER BY j.created_at DESC
-            LIMIT $2
-            """,
-            user_id,
-            limit,
-        )
-        return [dict(r) for r in rows]
-
-    async def get_user_orders_needing_creds(self, user_id: int) -> list[dict[str, Any]]:
-        """Оплаченные заказы на subhelp_auto, для которых пользователь ещё не ввёл все аккаунты."""
-        pool = self._require_pool()
-        rows = await pool.fetch(
-            """
-            SELECT o.*, i.title AS item_title, i.subhelp_product, i.price_usd_cents AS item_price_usd_cents,
-                   COUNT(j.id)::int AS submitted_count
-            FROM orders o
-            JOIN items i ON i.id = o.item_id
-            LEFT JOIN activation_jobs j
-              ON j.order_id = o.id
-             AND (j.status NOT IN ('failed', 'action_required') OR j.refunded = TRUE)
-            WHERE o.user_id = $1
-              AND o.status = 'paid'
-              AND o.order_type = 'item'
-              AND i.stock_mode = 'subhelp_auto'
-            GROUP BY o.id, i.title, i.subhelp_product, i.price_usd_cents
-            HAVING COUNT(j.id) < o.quantity
-            ORDER BY o.created_at DESC
-            """,
-            user_id,
-        )
-        return [dict(r) for r in rows]
-
-    async def get_pending_activation_jobs_to_poll(
-        self, limit: int = 20
-    ) -> list[dict[str, Any]]:
-        """Возвращает задачи в статусе processing/review, готовые к очередному опросу SubHelp API."""
-        pool = self._require_pool()
-        rows = await pool.fetch(
-            """
-            SELECT j.*, COALESCE(i.title, 'Автоактивация') AS item_title,
-                   u.username, u.full_name
-            FROM activation_jobs j
-            LEFT JOIN items i ON i.id = j.item_id
-            LEFT JOIN users u ON u.user_id = j.user_id
-            WHERE j.status IN ('processing', 'review')
-              AND j.subhelp_activation_id != ''
-              AND j.next_poll_at <= NOW()
-            ORDER BY j.next_poll_at ASC
-            LIMIT $1
-            """,
-            limit,
-        )
-        return [dict(r) for r in rows]
-
-    async def get_queued_activation_jobs(
+    async def get_waiting_code_orders(
         self, item_id: int | None = None, limit: int = 30
     ) -> list[dict[str, Any]]:
-        """Возвращает задачи в очереди без CDK (для админки или автоподхвата при пополнении склада)."""
+        """Оплаченные заказы, которым не хватило кодов на складе (FIFO)."""
         pool = self._require_pool()
         if item_id is not None:
             rows = await pool.fetch(
                 """
-                SELECT j.*, COALESCE(i.title, 'Автоактивация') AS item_title,
-                       u.username, u.full_name
-                FROM activation_jobs j
-                LEFT JOIN items i ON i.id = j.item_id
-                LEFT JOIN users u ON u.user_id = j.user_id
-                WHERE j.status = 'queued' AND j.item_id = $1
-                ORDER BY j.created_at ASC
+                SELECT o.*,
+                       COALESCE(i.title, 'Товар') AS item_title,
+                       COALESCE(i.price_usd_cents, 0) AS item_price_usd_cents,
+                       COALESCE(u.username, '') AS username,
+                       COALESCE(u.full_name, '') AS full_name,
+                       (SELECT COUNT(*)::int FROM item_stock s WHERE s.order_id = o.id AND s.is_sold = TRUE) AS reserved_count
+                FROM orders o
+                LEFT JOIN items i ON i.id = o.item_id
+                LEFT JOIN users u ON u.user_id = o.user_id
+                WHERE o.status = 'paid'
+                  AND o.order_type = 'item'
+                  AND o.delivery_status = 'waiting_codes'
+                  AND o.item_id = $1
+                ORDER BY o.created_at ASC, o.id ASC
                 LIMIT $2
                 """,
                 item_id,
@@ -2024,211 +1743,213 @@ class Database:
         else:
             rows = await pool.fetch(
                 """
-                SELECT j.*, COALESCE(i.title, 'Автоактивация') AS item_title,
-                       u.username, u.full_name
-                FROM activation_jobs j
-                LEFT JOIN items i ON i.id = j.item_id
-                LEFT JOIN users u ON u.user_id = j.user_id
-                WHERE j.status = 'queued'
-                ORDER BY j.created_at ASC
+                SELECT o.*,
+                       COALESCE(i.title, 'Товар') AS item_title,
+                       COALESCE(i.price_usd_cents, 0) AS item_price_usd_cents,
+                       COALESCE(u.username, '') AS username,
+                       COALESCE(u.full_name, '') AS full_name,
+                       (SELECT COUNT(*)::int FROM item_stock s WHERE s.order_id = o.id AND s.is_sold = TRUE) AS reserved_count
+                FROM orders o
+                LEFT JOIN items i ON i.id = o.item_id
+                LEFT JOIN users u ON u.user_id = o.user_id
+                WHERE o.status = 'paid'
+                  AND o.order_type = 'item'
+                  AND o.delivery_status = 'waiting_codes'
+                ORDER BY o.created_at ASC, o.id ASC
                 LIMIT $1
                 """,
                 limit,
             )
-        return [dict(r) for r in rows]
+        result: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            qty = max(1, int(d.get("quantity") or 1))
+            res = int(d.get("reserved_count") or 0)
+            d["missing_count"] = max(0, qty - res)
+            result.append(d)
+        return result
 
-    async def count_queued_activation_jobs(self) -> int:
+    async def count_waiting_code_orders(self, item_id: int | None = None) -> int:
         pool = self._require_pool()
-        val = await pool.fetchval(
-            "SELECT COUNT(*) FROM activation_jobs WHERE status = 'queued'"
-        )
+        if item_id is not None:
+            val = await pool.fetchval(
+                """
+                SELECT COUNT(*)
+                FROM orders
+                WHERE status = 'paid'
+                  AND order_type = 'item'
+                  AND delivery_status = 'waiting_codes'
+                  AND item_id = $1
+                """,
+                item_id,
+            )
+        else:
+            val = await pool.fetchval(
+                """
+                SELECT COUNT(*)
+                FROM orders
+                WHERE status = 'paid'
+                  AND order_type = 'item'
+                  AND delivery_status = 'waiting_codes'
+                """
+            )
         return int(val or 0)
 
-    async def mark_activation_job_failed(
-        self,
-        job_id: int,
-        *,
-        status: str = "failed",
-        reason_code: str | None = None,
-        reason_message: str | None = None,
-    ) -> dict[str, Any] | None:
-        """
-        Атомарно переводит задачу в failed/action_required и затирает секреты БЕЗ возврата средств.
-        Позволяет пользователю исправить данные и повторно отправить аккаунт по тому же заказу.
-        """
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                row = await conn.fetchrow(
-                    """
-                    SELECT * FROM activation_jobs
-                    WHERE id = $1
-                    FOR UPDATE
-                    """,
-                    job_id,
-                )
-                if not row:
-                    return None
-                if row["status"] in ("failed", "action_required", "completed") or row["refunded"]:
-                    return None
-
-                updated = await conn.fetchrow(
-                    """
-                    UPDATE activation_jobs
-                    SET status = $2,
-                        reason_code = COALESCE($3, reason_code),
-                        reason_message = COALESCE($4, reason_message),
-                        encrypted_creds = '',
-                        updated_at = NOW()
-                    WHERE id = $1
-                    RETURNING *
-                    """,
-                    job_id,
-                    status,
-                    reason_code,
-                    reason_message,
-                )
-                return dict(updated) if updated else None
-
-    async def refund_failed_activation_job(
-        self,
-        job_id: int,
-        *,
-        status: str = "failed",
-        reason_code: str | None = None,
-        reason_message: str | None = None,
-    ) -> dict[str, Any] | None:
-        """
-        Атомарно переводит задачу в failed/action_required, затирает секреты и ровно один раз
-        возвращает refund_cents на внутренний баланс пользователя.
-        """
-        pool = self._require_pool()
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                row = await conn.fetchrow(
-                    """
-                    SELECT * FROM activation_jobs
-                    WHERE id = $1
-                    FOR UPDATE
-                    """,
-                    job_id,
-                )
-                if not row:
-                    return None
-                if row["refunded"]:
-                    return None
-
-                refund_cents = max(0, int(row["refund_cents"] or 0))
-                if refund_cents > 0:
-                    await conn.execute(
-                        "UPDATE users SET balance_cents = balance_cents + $2 WHERE user_id = $1",
-                        int(row["user_id"]),
-                        refund_cents,
-                    )
-
-                updated = await conn.fetchrow(
-                    """
-                    UPDATE activation_jobs
-                    SET status = $2,
-                        reason_code = COALESCE($3, reason_code),
-                        reason_message = COALESCE($4, reason_message),
-                        refunded = TRUE,
-                        encrypted_creds = '',
-                        updated_at = NOW()
-                    WHERE id = $1
-                    RETURNING *
-                    """,
-                    job_id,
-                    status,
-                    reason_code,
-                    reason_message,
-                )
-                return dict(updated) if updated else None
-
-    # --- Ручная выдача под заказ (stock_mode = 'manual_order') ---
-
-    async def get_manual_fulfill_orders(self, limit: int = 30) -> list[dict[str, Any]]:
-        """Оплаченные заказы на товары в режиме manual_order, ещё не выданные администратором."""
+    async def get_user_waiting_code_orders(self, user_id: int) -> list[dict[str, Any]]:
+        """Оплаченные заказы пользователя, ожидающие пополнения кодов."""
         pool = self._require_pool()
         rows = await pool.fetch(
             """
-            SELECT o.*, i.title AS item_title, i.stock_mode,
-                   i.price_usd_cents AS item_price_usd_cents,
-                   u.username, u.full_name
+            SELECT o.*,
+                   COALESCE(i.title, 'Товар') AS item_title,
+                   (SELECT COUNT(*)::int FROM item_stock s WHERE s.order_id = o.id AND s.is_sold = TRUE) AS reserved_count
             FROM orders o
-            JOIN items i ON i.id = o.item_id
-            JOIN users u ON u.user_id = o.user_id
-            WHERE o.status = 'paid'
-              AND o.order_type = 'item'
-              AND i.stock_mode = 'manual_order'
-              AND o.delivered_payload = ''
-            ORDER BY o.created_at ASC
-            LIMIT $1
-            """,
-            limit,
-        )
-        return [dict(r) for r in rows]
-
-    async def count_manual_fulfill_orders(self) -> int:
-        pool = self._require_pool()
-        val = await pool.fetchval(
-            """
-            SELECT COUNT(*)
-            FROM orders o
-            JOIN items i ON i.id = o.item_id
-            WHERE o.status = 'paid'
-              AND o.order_type = 'item'
-              AND i.stock_mode = 'manual_order'
-              AND o.delivered_payload = ''
-            """
-        )
-        return int(val or 0)
-
-    async def get_user_pending_manual_orders(self, user_id: int) -> list[dict[str, Any]]:
-        """Оплаченные заказы пользователя в режиме manual_order, ожидающие выдачи админом."""
-        pool = self._require_pool()
-        rows = await pool.fetch(
-            """
-            SELECT o.*, i.title AS item_title
-            FROM orders o
-            JOIN items i ON i.id = o.item_id
+            LEFT JOIN items i ON i.id = o.item_id
             WHERE o.user_id = $1
               AND o.status = 'paid'
               AND o.order_type = 'item'
-              AND i.stock_mode = 'manual_order'
-              AND o.delivered_payload = ''
+              AND o.delivery_status = 'waiting_codes'
             ORDER BY o.created_at DESC
             """,
             user_id,
         )
-        return [dict(r) for r in rows]
+        result: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            qty = max(1, int(d.get("quantity") or 1))
+            res = int(d.get("reserved_count") or 0)
+            d["missing_count"] = max(0, qty - res)
+            result.append(d)
+        return result
 
-    async def fulfill_manual_order(
-        self, order_id: int, payload: str, admin_id: int
-    ) -> dict[str, Any] | None:
-        """Сохраняет выданные админом данные (аккаунт/код/ссылку) в заказ (ровно 1 раз)."""
-        clean = (payload or "").strip()
-        if not clean:
-            return None
+    async def get_order_reserved_stock_count(self, order_id: int) -> int:
         pool = self._require_pool()
-        row = await pool.fetchrow(
-            """
-            UPDATE orders
-            SET delivered_payload = $2,
-                reviewed_by = $3,
-                updated_at = NOW()
-            WHERE id = $1
-              AND status = 'paid'
-              AND delivered_payload = ''
-            RETURNING *
-            """,
+        val = await pool.fetchval(
+            "SELECT COUNT(*) FROM item_stock WHERE order_id = $1 AND is_sold = TRUE",
             order_id,
-            clean,
-            admin_id,
         )
-        return dict(row) if row else None
+        return int(val or 0)
 
-    async def refund_manual_order(
+    async def fulfill_waiting_orders_for_item(self, item_id: int) -> dict[str, Any]:
+        """
+        Атомарно распределяет появившиеся на складе коды по ожидающим заказам товара (FIFO).
+        Полностью укомплектованные заказы переводит в delivery_status='delivered'.
+        Возвращает {"fulfilled": [{"order": ..., "keys": [...]}], "still_waiting": [...], "stock_left": int}.
+        """
+        pool = self._require_pool()
+        fulfilled: list[dict[str, Any]] = []
+        still_waiting: list[dict[str, Any]] = []
+
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                waiting_rows = await conn.fetch(
+                    """
+                    SELECT o.*,
+                           COALESCE(i.title, 'Товар') AS item_title,
+                           COALESCE(u.username, '') AS username,
+                           COALESCE(u.full_name, '') AS full_name
+                    FROM orders o
+                    LEFT JOIN items i ON i.id = o.item_id
+                    LEFT JOIN users u ON u.user_id = o.user_id
+                    WHERE o.item_id = $1
+                      AND o.status = 'paid'
+                      AND o.order_type = 'item'
+                      AND o.delivery_status = 'waiting_codes'
+                    ORDER BY o.created_at ASC, o.id ASC
+                    FOR UPDATE OF o
+                    """,
+                    item_id,
+                )
+
+                for row in waiting_rows:
+                    order = dict(row)
+                    oid = int(order["id"])
+                    uid = int(order["user_id"])
+                    qty = max(1, int(order.get("quantity") or 1))
+
+                    reserved_cnt = int(
+                        await conn.fetchval(
+                            "SELECT COUNT(*) FROM item_stock WHERE order_id = $1 AND is_sold = TRUE",
+                            oid,
+                        )
+                        or 0
+                    )
+                    need = max(0, qty - reserved_cnt)
+
+                    if need > 0:
+                        stock_rows = await conn.fetch(
+                            """
+                            SELECT id, payload FROM item_stock
+                            WHERE item_id = $1 AND is_sold = FALSE
+                            ORDER BY id ASC
+                            LIMIT $2
+                            FOR UPDATE SKIP LOCKED
+                            """,
+                            item_id,
+                            need,
+                        )
+                        if stock_rows:
+                            await conn.execute(
+                                """
+                                UPDATE item_stock
+                                SET is_sold = TRUE, sold_to_user_id = $2, order_id = $3, sold_at = NOW()
+                                WHERE id = ANY($1::int[])
+                                """,
+                                [r["id"] for r in stock_rows],
+                                uid,
+                                oid,
+                            )
+                            reserved_cnt += len(stock_rows)
+
+                    if reserved_cnt >= qty:
+                        all_rows = await conn.fetch(
+                            "SELECT payload FROM item_stock WHERE order_id = $1 AND is_sold = TRUE ORDER BY id ASC",
+                            oid,
+                        )
+                        all_keys = [
+                            str(r["payload"]).strip()
+                            for r in all_rows
+                            if str(r["payload"]).strip()
+                        ]
+                        delivered_str = "\n".join(all_keys)
+                        await conn.execute(
+                            """
+                            UPDATE orders
+                            SET delivery_status = 'delivered',
+                                delivered_payload = $2,
+                                updated_at = NOW()
+                            WHERE id = $1
+                            """,
+                            oid,
+                            delivered_str,
+                        )
+                        order["delivery_status"] = "delivered"
+                        order["delivered_payload"] = delivered_str
+                        fulfilled.append({"order": order, "keys": all_keys})
+                    else:
+                        still_waiting.append(
+                            {
+                                "order_id": oid,
+                                "order_code": str(order.get("order_code") or oid),
+                                "missing": qty - reserved_cnt,
+                            }
+                        )
+
+                stock_left = int(
+                    await conn.fetchval(
+                        "SELECT COUNT(*) FROM item_stock WHERE item_id = $1 AND is_sold = FALSE",
+                        item_id,
+                    )
+                    or 0
+                )
+
+        return {
+            "fulfilled": fulfilled,
+            "still_waiting": still_waiting,
+            "stock_left": stock_left,
+        }
+
+    async def refund_waiting_order(
         self,
         order_id: int,
         admin_id: int,
@@ -2236,20 +1957,32 @@ class Database:
         refund_usd_cents: int = 0,
         refund_bonus_stars: int = 0,
     ) -> dict[str, Any] | None:
-        """Атомарно отменяет невыданный manual_order и возвращает средства на баланс или бонусы."""
+        """
+        Атомарно отменяет ожидающий заказ, освобождает частично зарезервированные коды
+        обратно на склад и возвращает средства на баланс или бонусы.
+        """
         pool = self._require_pool()
         async with pool.acquire() as conn:
             async with conn.transaction():
                 row = await conn.fetchrow(
                     """
                     SELECT * FROM orders
-                    WHERE id = $1 AND status = 'paid' AND delivered_payload = ''
+                    WHERE id = $1 AND status = 'paid' AND delivery_status = 'waiting_codes'
                     FOR UPDATE
                     """,
                     order_id,
                 )
                 if not row:
                     return None
+
+                await conn.execute(
+                    """
+                    UPDATE item_stock
+                    SET is_sold = FALSE, sold_to_user_id = NULL, order_id = NULL, sold_at = NULL
+                    WHERE order_id = $1 AND is_sold = TRUE
+                    """,
+                    order_id,
+                )
 
                 uid = int(row["user_id"])
                 if refund_bonus_stars > 0:
@@ -2277,6 +2010,7 @@ class Database:
                     """
                     UPDATE orders
                     SET status = 'refunded',
+                        delivery_status = 'cancelled',
                         reviewed_by = $2,
                         updated_at = NOW()
                     WHERE id = $1

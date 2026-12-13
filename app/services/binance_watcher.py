@@ -9,7 +9,7 @@ from aiogram import Bot
 from app.config import Config
 from app.database import Database
 from app.emojis import ce, fmt_usd
-from app.services.delivery import deliver_item_content, notify_admins_manual_order
+from app.services.delivery import deliver_item_content, notify_admins_missing_codes
 from app.services.payment_gateways import (
     BinanceClient,
     BinanceGeoBlockError,
@@ -41,6 +41,9 @@ async def _deliver_completed_binance_order(
             await bot.delete_message(chat_id=int(inv_chat), message_id=int(inv_msg))
         except Exception:
             pass
+
+    delivery_status = str(order.get("delivery_status") or "delivered")
+    missing_count = int(order.get("missing_count") or 0)
 
     if order.get("order_type") == "topup":
         item = None
@@ -80,6 +83,7 @@ async def _deliver_completed_binance_order(
                     use_ce=use_ce,
                     order_id=int(order["id"]),
                     quantity=int(order.get("quantity") or 1),
+                    delivery_status=delivery_status,
                 )
             except Exception as exc:
                 logger.warning("Ошибка выдачи Binance-заказа #%s: %s", order["id"], exc)
@@ -91,14 +95,16 @@ async def _deliver_completed_binance_order(
     fname_raw = (u.get("full_name") or str(user_id)) if u else str(user_id)
     fname = html.escape(fname_raw)
     usdt_str = format_milli_usdt(int(order.get("expected_amount_milli") or 0))
-    if item and item.get("stock_mode") == "manual_order":
-        await notify_admins_manual_order(
+    if item and delivery_status == "waiting_codes":
+        await notify_admins_missing_codes(
             bot,
             config.admin_ids,
+            item_id=int(item["id"]),
             order_id=int(order["id"]),
             order_code=order.get("order_code") or str(order["id"]),
             item_title=item["title"],
             quantity=int(order.get("quantity") or 1),
+            missing_count=missing_count,
             payment_label=f"Binance ({order['payment_method'].upper()})",
             amount_str=f"{usdt_str} USDT",
             buyer_id=user_id,

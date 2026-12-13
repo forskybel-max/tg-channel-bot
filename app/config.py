@@ -10,6 +10,7 @@ DEFAULT_WELCOME_TEXT = "<b>o/ Добро пожаловать в НейроАд�
 
 PRIVACY_POLICY_URL = "https://telegra.ph/Politika-konfidencialnosti-12-13-50"
 TERMS_OF_SERVICE_URL = "https://telegra.ph/Polzovatelskoe-soglashenie-12-13-26"
+ACTIVATION_SITE_URL = "https://neurostore.work.gd/"
 SUPPORT_USERNAME = "@neuroadminhelp"
 SUPPORT_URL = "https://t.me/neuroadminhelp"
 DEFAULT_MAX_TX_RUB = 10000

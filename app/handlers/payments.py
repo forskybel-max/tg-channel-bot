@@ -1,7 +1,6 @@
 import html
 import logging
 import re
-from datetime import datetime, timezone
 
 from aiogram import Bot, F, Router
 from aiogram.enums import ButtonStyle
@@ -30,7 +29,7 @@ from app.services.binance_watcher import (
     BINANCE_METHODS,
     check_and_finalize_binance_orders,
 )
-from app.services.delivery import deliver_item_content, notify_admins_manual_order
+from app.services.delivery import deliver_item_content, notify_admins_missing_codes
 from app.services.payment_gateways import (
     CryptoBotClient,
     calculate_order_pricing,
@@ -41,13 +40,6 @@ from app.services.payment_gateways import (
     max_qty_within_rub_limit,
     rub_for_usd_cents,
 )
-from app.services.subhelp_client import encrypt_creds, parse_gemini_accounts
-from app.services.subhelp_watcher import (
-    notify_admins_queued_job,
-    poll_single_activation_job,
-    send_or_update_job_card,
-    submit_job_to_subhelp,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +48,6 @@ class PaymentStates(StatesGroup):
     waiting_custom_qty = State()
     waiting_receipt = State()
     waiting_topup_amount = State()
-    waiting_activation_creds = State()
 
 
 def _strip_html(raw: str) -> str:
@@ -137,17 +128,10 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             return
 
         qty = max(1, int(quantity))
-        if item.get("stock_mode") == "keys":
-            stock = int(item.get("stock_count") or 0)
-            if stock <= 0:
-                if isinstance(event, CallbackQuery):
-                    await event.answer("Товар закончился на складе!", show_alert=True)
-                return
-            if qty > stock:
-                qty = stock
-        elif item.get("stock_mode") in ("subhelp_auto", "manual_order"):
-            if qty > 20:
-                qty = 20
+        if item.get("stock_mode") == "keys" or item.get("is_paid"):
+            hard_cap = max(20, int(item.get("stock_count") or 0))
+            if qty > hard_cap:
+                qty = hard_cap
         else:
             qty = 1
 
@@ -235,12 +219,7 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             return
         settings = await db.get_all_settings()
         max_tx_rub = get_max_tx_rub(settings)
-        is_auto = item.get("stock_mode") == "subhelp_auto"
-        is_manual_order = item.get("stock_mode") == "manual_order"
-        hard_cap = 20 if (is_auto or is_manual_order) else int(item.get("stock_count") or 0)
-        if hard_cap < 1:
-            await call.answer("Товар закончился на складе!", show_alert=True)
-            return
+        hard_cap = max(20, int(item.get("stock_count") or 0))
         max_qty = max_qty_within_rub_limit(item, settings, hard_cap=hard_cap)
         if max_qty < 1:
             await call.answer(
@@ -251,9 +230,8 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         await call.answer()
         await state.set_state(PaymentStates.waiting_custom_qty)
         await state.update_data(qty_item_id=item_id, qty_max=max_qty)
-        unit_label = "аккаунтов" if is_auto else "шт."
         hint_line = (
-            f"Максимум за 1 заказ: <b>{max_qty} {unit_label}</b> "
+            f"Максимум за 1 заказ: <b>{max_qty} шт.</b> "
             f"(с учётом лимита <b>{format_rub(max_tx_rub)}</b> на 1 операцию).\n"
             f"Введите число от 1 до {max_qty}:"
         )
@@ -309,14 +287,8 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             await call.answer("Материал недоступен", show_alert=True)
             return
 
-        if item.get("stock_mode") == "keys":
-            stock = int(item.get("stock_count") or 0)
-            if stock < qty:
-                await call.answer(f"На складе осталось только {stock} шт.!", show_alert=True)
-                return
-        elif item.get("stock_mode") not in ("subhelp_auto", "manual_order") and await db.has_access(
-            call.from_user.id, item_id
-        ):
+        is_code_item = item.get("stock_mode") == "keys" or bool(item.get("is_paid"))
+        if not is_code_item and await db.has_access(call.from_user.id, item_id):
             await call.answer("У вас уже открыт доступ!", show_alert=True)
             await deliver_item_content(bot, call.message.chat.id, item)
             return
@@ -383,11 +355,6 @@ def setup_payments_router(config: Config, db: Database) -> Router:
                         ok=False, error_message="Этот товар сейчас снят с продажи."
                     )
                     return
-                if item.get("stock_mode") == "keys" and int(item.get("stock_count") or 0) < qty:
-                    await query.answer(
-                        ok=False, error_message="Недостаточно товара на складе."
-                    )
-                    return
         await query.answer(ok=True)
 
     @router.message(F.successful_payment)
@@ -448,7 +415,9 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             quantity=qty,
             receipt_note=sp.telegram_payment_charge_id,
         )
-        _, keys = await db.complete_order_atomically(order_id)
+        completed, keys = await db.complete_order_atomically(order_id)
+        delivery_status = str((completed or {}).get("delivery_status") or "delivered")
+        missing_count = int((completed or {}).get("missing_count") or 0)
         buyer_bonus = await notify_purchase_bonuses(bot, db, user.id)
 
         if item:
@@ -463,16 +432,19 @@ def setup_payments_router(config: Config, db: Database) -> Router:
                 use_ce=use_ce,
                 order_id=order_id,
                 quantity=qty,
+                delivery_status=delivery_status,
             )
 
-        if item and item.get("stock_mode") == "manual_order":
-            await notify_admins_manual_order(
+        if item and delivery_status == "waiting_codes":
+            await notify_admins_missing_codes(
                 bot,
                 config.admin_ids,
+                item_id=item_id,
                 order_id=order_id,
                 order_code=order_code,
                 item_title=item["title"],
                 quantity=qty,
+                missing_count=missing_count,
                 payment_label="Telegram Stars",
                 amount_str=f"⭐️ {sp.total_amount} XTR",
                 buyer_id=user.id,
@@ -510,10 +482,6 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         item = await db.get_item(item_id)
         if not item or not item.get("is_active"):
             await call.answer("Товар недоступен", show_alert=True)
-            return
-
-        if item.get("stock_mode") == "keys" and int(item.get("stock_count") or 0) < qty:
-            await call.answer("Недостаточно товара на складе!", show_alert=True)
             return
 
         settings = await db.get_all_settings()
@@ -689,6 +657,8 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             return
 
         item = await db.get_item(int(completed["item_id"])) if completed.get("item_id") else None
+        delivery_status = str(completed.get("delivery_status") or "delivered")
+        missing_count = int(completed.get("missing_count") or 0)
         buyer_bonus = await notify_purchase_bonuses(bot, db, call.from_user.id)
         if item:
             await deliver_item_content(
@@ -702,17 +672,20 @@ def setup_payments_router(config: Config, db: Database) -> Router:
                 use_ce=use_ce,
                 order_id=int(completed["id"]),
                 quantity=int(completed.get("quantity") or 1),
+                delivery_status=delivery_status,
             )
 
         user = call.from_user
-        if item and item.get("stock_mode") == "manual_order":
-            await notify_admins_manual_order(
+        if item and delivery_status == "waiting_codes":
+            await notify_admins_missing_codes(
                 bot,
                 config.admin_ids,
+                item_id=int(item["id"]),
                 order_id=int(completed["id"]),
                 order_code=completed["order_code"],
                 item_title=order["item_title"],
                 quantity=int(completed.get("quantity") or 1),
+                missing_count=missing_count,
                 payment_label="CryptoBot",
                 amount_str=fmt_usd(int(completed["amount"])),
                 buyer_id=user.id,
@@ -775,10 +748,6 @@ def setup_payments_router(config: Config, db: Database) -> Router:
                     show_alert=True,
                 )
                 return
-            if status.startswith("out_of_stock:"):
-                left = status.split(":")[1]
-                await call.answer(f"На складе осталось только {left} шт.!", show_alert=True)
-                return
             await call.answer("Не удалось оплатить с баланса", show_alert=True)
             return
 
@@ -788,6 +757,8 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         except Exception:
             pass
 
+        delivery_status = str(info.get("delivery_status") or "delivered")
+        missing_count = int(info.get("missing_count") or 0)
         buyer_bonus = await notify_purchase_bonuses(bot, db, call.from_user.id)
         await deliver_item_content(
             bot,
@@ -800,17 +771,20 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             use_ce=use_ce,
             order_id=int(info["order_id"]),
             quantity=qty,
+            delivery_status=delivery_status,
         )
 
         user = call.from_user
-        if item.get("stock_mode") == "manual_order":
-            await notify_admins_manual_order(
+        if delivery_status == "waiting_codes":
+            await notify_admins_missing_codes(
                 bot,
                 config.admin_ids,
+                item_id=item_id,
                 order_id=int(info["order_id"]),
                 order_code=info["order_code"],
                 item_title=item["title"],
                 quantity=qty,
+                missing_count=missing_count,
                 payment_label="Внутренний баланс",
                 amount_str=fmt_usd(cost_cents),
                 buyer_id=user.id,
@@ -867,10 +841,6 @@ def setup_payments_router(config: Config, db: Database) -> Router:
                     show_alert=True,
                 )
                 return
-            if status.startswith("out_of_stock:"):
-                left = status.split(":")[1]
-                await call.answer(f"На складе осталось только {left} шт.!", show_alert=True)
-                return
             await call.answer("Этот товар нельзя обменять за бонусы", show_alert=True)
             return
 
@@ -880,6 +850,8 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         except Exception:
             pass
 
+        delivery_status = str(info.get("delivery_status") or "delivered")
+        missing_count = int(info.get("missing_count") or 0)
         await deliver_item_content(
             bot,
             call.message.chat.id,
@@ -891,18 +863,21 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             use_ce=use_ce,
             order_id=int(info["order_id"]),
             quantity=qty,
+            delivery_status=delivery_status,
         )
 
         user = call.from_user
         b_word = plural_ru(info["total_cost"], ("бонус", "бонуса", "бонусов"))
-        if item.get("stock_mode") == "manual_order":
-            await notify_admins_manual_order(
+        if delivery_status == "waiting_codes":
+            await notify_admins_missing_codes(
                 bot,
                 config.admin_ids,
+                item_id=item_id,
                 order_id=int(info["order_id"]),
                 order_code=info["order_code"],
                 item_title=item["title"],
                 quantity=qty,
+                missing_count=missing_count,
                 payment_label="Обмен бонусов",
                 amount_str=f"{info['total_cost']} {b_word}",
                 buyer_id=user.id,
@@ -1039,10 +1014,6 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         item = await db.get_item(item_id)
         if not item or not item.get("is_active"):
             await call.answer("Товар недоступен", show_alert=True)
-            return
-
-        if item.get("stock_mode") == "keys" and int(item.get("stock_count") or 0) < qty:
-            await call.answer("Недостаточно товара на складе!", show_alert=True)
             return
 
         settings = await db.get_all_settings()
@@ -1498,204 +1469,5 @@ def setup_payments_router(config: Config, db: Database) -> Router:
                     use_ce=use_ce,
                 ),
             )
-
-    # ==========================================
-    # 7. АВТОАКТИВАЦИЯ SUBHELP API (ВВОД ДАННЫХ, СТАТУС, ОБНОВЛЕНИЕ)
-    # ==========================================
-
-    @router.callback_query(F.data.startswith("act:enter:"))
-    async def cb_act_enter(call: CallbackQuery, state: FSMContext) -> None:
-        raw_id = (call.data or "").split(":")[-1]
-        if not raw_id.isdigit():
-            await call.answer()
-            return
-        order_id = int(raw_id)
-        order = await db.get_order(order_id)
-        if not order or int(order["user_id"]) != call.from_user.id or order["status"] != "paid":
-            await call.answer("Заказ не найден или ещё не оплачен", show_alert=True)
-            return
-
-        item = await db.get_item(int(order["item_id"])) if order.get("item_id") else None
-        if not item or item.get("stock_mode") != "subhelp_auto":
-            await call.answer("Для этого заказа автоактивация не требуется", show_alert=True)
-            return
-
-        existing_jobs = await db.get_activation_jobs_by_order(order_id)
-        used_jobs = [
-            j for j in existing_jobs
-            if j.get("status") not in ("failed", "action_required") or j.get("refunded")
-        ]
-        qty = max(1, int(order.get("quantity") or 1))
-        remaining = qty - len(used_jobs)
-        if remaining <= 0:
-            await call.answer("Все аккаунты по этому заказу уже отправлены в работу!", show_alert=True)
-            return
-
-        await call.answer()
-        await state.set_state(PaymentStates.waiting_activation_creds)
-        await state.update_data(
-            act_order_id=order_id,
-            act_item_id=int(item["id"]),
-            act_remaining=remaining,
-        )
-
-        lines_hint = (
-            "Отправьте данные <b>1 аккаунта</b> одной строкой:"
-            if remaining == 1
-            else f"Отправьте ровно <b>{remaining} аккаунтов</b> (по 1 на каждой строке):"
-        )
-        text = (
-            f"🔑 <b>Ввод данных для активации</b> · <code>#{html.escape(order.get('order_code') or str(order_id))}</code>\n"
-            f"Товар: <b>{html.escape(item['title'])}</b>\n\n"
-            f"{lines_hint}\n"
-            f"<code>email@gmail.com|password|2FA_SECRET</code>\n\n"
-            f"<blockquote>"
-            f"• <b>2FA_SECRET</b> — длинный ключ настройки Google Authenticator (16–128 символов Base32), "
-            f"<b>не</b> 6-значный одноразовый код!\n"
-            f"• Также поддерживаются 2 разных 8-значных резервных кода: "
-            f"<code>email|password|12345678|87654321</code>\n"
-            f"• Ваше сообщение с паролем будет <b>сразу удалено из чата</b> после получения.\n"
-            f"• При ошибке активации <b>оплата сохраняется</b> — можно исправить данные и повторить ввод."
-            f"</blockquote>\n\n"
-            f'📖 <a href="https://telegra.ph/Instrukciya-Google-AI-Pro-NeuroAdmin-12-11-2">Подробная инструкция (как получить ключ 2FA)</a>'
-        )
-        await render_screen(call, text, build_cancel_kb("nav:my_items"))
-
-    @router.message(PaymentStates.waiting_activation_creds)
-    async def process_activation_creds(
-        message: Message, state: FSMContext, bot: Bot
-    ) -> None:
-        raw_text = (message.text or "").strip()
-        # Немедленно удаляем сообщение с паролем и 2FA из истории чата!
-        try:
-            await message.delete()
-        except Exception:
-            pass
-
-        data = await state.get_data()
-        order_id = int(data.get("act_order_id") or 0)
-        item_id = int(data.get("act_item_id") or 0)
-        if not order_id or not item_id or not message.from_user:
-            await state.clear()
-            return
-
-        order = await db.get_order(order_id)
-        item = await db.get_item(item_id)
-        if not order or not item or int(order["user_id"]) != message.from_user.id or order["status"] != "paid":
-            await state.clear()
-            await message.answer("❌ Заказ недоступен.", reply_markup=build_cancel_kb("nav:home"))
-            return
-
-        existing_jobs = await db.get_activation_jobs_by_order(order_id)
-        used_jobs = [
-            j for j in existing_jobs
-            if j.get("status") not in ("failed", "action_required") or j.get("refunded")
-        ]
-        qty = max(1, int(order.get("quantity") or 1))
-        remaining = qty - len(used_jobs)
-        if remaining <= 0:
-            await state.clear()
-            await message.answer("Все аккаунты по этому заказу уже приняты в работу.")
-            return
-
-        accounts, err_text = parse_gemini_accounts(raw_text, expected_qty=remaining)
-        if err_text:
-            await message.answer(
-                f"{err_text}\n\n<i>Ваше предыдущее сообщение удалено для безопасности. Попробуйте ещё раз:</i>",
-                parse_mode="HTML",
-                reply_markup=build_cancel_kb("nav:my_items"),
-                disable_web_page_preview=True,
-            )
-            return
-
-        await state.clear()
-
-        # Определяем сумму возврата за 1 аккаунт (в USD центах)
-        if order.get("currency") == "USD_CENTS" and int(order.get("amount") or 0) > 0:
-            unit_refund_cents = max(1, int(order["amount"]) // qty)
-        else:
-            unit_refund_cents = max(0, int(item.get("price_usd_cents") or 500))
-
-        product = (item.get("subhelp_product") or "gemini").strip().lower()
-        uid = message.from_user.id
-        uname = message.from_user.username or ""
-
-        for acc in accounts:
-            enc = encrypt_creds(acc, config.bot_token)
-            cdk = await db.claim_next_stock_key(item_id, uid, order_id)
-            initial_status = "submitting" if cdk else "queued"
-            job = await db.create_activation_job(
-                order_id=order_id,
-                user_id=uid,
-                item_id=item_id,
-                product=product,
-                account_email=acc["email"],
-                encrypted_creds=enc,
-                refund_cents=unit_refund_cents,
-                cdk_code=cdk or "",
-                status=initial_status,
-            )
-            job["item_title"] = item["title"]
-            job["username"] = uname
-
-            # Отправляем живую карточку Скрина 4
-            await send_or_update_job_card(bot, db, job, force_new_message=False)
-
-            if cdk:
-                await submit_job_to_subhelp(bot, db, config, int(job["id"]))
-            else:
-                await notify_admins_queued_job(bot, config, job)
-
-    @router.callback_query(F.data.startswith("act:view:"))
-    async def cb_act_view(call: CallbackQuery, bot: Bot) -> None:
-        raw_id = (call.data or "").split(":")[-1]
-        if not raw_id.isdigit():
-            await call.answer()
-            return
-        job = await db.get_activation_job(int(raw_id))
-        if not job or (
-            int(job["user_id"]) != call.from_user.id
-            and call.from_user.id not in config.admin_ids
-        ):
-            await call.answer("Заявка не найдена", show_alert=True)
-            return
-        await call.answer()
-        settings = await db.get_all_settings()
-        use_ce = settings.get("use_custom_emoji", "1") == "1"
-        guide_url = settings.get("subhelp_profile_guide_url", "https://pay.google.com").strip()
-        from app.services.subhelp_watcher import render_activation_card
-
-        text, kb = render_activation_card(job, profile_guide_url=guide_url, use_ce=use_ce)
-        sent = await render_screen(call, text, kb)
-        if sent and int(job["user_id"]) == call.from_user.id:
-            await db.set_job_status_message(int(job["id"]), sent.chat.id, sent.message_id)
-
-    @router.callback_query(F.data.startswith("act:refresh:"))
-    async def cb_act_refresh(call: CallbackQuery, bot: Bot) -> None:
-        raw_id = (call.data or "").split(":")[-1]
-        if not raw_id.isdigit():
-            await call.answer()
-            return
-        job = await db.get_activation_job(int(raw_id))
-        if not job or (
-            int(job["user_id"]) != call.from_user.id
-            and call.from_user.id not in config.admin_ids
-        ):
-            await call.answer("Заявка не найдена", show_alert=True)
-            return
-
-        status = str(job.get("status") or "")
-        if status in ("processing", "review") and job.get("subhelp_activation_id"):
-            # Соблюдаем ограничение SubHelp API (>= 12 сек между опросами одного ID)
-            upd = job.get("updated_at")
-            now = datetime.now(timezone.utc)
-            dt = upd if (upd and upd.tzinfo) else (upd.replace(tzinfo=timezone.utc) if upd else None)
-            if dt and (now - dt).total_seconds() >= 12:
-                await call.answer("Проверяю статус в реальном времени...")
-                await poll_single_activation_job(bot, db, config, job)
-                return
-
-        await call.answer("Статус обновлён")
-        await send_or_update_job_card(bot, db, job, force_new_message=False)
 
     return router

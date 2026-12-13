@@ -41,8 +41,7 @@ CREATE TABLE IF NOT EXISTS items (
     file_id TEXT NOT NULL DEFAULT '',
     file_type TEXT NOT NULL DEFAULT '',
     copy_snippet TEXT NOT NULL DEFAULT '',
-    stock_mode TEXT NOT NULL DEFAULT 'unlimited', -- 'unlimited' | 'keys' | 'subhelp_auto'
-    subhelp_product TEXT NOT NULL DEFAULT '',     -- 'gemini' | 'chatgpt' | 'claude' | 'perplexity' | 'duolingo'
+    stock_mode TEXT NOT NULL DEFAULT 'unlimited', -- 'unlimited' (гайды) | 'keys' (коды)
     is_paid BOOLEAN NOT NULL DEFAULT FALSE,
     price_usd_cents INTEGER NOT NULL DEFAULT 0,
     price_rub INTEGER NOT NULL DEFAULT 0,
@@ -77,7 +76,8 @@ CREATE TABLE IF NOT EXISTS orders (
     expires_at TIMESTAMPTZ,
     invoice_chat_id BIGINT,
     invoice_message_id BIGINT,
-    status TEXT NOT NULL DEFAULT 'pending',  -- 'pending' | 'paid' | 'rejected' | 'cancelled' | 'expired'
+    status TEXT NOT NULL DEFAULT 'pending',  -- 'pending' | 'paid' | 'rejected' | 'cancelled' | 'expired' | 'refunded'
+    delivery_status TEXT NOT NULL DEFAULT 'delivered', -- 'delivered' | 'waiting_codes' | 'cancelled'
     external_invoice_id TEXT NOT NULL DEFAULT '',
     delivered_payload TEXT NOT NULL DEFAULT '',
     receipt_file_id TEXT NOT NULL DEFAULT '',
@@ -115,31 +115,6 @@ CREATE TABLE IF NOT EXISTS bonus_transactions (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TABLE IF NOT EXISTS activation_jobs (
-    id SERIAL PRIMARY KEY,
-    job_code TEXT NOT NULL DEFAULT '',
-    order_id INTEGER REFERENCES orders(id) ON DELETE CASCADE,
-    user_id BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
-    item_id INTEGER REFERENCES items(id) ON DELETE SET NULL,
-    product TEXT NOT NULL DEFAULT 'gemini',
-    account_email TEXT NOT NULL DEFAULT '',
-    encrypted_creds TEXT NOT NULL DEFAULT '',
-    cdk_code TEXT NOT NULL DEFAULT '',
-    idempotency_key TEXT NOT NULL UNIQUE,
-    subhelp_activation_id TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'queued',
-    reason_code TEXT NOT NULL DEFAULT '',
-    reason_message TEXT NOT NULL DEFAULT '',
-    retryable BOOLEAN NOT NULL DEFAULT FALSE,
-    refund_cents INTEGER NOT NULL DEFAULT 0,
-    refunded BOOLEAN NOT NULL DEFAULT FALSE,
-    status_chat_id BIGINT,
-    status_message_id BIGINT,
-    next_poll_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
 CREATE INDEX IF NOT EXISTS idx_users_referred_by ON users(referred_by);
 CREATE INDEX IF NOT EXISTS idx_items_category_id ON items(category_id);
 CREATE INDEX IF NOT EXISTS idx_items_paid_active ON items(is_paid, is_active, sort_order);
@@ -151,10 +126,8 @@ CREATE INDEX IF NOT EXISTS idx_orders_user_id ON orders(user_id);
 CREATE INDEX IF NOT EXISTS idx_orders_item_id ON orders(item_id);
 CREATE INDEX IF NOT EXISTS idx_orders_code ON orders(order_code);
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_orders_waiting_codes ON orders(item_id, created_at ASC, id ASC) WHERE status = 'paid' AND delivery_status = 'waiting_codes';
 CREATE INDEX IF NOT EXISTS idx_bonus_tx_user_id ON bonus_transactions(user_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_activation_jobs_poll ON activation_jobs(status, next_poll_at);
-CREATE INDEX IF NOT EXISTS idx_activation_jobs_order ON activation_jobs(order_id);
-CREATE INDEX IF NOT EXISTS idx_activation_jobs_user ON activation_jobs(user_id, created_at DESC);
 
 ALTER TABLE bot_settings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE users ENABLE ROW LEVEL SECURITY;
@@ -165,6 +138,5 @@ ALTER TABLE user_items ENABLE ROW LEVEL SECURITY;
 ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
 ALTER TABLE used_payment_txs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE bonus_transactions ENABLE ROW LEVEL SECURITY;
-ALTER TABLE activation_jobs ENABLE ROW LEVEL SECURITY;
 
-REVOKE ALL ON TABLE bot_settings, users, categories, items, item_stock, user_items, orders, used_payment_txs, bonus_transactions, activation_jobs FROM anon, authenticated;
+REVOKE ALL ON TABLE bot_settings, users, categories, items, item_stock, user_items, orders, used_payment_txs, bonus_transactions FROM anon, authenticated;
