@@ -18,7 +18,7 @@ from aiogram.types import (
     TelegramObject,
 )
 
-from app.config import ACTIVATION_SITE_URL, Config, SUPPORT_URL, SUPPORT_USERNAME
+from app.config import ACTIVATION_GUIDE_URL, ACTIVATION_SITE_URL, Config, SUPPORT_URL, SUPPORT_USERNAME
 from app.database import Database
 from app.emojis import ce, fmt_usd, item_icon_html, plural_ru, strip_custom_emoji_from_markup
 from app.keyboards import (
@@ -423,15 +423,17 @@ def format_item_card_text(
             parts.append("\n".join(d_lines))
 
         if is_keys:
+            footer_links = (
+                f'🌐 Активация: <a href="{ACTIVATION_SITE_URL}">neurostore.work.gd</a>\n'
+                f'📖 Гайд по активации: <a href="{ACTIVATION_GUIDE_URL}">инструкция (2FA)</a>'
+            )
             if stock_cnt > 0:
                 parts.append(
                     f"📦 <b>В наличии: {stock_cnt} шт.</b> · выдача сразу после оплаты\n"
-                    f'🌐 Активация: <a href="{ACTIVATION_SITE_URL}">neurostore.work.gd</a>'
+                    + footer_links
                 )
             else:
-                parts.append(
-                    f'🌐 Активация: <a href="{ACTIVATION_SITE_URL}">neurostore.work.gd</a>'
-                )
+                parts.append(footer_links)
 
     return "\n\n".join(parts)
 

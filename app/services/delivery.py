@@ -7,7 +7,7 @@ from aiogram.enums import ButtonStyle
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup
 
-from app.config import ACTIVATION_SITE_URL, SUPPORT_URL
+from app.config import ACTIVATION_GUIDE_URL, ACTIVATION_SITE_URL, SUPPORT_URL
 from app.emojis import ce, ce_id, plural_ru, strip_custom_emoji_from_markup
 
 logger = logging.getLogger(__name__)
@@ -55,6 +55,15 @@ def build_delivery_keyboard(
                     text="🌐 Активировать на сайте",
                     url=ACTIVATION_SITE_URL,
                     style=ButtonStyle.SUCCESS,
+                )
+            ]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="📖 Гайд по активации",
+                    url=ACTIVATION_GUIDE_URL,
+                    style=ButtonStyle.PRIMARY,
                 )
             ]
         )
@@ -185,7 +194,15 @@ async def deliver_item_content(
             lines.append(
                 f"{ce('star', use_ce)} <b>Списано с бонусного баланса: {bonus_spent} {b_word}.</b>"
             )
-        rows_w: list[list[InlineKeyboardButton]] = []
+        rows_w: list[list[InlineKeyboardButton]] = [
+            [
+                InlineKeyboardButton(
+                    text="📖 Гайд по активации",
+                    url=ACTIVATION_GUIDE_URL,
+                    style=ButtonStyle.PRIMARY,
+                )
+            ]
+        ]
         if (item.get("instruction_text") or "").strip():
             rows_w.append(
                 [
