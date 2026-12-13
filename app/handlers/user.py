@@ -430,7 +430,6 @@ def format_item_card_text(
                 )
             else:
                 parts.append(
-                    "⏳ <b>Под пополнение</b> · заказ не отменяется, код придёт после загрузки\n"
                     f'🌐 Активация: <a href="{ACTIVATION_SITE_URL}">neurostore.work.gd</a>'
                 )
 
