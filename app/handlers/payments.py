@@ -128,7 +128,7 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             return
 
         qty = max(1, int(quantity))
-        if item.get("stock_mode") == "keys" or item.get("is_paid"):
+        if item.get("stock_mode") in ("keys", "accounts") or item.get("is_paid"):
             hard_cap = max(20, int(item.get("stock_count") or 0))
             if qty > hard_cap:
                 qty = hard_cap
@@ -289,7 +289,7 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             await call.answer("Материал недоступен", show_alert=True)
             return
 
-        is_code_item = item.get("stock_mode") == "keys" or bool(item.get("is_paid"))
+        is_code_item = item.get("stock_mode") in ("keys", "accounts") or bool(item.get("is_paid"))
         if not is_code_item and await db.has_access(call.from_user.id, item_id):
             await call.answer("У вас уже открыт доступ!", show_alert=True)
             await deliver_item_content(bot, call.message.chat.id, item)
@@ -452,6 +452,7 @@ def setup_payments_router(config: Config, db: Database) -> Router:
                 buyer_id=user.id,
                 buyer_name=user.full_name,
                 buyer_username=user.username or "",
+                stock_mode=str(item.get("stock_mode") or "keys"),
             )
         else:
             uname = f"@{user.username}" if user.username else "без @username"
@@ -693,6 +694,7 @@ def setup_payments_router(config: Config, db: Database) -> Router:
                 buyer_id=user.id,
                 buyer_name=user.full_name,
                 buyer_username=user.username or "",
+                stock_mode=str(item.get("stock_mode") or "keys"),
             )
         else:
             uname = f"@{user.username}" if user.username else "без @username"
@@ -792,6 +794,7 @@ def setup_payments_router(config: Config, db: Database) -> Router:
                 buyer_id=user.id,
                 buyer_name=user.full_name,
                 buyer_username=user.username or "",
+                stock_mode=str(item.get("stock_mode") or "keys"),
             )
         else:
             uname = f"@{user.username}" if user.username else "без @username"
@@ -885,6 +888,7 @@ def setup_payments_router(config: Config, db: Database) -> Router:
                 buyer_id=user.id,
                 buyer_name=user.full_name,
                 buyer_username=user.username or "",
+                stock_mode=str(item.get("stock_mode") or "keys"),
             )
         else:
             uname = f"@{user.username}" if user.username else "без @username"

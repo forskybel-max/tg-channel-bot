@@ -110,6 +110,7 @@ async def _deliver_completed_binance_order(
             buyer_id=user_id,
             buyer_name=fname_raw,
             buyer_username=raw_uname,
+            stock_mode=str(item.get("stock_mode") or "keys"),
         )
         return
 

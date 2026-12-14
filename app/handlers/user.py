@@ -18,7 +18,14 @@ from aiogram.types import (
     TelegramObject,
 )
 
-from app.config import ACTIVATION_GUIDE_URL, ACTIVATION_SITE_URL, Config, SUPPORT_URL, SUPPORT_USERNAME
+from app.config import (
+    ACTIVATION_GUIDE_URL,
+    ACTIVATION_SITE_URL,
+    Config,
+    SUPPORT_URL,
+    SUPPORT_USERNAME,
+    TWOFA_SITE_URL,
+)
 from app.database import Database
 from app.emojis import ce, fmt_usd, item_icon_html, plural_ru, strip_custom_emoji_from_markup
 from app.keyboards import (
@@ -360,7 +367,8 @@ def format_item_card_text(
     title = html.escape(item.get("title", "Материал"))
     desc = (item.get("description") or "").strip()
     instr = (item.get("instruction_text") or "").strip()
-    is_keys = item.get("stock_mode") == "keys" or bool(item.get("is_paid"))
+    is_keys = item.get("stock_mode") in ("keys", "accounts") or bool(item.get("is_paid"))
+    is_account = item.get("stock_mode") == "accounts"
     stock_cnt = int(item.get("stock_count") or 0)
 
     parts = [f"{icon} <b>{title}</b>"]
@@ -423,10 +431,15 @@ def format_item_card_text(
             parts.append("\n".join(d_lines))
 
         if is_keys:
-            footer_links = (
-                f'🌐 Активация: <a href="{ACTIVATION_SITE_URL}">neurostore.work.gd</a>\n'
-                f'📖 Гайд по активации: <a href="{ACTIVATION_GUIDE_URL}">инструкция (2FA)</a>'
-            )
+            if is_account:
+                footer_links = (
+                    f'🔐 Вход по 2FA: <a href="{TWOFA_SITE_URL}">2fa.fun</a>'
+                )
+            else:
+                footer_links = (
+                    f'🌐 Активация: <a href="{ACTIVATION_SITE_URL}">neurostore.work.gd</a>\n'
+                    f'📖 Гайд по активации: <a href="{ACTIVATION_GUIDE_URL}">инструкция (2FA)</a>'
+                )
             if stock_cnt > 0:
                 parts.append(
                     f"📦 <b>В наличии: {stock_cnt} шт.</b> · выдача сразу после оплаты\n"
@@ -999,7 +1012,7 @@ def setup_user_router(config: Config, db: Database) -> Router:
         items = await db.get_user_items(uid)
         orders = await db.get_user_paid_orders(uid, limit=15)
         waiting_orders = await db.get_user_waiting_code_orders(uid)
-        free_items = [it for it in items if not it.get("is_paid") and it.get("stock_mode") != "keys"]
+        free_items = [it for it in items if not it.get("is_paid") and it.get("stock_mode") not in ("keys", "accounts")]
         has_any = (
             bool(free_items)
             or bool(waiting_orders)

@@ -12,6 +12,7 @@ PRIVACY_POLICY_URL = "https://telegra.ph/Politika-konfidencialnosti-12-13-50"
 TERMS_OF_SERVICE_URL = "https://telegra.ph/Polzovatelskoe-soglashenie-12-13-26"
 ACTIVATION_SITE_URL = "https://neurostore.work.gd/"
 ACTIVATION_GUIDE_URL = "https://telegra.ph/Instrukciya-Google-AI-Pro-NeuroAdmin-12-11-2"
+TWOFA_SITE_URL = "https://2fa.fun/"
 SUPPORT_USERNAME = "@neuroadminhelp"
 SUPPORT_URL = "https://t.me/neuroadminhelp"
 DEFAULT_MAX_TX_RUB = 10000

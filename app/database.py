@@ -160,7 +160,7 @@ class Database:
 
                 UPDATE items
                 SET stock_mode = 'keys'
-                WHERE is_paid = TRUE AND stock_mode != 'keys';
+                WHERE is_paid = TRUE AND stock_mode NOT IN ('keys', 'accounts');
 
                 UPDATE items
                 SET stock_mode = 'keys'
@@ -557,7 +557,7 @@ class Database:
                 if not item or not item["is_active"]:
                     return False, "unavailable", None
 
-                is_keys = item["stock_mode"] == "keys" or bool(item["is_paid"])
+                is_keys = item["stock_mode"] in ("keys", "accounts") or bool(item["is_paid"])
                 if not is_keys:
                     already = await conn.fetchval(
                         "SELECT 1 FROM user_items WHERE user_id = $1 AND item_id = $2",
@@ -692,7 +692,7 @@ class Database:
                 if not item or not item["is_active"]:
                     return False, "unavailable", None
 
-                is_keys = item["stock_mode"] == "keys" or bool(item["is_paid"])
+                is_keys = item["stock_mode"] in ("keys", "accounts") or bool(item["is_paid"])
                 if not is_keys:
                     qty = 1
 
@@ -1524,7 +1524,7 @@ class Database:
                     )
                     qty = max(1, int(order.get("quantity") or 1))
                     is_keys = bool(item_row) and (
-                        item_row["stock_mode"] == "keys" or bool(item_row["is_paid"])
+                        item_row["stock_mode"] in ("keys", "accounts") or bool(item_row["is_paid"])
                     )
                     if is_keys:
                         stock_rows = await conn.fetch(
@@ -1704,7 +1704,7 @@ class Database:
                     )
                     qty = max(1, int(order.get("quantity") or 1))
                     is_keys = bool(item_row) and (
-                        item_row["stock_mode"] == "keys" or bool(item_row["is_paid"])
+                        item_row["stock_mode"] in ("keys", "accounts") or bool(item_row["is_paid"])
                     )
                     if is_keys:
                         stock_rows = await conn.fetch(
@@ -1806,6 +1806,7 @@ class Database:
                 """
                 SELECT o.*,
                        COALESCE(i.title, 'Товар') AS item_title,
+                       COALESCE(i.stock_mode, 'keys') AS stock_mode,
                        COALESCE(i.price_usd_cents, 0) AS item_price_usd_cents,
                        COALESCE(u.username, '') AS username,
                        COALESCE(u.full_name, '') AS full_name,
@@ -1828,6 +1829,7 @@ class Database:
                 """
                 SELECT o.*,
                        COALESCE(i.title, 'Товар') AS item_title,
+                       COALESCE(i.stock_mode, 'keys') AS stock_mode,
                        COALESCE(i.price_usd_cents, 0) AS item_price_usd_cents,
                        COALESCE(u.username, '') AS username,
                        COALESCE(u.full_name, '') AS full_name,
@@ -1885,6 +1887,7 @@ class Database:
             """
             SELECT o.*,
                    COALESCE(i.title, 'Товар') AS item_title,
+                   COALESCE(i.stock_mode, 'keys') AS stock_mode,
                    (SELECT COUNT(*)::int FROM item_stock s WHERE s.order_id = o.id AND s.is_sold = TRUE) AS reserved_count
             FROM orders o
             LEFT JOIN items i ON i.id = o.item_id

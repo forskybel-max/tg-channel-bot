@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS items (
     file_id TEXT NOT NULL DEFAULT '',
     file_type TEXT NOT NULL DEFAULT '',
     copy_snippet TEXT NOT NULL DEFAULT '',
-    stock_mode TEXT NOT NULL DEFAULT 'unlimited', -- 'unlimited' (гайды) | 'keys' (коды)
+    stock_mode TEXT NOT NULL DEFAULT 'unlimited', -- 'unlimited' (гайды) | 'keys' (коды) | 'accounts' (готовые аккаунты)
     is_paid BOOLEAN NOT NULL DEFAULT FALSE,
     price_usd_cents INTEGER NOT NULL DEFAULT 0,
     price_rub INTEGER NOT NULL DEFAULT 0,

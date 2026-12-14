@@ -126,7 +126,7 @@ def _build_restock_message(
     use_ce = settings.get("use_custom_emoji", "1") == "1"
     stock_now = int(item.get("stock_count") or 0)
     price_str = format_price_badge(item, settings)
-    avail_str = str(stock_now) if item.get("stock_mode") == "keys" else "∞"
+    avail_str = str(stock_now) if item.get("stock_mode") in ("keys", "accounts") else "∞"
 
     return (
         f"{ce('megaphone', use_ce)} <b>Пополнение товара</b>\n\n"
@@ -161,7 +161,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             f"⭐️ Бонусов на балансах: <b>{stats['total_bonus_circulation']} ⭐️</b>\n"
             f"📘 Гайдов: <b>{stats['free_items']}</b> | 🛒 Товаров: <b>{stats['paid_items']}</b>\n"
             f"💰 Оплаченных заказов: <b>{stats['paid_orders']}</b>\n"
-            f"⏳ Ожидают коды: <b>{waiting_codes}</b>\n"
+            f"⏳ Ожидают выдачу: <b>{waiting_codes}</b>\n"
             f"🧾 Чеков на проверке: <b>{stats['pending_orders']}</b>"
         )
         await render_screen(
@@ -190,7 +190,11 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         )
         status_str = "🟢 Опубликован" if item.get("is_active") else "🔴 Скрыт"
         cat_str = html.escape(item.get("category_title") or "Без папки")
-        if item.get("is_paid") or item.get("stock_mode") == "keys":
+        if item.get("stock_mode") == "accounts":
+            waiting_cnt = await db.count_waiting_code_orders(item_id)
+            wait_note = f" | ⏳ ждут: {waiting_cnt} зак." if waiting_cnt > 0 else ""
+            stock_str = f"👤 Готовые аккаунты ({item.get('stock_count', 0)} шт. в наличии{wait_note})"
+        elif item.get("is_paid") or item.get("stock_mode") == "keys":
             waiting_cnt = await db.count_waiting_code_orders(item_id)
             wait_note = f" | ⏳ ждут: {waiting_cnt} зак." if waiting_cnt > 0 else ""
             stock_str = f"📦 Выдача кодов ({item.get('stock_count', 0)} шт. в наличии{wait_note})"
@@ -518,11 +522,12 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         for it in items[:40]:
             ic = "🛒" if it["is_paid"] else "📘"
             st = "🟢" if it["is_active"] else "🔴"
-            stock_tag = (
-                f" [📦{it['stock_count']}]"
-                if (it.get("is_paid") or it.get("stock_mode") == "keys")
-                else ""
-            )
+            if it.get("stock_mode") == "accounts":
+                stock_tag = f" [👤{it['stock_count']}]"
+            elif it.get("is_paid") or it.get("stock_mode") == "keys":
+                stock_tag = f" [📦{it['stock_count']}]"
+            else:
+                stock_tag = ""
             rows.append(
                 [
                     InlineKeyboardButton(
@@ -553,6 +558,13 @@ def setup_admin_router(config: Config, db: Database) -> Router:
                 ],
                 [
                     InlineKeyboardButton(
+                        text="👤 В «Каталог» — Готовые аккаунты",
+                        callback_data="adm:new_type:accounts",
+                        style=ButtonStyle.SUCCESS,
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
                         text="📘 В «Гайды» — Бесплатный материал",
                         callback_data="adm:new_type:free",
                         style=ButtonStyle.PRIMARY,
@@ -572,14 +584,19 @@ def setup_admin_router(config: Config, db: Database) -> Router:
     @router.callback_query(F.data.startswith("adm:new_type:"))
     async def cb_new_type(call: CallbackQuery, state: FSMContext) -> None:
         kind = (call.data or "").split(":")[-1]
-        is_paid = kind == "keys"
-        stock_mode = "keys" if is_paid else "unlimited"
+        is_paid = kind in ("keys", "accounts")
+        stock_mode = kind if is_paid else "unlimited"
         await call.answer()
         await state.set_state(AdminStates.new_title)
         await state.update_data(is_paid=is_paid, stock_mode=stock_mode)
+        example = (
+            "[Аккаунт] Google AI Pro · 3 мес."
+            if stock_mode == "accounts"
+            else "Google AI Pro — 3 месяца"
+        )
         await render_screen(
             call,
-            "✏️ <b>Шаг 1 из 3 — Название</b>\n\nВведите название (например: <code>Google AI Pro — 3 месяца</code>):",
+            f"✏️ <b>Шаг 1 из 3 — Название</b>\n\nВведите название (например: <code>{example}</code>):",
             build_cancel_kb("adm:menu"),
         )
 
@@ -604,6 +621,17 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         desc = "" if raw == "-" else raw
         await state.update_data(description=desc)
         data = await state.get_data()
+
+        if data.get("stock_mode") == "accounts":
+            await state.set_state(AdminStates.new_content)
+            await message.answer(
+                "👤 <b>Шаг 3 из 3 — Загрузка готовых аккаунтов на склад (или <code>-</code>, чтобы загрузить позже)</b>\n\n"
+                "Отправьте список аккаунтов — <b>каждый аккаунт с новой строки</b> в формате "
+                "<code>Gmail:пароль:ключ_2FA</code> (или прикрепите <code>.txt</code> файл):",
+                parse_mode="HTML",
+                reply_markup=build_cancel_kb("adm:menu"),
+            )
+            return
 
         if data.get("stock_mode") == "keys":
             await state.set_state(AdminStates.new_content)
@@ -638,7 +666,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         message: Message, state: FSMContext, bot: Bot
     ) -> None:
         data = await state.get_data()
-        if data.get("stock_mode") == "keys":
+        if data.get("stock_mode") in ("keys", "accounts"):
             raw_txt = (message.text or "").strip()
             lines = [] if raw_txt == "-" else await _extract_stock_lines(message, bot)
             await state.update_data(initial_keys=lines, content_text="", file_id="", file_type="")
@@ -729,23 +757,37 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         item_id = int((call.data or "").split(":")[-1])
         item = await db.get_item(item_id)
         item_title = html.escape(item["title"]) if item else f"#{item_id}"
+        is_acc = bool(item) and item.get("stock_mode") == "accounts"
         waiting_orders = await db.get_waiting_code_orders(item_id=item_id, limit=50)
         wait_hint = ""
         if waiting_orders:
             total_miss = sum(int(o.get("missing_count") or 0) for o in waiting_orders)
+            noun_gen = "аккаунтов" if is_acc else "кодов"
+            noun_acc = "аккаунты" if is_acc else "коды"
             wait_hint = (
                 f"\n\n⏳ <b>Сейчас ждут пополнение: {len(waiting_orders)} зак. "
-                f"(нужно ещё {total_miss} кодов).</b>\n"
-                "Как только вы отправите коды, бот <b>автоматически</b> выдаст их ожидающим покупателям!"
+                f"(нужно ещё {total_miss} {noun_gen}).</b>\n"
+                f"Как только вы отправите {noun_acc}, бот <b>автоматически</b> выдаст их ожидающим покупателям!"
             )
         await call.answer()
         await state.set_state(AdminStates.add_stock_keys)
         await state.update_data(stock_item_id=item_id)
+        if is_acc:
+            prompt = (
+                f"👤 <b>Пополнение готовых аккаунтов — {item_title}</b>\n\n"
+                "Отправьте список новых аккаунтов — <b>каждый аккаунт с новой строки</b> "
+                "в формате <code>Gmail:пароль:ключ_2FA</code> "
+                f"(или прикрепите <code>.txt</code> файл):{wait_hint}"
+            )
+        else:
+            prompt = (
+                f"📦 <b>Пополнение кодов — {item_title}</b>\n\n"
+                "Отправьте список новых кодов — <b>каждый код с новой строки</b> "
+                f"(или прикрепите <code>.txt</code> файл):{wait_hint}"
+            )
         await render_screen(
             call,
-            f"📦 <b>Пополнение кодов — {item_title}</b>\n\n"
-            "Отправьте список новых кодов — <b>каждый код с новой строки</b> "
-            f"(или прикрепите <code>.txt</code> файл):{wait_hint}",
+            prompt,
             build_cancel_kb(f"adm:item:{item_id}"),
         )
 
@@ -755,9 +797,12 @@ def setup_admin_router(config: Config, db: Database) -> Router:
     ) -> None:
         data = await state.get_data()
         item_id = int(data["stock_item_id"])
+        item_pre = await db.get_item(item_id)
+        is_acc = bool(item_pre) and item_pre.get("stock_mode") == "accounts"
         lines = await _extract_stock_lines(message, bot)
         if not lines:
-            await message.answer("Не найдено ни одной строки. Отправьте коды текстом или .txt файлом.")
+            noun = "аккаунты" if is_acc else "коды"
+            await message.answer(f"Не найдено ни одной строки. Отправьте {noun} текстом или .txt файлом.")
             return
 
         await state.clear()
@@ -774,8 +819,9 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             sent_cnt, err_list = await deliver_fulfilled_waiting_orders(
                 bot, item, fulfilled_entries, use_ce=use_ce
             )
+            noun_nom = "аккаунты" if is_acc else "коды"
             auto_notes.append(
-                f"🚀 <b>Автоматически выданы коды ожидающим заказам: {sent_cnt} из {len(fulfilled_entries)} шт.!</b>"
+                f"🚀 <b>Автоматически выданы {noun_nom} ожидающим заказам: {sent_cnt} из {len(fulfilled_entries)} шт.!</b>"
             )
             if err_list:
                 auto_notes.append(
@@ -785,8 +831,9 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         still_waiting = fulfill_res.get("still_waiting") or []
         if still_waiting:
             rem_missing = sum(int(w.get("missing") or 0) for w in still_waiting)
+            noun_acc = "аккаунты" if is_acc else "коды"
             auto_notes.append(
-                f"⏳ <b>Ещё ждут коды: {len(still_waiting)} зак. (не хватает ещё {rem_missing} шт.)</b>"
+                f"⏳ <b>Ещё ждут {noun_acc}: {len(still_waiting)} зак. (не хватает ещё {rem_missing} шт.)</b>"
             )
 
         auto_block = ("\n" + "\n".join(auto_notes)) if auto_notes else ""
@@ -815,15 +862,16 @@ def setup_admin_router(config: Config, db: Database) -> Router:
                 ],
             ]
         )
+        noun_gen = "аккаунтов" if is_acc else "кодов"
         await message.answer(
-            f"✅ <b>Загружено кодов: {added} шт.!</b> Свободный остаток на складе: <b>{total} шт.</b>{auto_block}\n\n"
+            f"✅ <b>Загружено {noun_gen}: {added} шт.!</b> Свободный остаток на складе: <b>{total} шт.</b>{auto_block}\n\n"
             f"👁 <b>Предпросмотр уведомления о пополнении:</b>\n{'─' * 20}\n{preview}",
             parse_mode="HTML",
             reply_markup=kb,
         )
 
     # ==========================================
-    # УПРАВЛЕНИЕ КОДАМИ НА СКЛАДЕ (ПРОСМОТР / УДАЛЕНИЕ)
+    # УПРАВЛЕНИЕ СКЛАДОМ (КОДЫ / АККАУНТЫ: ПРОСМОТР / УДАЛЕНИЕ)
     # ==========================================
 
     async def show_stock_manage_screen(
@@ -835,6 +883,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
                 await event.answer("Товар не найден", show_alert=True)
             return
 
+        is_acc = item.get("stock_mode") == "accounts"
         per_page = 10
         page = max(0, int(page))
         stock_rows, unsold_total, sold_total = await db.get_unsold_stock_page(
@@ -847,8 +896,11 @@ def setup_admin_router(config: Config, db: Database) -> Router:
                 item_id, limit=per_page, offset=page * per_page
             )
 
+        heading_noun = "Аккаунты в базе" if is_acc else "Коды в базе"
+        empty_noun = "аккаунтов" if is_acc else "кодов"
+        single_acc = "аккаунт" if is_acc else "код"
         lines = [
-            f"🗂 <b>Коды в базе — {html.escape(item['title'])}</b>",
+            f"🗂 <b>{heading_noun} — {html.escape(item['title'])}</b>",
             f"📦 Свободных: <b>{unsold_total} шт.</b> · Выдано: <b>{sold_total} шт.</b>"
             + (f" · стр. {page + 1}/{total_pages}" if unsold_total > per_page else ""),
             "",
@@ -856,9 +908,9 @@ def setup_admin_router(config: Config, db: Database) -> Router:
 
         kb_rows: list[list[InlineKeyboardButton]] = []
         if not stock_rows:
-            lines.append("<i>Свободных кодов на складе сейчас нет.</i>")
+            lines.append(f"<i>Свободных {empty_noun} на складе сейчас нет.</i>")
         else:
-            lines.append("<i>Нажмите на код ниже, чтобы удалить его из базы (порядок выдачи — сверху вниз):</i>")
+            lines.append(f"<i>Нажмите на {single_acc} ниже, чтобы удалить его из базы (порядок выдачи — сверху вниз):</i>")
             for idx, r in enumerate(stock_rows, start=page * per_page + 1):
                 sid = int(r["id"])
                 code_raw = str(r["payload"])
@@ -910,7 +962,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         kb_rows.append(
             [
                 InlineKeyboardButton(
-                    text="➕ Добавить коды",
+                    text="➕ Добавить аккаунты" if is_acc else "➕ Добавить коды",
                     callback_data=f"adm:stock_add:{item_id}",
                     style=ButtonStyle.SUCCESS,
                 ),
@@ -966,7 +1018,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         if deleted_code is not None:
             await call.answer(f"🗑 Удалён: {deleted_code[:40]}")
         else:
-            await call.answer("Код уже удалён или был выдан покупателю", show_alert=True)
+            await call.answer("Позиция уже удалена или была выдана покупателю", show_alert=True)
         await show_stock_manage_screen(call, item_id, page=page)
 
     @router.callback_query(F.data.startswith("adm:stock_del_bulk:"))
@@ -978,15 +1030,19 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         item_id = int(raw_id)
         item = await db.get_item(item_id)
         title = html.escape(item["title"]) if item else f"#{item_id}"
+        is_acc = bool(item) and item.get("stock_mode") == "accounts"
+        noun_gen = "аккаунтов" if is_acc else "кодов"
+        noun_acc = "аккаунты" if is_acc else "коды"
+        single_nom = "аккаунт" if is_acc else "код"
         await call.answer()
         await state.set_state(AdminStates.del_stock_keys)
         await state.update_data(del_stock_item_id=item_id)
         await render_screen(
             call,
-            f"✂️ <b>Удаление неактивных кодов — {title}</b>\n\n"
-            "Отправьте коды, которые нужно удалить из базы — <b>каждый код с новой строки</b> "
+            f"✂️ <b>Удаление неактивных {noun_gen} — {title}</b>\n\n"
+            f"Отправьте {noun_acc}, которые нужно удалить из базы — <b>каждый {single_nom} с новой строки</b> "
             "(или прикрепите <code>.txt</code> файл).\n\n"
-            "<i>Удаляются только свободные (невыданные) коды по точному совпадению.</i>",
+            f"<i>Удаляются только свободные (невыданные) {noun_acc} по точному совпадению.</i>",
             build_cancel_kb(f"adm:stock_list:{item_id}:0"),
         )
 
@@ -996,14 +1052,18 @@ def setup_admin_router(config: Config, db: Database) -> Router:
     ) -> None:
         data = await state.get_data()
         item_id = int(data.get("del_stock_item_id") or 0)
+        item = await db.get_item(item_id)
+        is_acc = bool(item) and item.get("stock_mode") == "accounts"
+        noun_gen = "аккаунтов" if is_acc else "кодов"
+        noun_acc = "аккаунты" if is_acc else "коды"
         lines = await _extract_stock_lines(message, bot)
         if not lines:
-            await message.answer("Не найдено ни одной строки. Отправьте коды текстом или .txt файлом.")
+            await message.answer(f"Не найдено ни одной строки. Отправьте {noun_acc} текстом или .txt файлом.")
             return
         await state.clear()
         deleted_cnt, not_found = await db.delete_stock_by_payloads(item_id, lines)
         left = await db.get_stock_count(item_id)
-        note = f"🗑 <b>Удалено кодов из базы: {deleted_cnt} шт.</b>\n📦 Осталось на складе: <b>{left} шт.</b>"
+        note = f"🗑 <b>Удалено {noun_gen} из базы: {deleted_cnt} шт.</b>\n📦 Осталось на складе: <b>{left} шт.</b>"
         if not_found:
             preview_nf = "\n".join(f"• <code>{html.escape(x[:60])}</code>" for x in not_found[:10])
             more = f"\n<i>…и ещё {len(not_found) - 10}</i>" if len(not_found) > 10 else ""
@@ -1015,7 +1075,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
                 inline_keyboard=[
                     [
                         InlineKeyboardButton(
-                            text="🗂 К списку кодов",
+                            text=f"🗂 К списку {noun_gen}",
                             callback_data=f"adm:stock_list:{item_id}:0",
                             style=ButtonStyle.PRIMARY,
                         )
@@ -1037,12 +1097,15 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             await call.answer()
             return
         item_id = int(raw_id)
+        item = await db.get_item(item_id)
+        is_acc = bool(item) and item.get("stock_mode") == "accounts"
+        noun_acc = "аккаунты" if is_acc else "коды"
         cnt = await db.get_stock_count(item_id)
         await call.answer()
         await render_screen(
             call,
-            f"⚠️ <b>Удалить ВСЕ свободные коды ({cnt} шт.) у товара #{item_id}?</b>\n\n"
-            "<i>Уже выданные покупателям коды не затрагиваются.</i>",
+            f"⚠️ <b>Удалить ВСЕ свободные {noun_acc} ({cnt} шт.) у товара #{item_id}?</b>\n\n"
+            f"<i>Уже выданные покупателям {noun_acc} не затрагиваются.</i>",
             InlineKeyboardMarkup(
                 inline_keyboard=[
                     [
@@ -1069,8 +1132,11 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             await call.answer()
             return
         item_id = int(raw_id)
+        item = await db.get_item(item_id)
+        is_acc = bool(item) and item.get("stock_mode") == "accounts"
+        noun_gen = "аккаунтов" if is_acc else "кодов"
         deleted = await db.clear_unsold_stock(item_id)
-        await call.answer(f"🗑 Удалено кодов: {deleted} шт.", show_alert=True)
+        await call.answer(f"🗑 Удалено {noun_gen}: {deleted} шт.", show_alert=True)
         await show_stock_manage_screen(call, item_id, page=0)
 
     @router.callback_query(F.data.startswith("adm:restock_ask:"))
@@ -1208,11 +1274,12 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         settings = await db.get_all_settings()
         use_ce = settings.get("use_custom_emoji", "1") == "1"
         await call.answer("Отправляю тестовую выдачу 👁")
-        demo_keys = (
-            ["DEMO-CODE-XXXX-YYYY"]
-            if (item.get("stock_mode") == "keys" or item.get("is_paid"))
-            else None
-        )
+        if item.get("stock_mode") == "accounts":
+            demo_keys = ["demo.user@gmail.com:DemoPass123:JBSWY3DPEHPK3PXP"]
+        elif item.get("stock_mode") == "keys" or item.get("is_paid"):
+            demo_keys = ["DEMO-CODE-XXXX-YYYY"]
+        else:
+            demo_keys = None
         await deliver_item_content(
             bot,
             call.message.chat.id,
@@ -1246,6 +1313,20 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         await db.update_item_field(item_id, "stock_mode", "keys" if new_val else "unlimited")
         await db.update_item_field(item_id, "category_id", None)
         await call.answer("Перенесено в Каталог (коды)!" if new_val else "Перенесено в Гайды!")
+        await show_admin_item(call, bot, item_id)
+
+    @router.callback_query(F.data.startswith("adm:item_toggle_mode:"))
+    async def cb_item_toggle_mode(call: CallbackQuery, bot: Bot) -> None:
+        item_id = int((call.data or "").split(":")[-1])
+        item = await db.get_item(item_id)
+        if not item or not item.get("is_paid"):
+            await call.answer("Доступно только для платных товаров", show_alert=True)
+            return
+        new_mode = "keys" if item.get("stock_mode") == "accounts" else "accounts"
+        await db.update_item_field(item_id, "stock_mode", new_mode)
+        await call.answer(
+            "Формат: 👤 Готовые аккаунты" if new_mode == "accounts" else "Формат: 📦 Выдача кодов"
+        )
         await show_admin_item(call, bot, item_id)
 
     @router.callback_query(F.data.startswith("adm:item_edit:"))
@@ -1797,6 +1878,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
                     buyer_id=int(resolved["user_id"]),
                     buyer_name=(buyer_u.get("full_name") or str(resolved["user_id"])) if buyer_u else str(resolved["user_id"]),
                     buyer_username=(buyer_u.get("username") or "") if buyer_u else "",
+                    stock_mode=str(item.get("stock_mode") or "keys"),
                 )
 
     @router.callback_query(F.data.startswith("adm:ord_no:"))
@@ -2184,7 +2266,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         if not orders:
             await render_screen(
                 event,
-                "⏳ <b>Очередь ожидания кодов пуста!</b>\n\nВсе оплаченные заказы уже получили свои коды. ✅",
+                "⏳ <b>Очередь ожидания выдачи пуста!</b>\n\nВсе оплаченные заказы уже получили свои коды и аккаунты. ✅",
                 InlineKeyboardMarkup(
                     inline_keyboard=[
                         [InlineKeyboardButton(text="🔄 Обновить", callback_data="adm:wait_queue")],
@@ -2195,7 +2277,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             return
 
         rows: list[list[InlineKeyboardButton]] = []
-        lines = [f"⏳ <b>Заказы, ожидающие пополнения кодов ({len(orders)}):</b>\n"]
+        lines = [f"⏳ <b>Заказы, ожидающие пополнения склада ({len(orders)}):</b>\n"]
         seen_items: list[tuple[int, str]] = []
         seen_ids: set[int] = set()
 

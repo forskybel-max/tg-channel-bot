@@ -468,13 +468,14 @@ def build_my_items_kb(
     waiting_orders: list[dict[str, Any]] | None = None,
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
-    # 1. Оплаченные заказы, ожидающие пополнения кодов
+    # 1. Оплаченные заказы, ожидающие пополнения склада
     for wo in (waiting_orders or [])[:10]:
         code = wo.get("order_code") or str(wo["id"])
+        wait_lbl = "ожидает акк." if wo.get("stock_mode") == "accounts" else "ожидает код"
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"⏳ #{code} • {wo['item_title']} (ожидает код)"[:64],
+                    text=f"⏳ #{code} • {wo['item_title']} ({wait_lbl})"[:64],
                     callback_data=f"order:view:{wo['id']}",
                 )
             ]
@@ -496,7 +497,7 @@ def build_my_items_kb(
             )
     # 3. Бесплатные гайды и безлимитные материалы
     for item in items:
-        if item.get("is_paid") or item.get("stock_mode") == "keys":
+        if item.get("is_paid") or item.get("stock_mode") in ("keys", "accounts"):
             continue
         rows.append(
             [
@@ -529,7 +530,8 @@ def build_item_card_kb(
     use_ce = settings.get("use_custom_emoji", "1") == "1"
     rows: list[list[InlineKeyboardButton]] = []
     item_id = item["id"]
-    is_keys = item.get("stock_mode") == "keys" or bool(item.get("is_paid"))
+    is_keys = item.get("stock_mode") in ("keys", "accounts") or bool(item.get("is_paid"))
+    is_account = item.get("stock_mode") == "accounts"
     stock_count = int(item.get("stock_count") or 0)
 
     has_money_price = (
@@ -596,7 +598,7 @@ def build_item_card_kb(
                 rows.append(
                     [
                         _btn(
-                            text="Купить код (1 шт.)",
+                            text="Купить аккаунт (1 шт.)" if is_account else "Купить код (1 шт.)",
                             emoji_key="cart",
                             fallback_prefix="🛒",
                             use_ce=use_ce,
@@ -989,7 +991,7 @@ def build_admin_main_kb(
             ],
             [
                 InlineKeyboardButton(
-                    text="📚 Товары и коды",
+                    text="📚 Товары и склад",
                     callback_data="adm:items",
                     style=ButtonStyle.PRIMARY,
                 ),
@@ -1000,7 +1002,7 @@ def build_admin_main_kb(
             ],
             [
                 InlineKeyboardButton(
-                    text=f"⏳ Ожидают коды{wait_badge}",
+                    text=f"⏳ Ожидают выдачу{wait_badge}",
                     callback_data="adm:wait_queue",
                     style=ButtonStyle.SUCCESS if waiting_code_orders > 0 else ButtonStyle.PRIMARY,
                 )
@@ -1332,6 +1334,7 @@ def build_admin_item_manage_kb(
     deep_link = f"https://t.me/{bot_username}?start=item_{item_id}"
     active_label = "🟢 Опубликован" if item.get("is_active") else "🔴 Скрыт"
     is_paid = bool(item.get("is_paid"))
+    is_account = item.get("stock_mode") == "accounts"
     paid_label = (
         "🛒 Раздел: Каталог (в Гайды)"
         if is_paid
@@ -1345,12 +1348,16 @@ def build_admin_item_manage_kb(
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"📦 Пополнить коды ({stock_cnt} шт.)",
+                    text=(
+                        f"👤 Пополнить аккаунты ({stock_cnt} шт.)"
+                        if is_account
+                        else f"📦 Пополнить коды ({stock_cnt} шт.)"
+                    ),
                     callback_data=f"adm:stock_add:{item_id}",
                     style=ButtonStyle.SUCCESS,
                 ),
                 InlineKeyboardButton(
-                    text="🗂 Коды в базе",
+                    text="🗂 Аккаунты в базе" if is_account else "🗂 Коды в базе",
                     callback_data=f"adm:stock_list:{item_id}:0",
                     style=ButtonStyle.PRIMARY,
                 ),
@@ -1400,6 +1407,21 @@ def build_admin_item_manage_kb(
             ],
         ]
     )
+
+    if is_paid:
+        mode_label = (
+            "🔄 Формат: 👤 Аккаунты (в Коды)"
+            if is_account
+            else "🔄 Формат: 📦 Коды (в Аккаунты)"
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=mode_label,
+                    callback_data=f"adm:item_toggle_mode:{item_id}",
+                )
+            ]
+        )
 
     if is_paid:
         rows.extend(
