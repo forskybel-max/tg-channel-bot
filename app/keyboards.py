@@ -1367,7 +1367,7 @@ def build_admin_item_manage_kb(
             [
                 InlineKeyboardButton(
                     text="📣 Уведомить о пополнении",
-                    callback_data=f"adm:restock_ask:{item_id}:{max(1, stock_cnt)}",
+                    callback_data=f"adm:restock_ask:{item_id}:{stock_cnt}",
                     style=ButtonStyle.PRIMARY,
                 ),
                 InlineKeyboardButton(

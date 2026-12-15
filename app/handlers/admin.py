@@ -124,17 +124,23 @@ def _build_restock_message(
 ) -> str:
     """Формирует красивую карточку пополнения товара 1-в-1 как на Скрине 6."""
     use_ce = settings.get("use_custom_emoji", "1") == "1"
+    is_limited = item.get("stock_mode") in ("keys", "accounts")
     stock_now = int(item.get("stock_count") or 0)
     price_str = format_price_badge(item, settings)
-    avail_str = str(stock_now) if item.get("stock_mode") in ("keys", "accounts") else "∞"
 
-    return (
-        f"{ce('megaphone', use_ce)} <b>Пополнение товара</b>\n\n"
-        f"{item_icon_html(item, use_ce=use_ce)} <b>{html.escape(item['title'])}</b>\n"
-        f"{ce('gear', use_ce)} Добавлено: <b>{added_count}</b>\n"
-        f"{ce('dollar', use_ce)} Цена: <b>{price_str}</b>\n"
-        f"{ce('folder', use_ce)} В наличии: <b>{avail_str}</b>"
-    )
+    lines = [
+        f"{ce('megaphone', use_ce)} <b>Пополнение товара</b>\n",
+        f"{item_icon_html(item, use_ce=use_ce)} <b>{html.escape(item['title'])}</b>",
+    ]
+    if added_count > 0:
+        lines.append(f"{ce('gear', use_ce)} Добавлено: <b>{added_count}</b>")
+    lines.append(f"{ce('dollar', use_ce)} Цена: <b>{price_str}</b>")
+    if not is_limited:
+        lines.append(f"{ce('folder', use_ce)} В наличии: <b>∞</b>")
+    elif stock_now > 0:
+        lines.append(f"{ce('folder', use_ce)} В наличии: <b>{stock_now}</b>")
+
+    return "\n".join(lines)
 
 
 def setup_admin_router(config: Config, db: Database) -> Router:
