@@ -25,6 +25,7 @@ from app.keyboards import (
     build_invoice_kb,
     build_order_review_kb,
 )
+from app.product_types import allows_quantity, is_digital, is_stock_based
 from app.services.binance_watcher import (
     BINANCE_METHODS,
     check_and_finalize_binance_orders,
@@ -128,7 +129,7 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             return
 
         qty = max(1, int(quantity))
-        if item.get("stock_mode") in ("keys", "accounts") or item.get("is_paid"):
+        if allows_quantity(item):
             hard_cap = max(20, int(item.get("stock_count") or 0))
             if qty > hard_cap:
                 qty = hard_cap
@@ -289,7 +290,9 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             await call.answer("Материал недоступен", show_alert=True)
             return
 
-        is_code_item = item.get("stock_mode") in ("keys", "accounts") or bool(item.get("is_paid"))
+        is_code_item = is_stock_based(item) or is_digital(item)
+        if not allows_quantity(item):
+            qty = 1
         if not is_code_item and await db.has_access(call.from_user.id, item_id):
             await call.answer("У вас уже открыт доступ!", show_alert=True)
             await deliver_item_content(bot, call.message.chat.id, item)

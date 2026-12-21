@@ -19,15 +19,20 @@ from aiogram.types import (
 )
 
 from app.config import (
-    ACTIVATION_GUIDE_URL,
-    ACTIVATION_SITE_URL,
     Config,
     SUPPORT_URL,
     SUPPORT_USERNAME,
     TWOFA_SITE_URL,
 )
 from app.database import Database
-from app.emojis import ce, fmt_usd, item_icon_html, plural_ru, strip_custom_emoji_from_markup
+from app.emojis import (
+    category_icon_html,
+    ce,
+    fmt_usd,
+    item_icon_html,
+    plural_ru,
+    strip_custom_emoji_from_markup,
+)
 from app.keyboards import (
     build_bonus_system_kb,
     build_cancel_kb,
@@ -41,6 +46,7 @@ from app.keyboards import (
     build_sub_gate_kb,
     format_price_badge,
 )
+from app.product_types import is_stock_based, mode_of
 from app.services.delivery import deliver_item_content
 from app.services.payment_gateways import (
     calculate_order_pricing,
@@ -70,6 +76,7 @@ def _format_sub_gate_text(settings: dict[str, str]) -> str:
 
 class UserStates(StatesGroup):
     waiting_support_msg = State()
+    search = State()
 
 
 def _parse_ref_id(payload: str) -> int | None:
@@ -367,8 +374,9 @@ def format_item_card_text(
     title = html.escape(item.get("title", "Материал"))
     desc = (item.get("description") or "").strip()
     instr = (item.get("instruction_text") or "").strip()
-    is_keys = item.get("stock_mode") in ("keys", "accounts") or bool(item.get("is_paid"))
-    is_account = item.get("stock_mode") == "accounts"
+    mode = mode_of(item)
+    stock_based = is_stock_based(item)
+    is_account = mode == "accounts"
     stock_cnt = int(item.get("stock_count") or 0)
 
     parts = [f"{icon} <b>{title}</b>"]
@@ -382,7 +390,7 @@ def format_item_card_text(
 
     parts.append("─" * 20)
 
-    if not is_keys and has_access:
+    if not stock_based and has_access:
         parts.append(f"{ce('check_box', use_ce)} <b>Доступ открыт</b>")
     elif not item.get("is_paid") and int(item.get("price_bonus_stars") or 0) <= 0:
         parts.append(f"{ce('free', use_ce)} <b>Доступно бесплатно</b>")
@@ -421,7 +429,7 @@ def format_item_card_text(
         parts.append("\n".join(price_lines))
 
         discounts = parse_bulk_discounts(item.get("bulk_discounts_json") or "[]")
-        if is_keys and discounts:
+        if stock_based and discounts:
             d_lines = [f"{ce('tag', use_ce)} <b>СКИДКИ ПРИ ОПТОВОЙ ПОКУПКЕ:</b>"]
             for d in discounts:
                 d_rub = rub_for_usd_cents(d["price_cents"], settings)
@@ -430,23 +438,28 @@ def format_item_card_text(
                 )
             parts.append("\n".join(d_lines))
 
-        if is_keys:
+        if item.get("is_paid") or stock_based:
+            footer_lines: list[str] = []
+            if stock_based and stock_cnt > 0:
+                footer_lines.append(
+                    f"📦 <b>В наличии: {stock_cnt} шт.</b> · выдача сразу после оплаты"
+                )
+            activation_url = (item.get("activation_url") or "").strip()
+            if activation_url and activation_url.startswith(("http://", "https://")):
+                footer_lines.append(
+                    f'🌐 Активация: <a href="{html.escape(activation_url, quote=True)}">{html.escape(activation_url)}</a>'
+                )
+            guide_url = (item.get("guide_url") or "").strip()
+            if guide_url and guide_url.startswith(("http://", "https://")):
+                footer_lines.append(
+                    f'📖 Гайд по активации: <a href="{html.escape(guide_url, quote=True)}">инструкция</a>'
+                )
             if is_account:
-                footer_links = (
+                footer_lines.append(
                     f'🔐 Вход по 2FA: <a href="{TWOFA_SITE_URL}">2fa.fun</a>'
                 )
-            else:
-                footer_links = (
-                    f'🌐 Активация: <a href="{ACTIVATION_SITE_URL}">neurostore.work.gd</a>\n'
-                    f'📖 Гайд по активации: <a href="{ACTIVATION_GUIDE_URL}">инструкция (2FA)</a>'
-                )
-            if stock_cnt > 0:
-                parts.append(
-                    f"📦 <b>В наличии: {stock_cnt} шт.</b> · выдача сразу после оплаты\n"
-                    + footer_links
-                )
-            else:
-                parts.append(footer_links)
+            if footer_lines:
+                parts.append("\n".join(footer_lines))
             parts.append(
                 f"<blockquote>‼️ <b>НЕ НАШЛИ ПОДХОДЯЩИЙ СПОСОБ ОПЛАТЫ?</b>\n"
                 f'Напишите в поддержку <a href="{SUPPORT_URL}">{SUPPORT_USERNAME}</a> — подберём удобный вариант!</blockquote>'
@@ -523,7 +536,7 @@ def setup_user_router(config: Config, db: Database) -> Router:
 
         if item.get("category_id"):
             sec = "shop" if item.get("is_paid") else "guides"
-            back_cb = f"cat:{sec}:{item['category_id']}"
+            back_cb = f"cat:{sec}:{item['category_id']}:0"
         else:
             back_cb = "nav:shop" if item.get("is_paid") else "nav:guides"
 
@@ -630,6 +643,10 @@ def setup_user_router(config: Config, db: Database) -> Router:
         await call.answer()
         await show_home(call, call.from_user.id)
 
+    @router.callback_query(F.data == "noop")
+    async def cb_noop(call: CallbackQuery) -> None:
+        await call.answer()
+
     @router.callback_query(F.data.in_({"nav:guides", "nav:shop"}))
     async def cb_catalog_root(call: CallbackQuery, state: FSMContext) -> None:
         await state.clear()
@@ -640,11 +657,15 @@ def setup_user_router(config: Config, db: Database) -> Router:
         settings = await db.get_all_settings()
         use_ce = settings.get("use_custom_emoji", "1") == "1"
         categories = await db.get_categories(
-            section=section, only_with_active_items=True
+            section=section,
+            only_with_active_items=True,
+            include_hidden=False,
         )
         uncat_items = await db.get_catalog_items(
             is_paid=is_paid, uncategorized_only=True
         )
+        banner_key = "catalog_photo_id" if section == "shop" else "guides_photo_id"
+        banner_photo = settings.get(banner_key, "").strip()
 
         if section == "guides":
             header = f"{ce('grad_cap', use_ce)} <b>Бесплатные гайды и база знаний</b>"
@@ -655,7 +676,7 @@ def setup_user_router(config: Config, db: Database) -> Router:
         else:
             header = f"{ce('cart', use_ce)} <b>Каталог</b>"
             sub_line = "Выберите из списка то, что вам нужно"
-            empty_hint = "Товары в каталоге сейчас пополняются. Загляните чуть позже!"
+            empty_hint = "В каталоге пока пусто. Загляните чуть позже!"
 
         if not categories and not uncat_items:
             text = f"{header}\n\n<i>{empty_hint}</i>"
@@ -668,17 +689,19 @@ def setup_user_router(config: Config, db: Database) -> Router:
             items=uncat_items,
             settings=settings,
             in_category=False,
+            show_search=(section == "shop"),
         )
-        await render_screen(call, text, kb)
+        await render_screen(call, text, kb, photo_id=banner_photo)
 
     @router.callback_query(F.data.startswith("cat:"))
     async def cb_category_view(call: CallbackQuery) -> None:
         await call.answer()
         parts = (call.data or "").split(":")
-        if len(parts) != 3 or not parts[2].isdigit():
+        if len(parts) not in (3, 4) or not parts[2].isdigit():
             return
         section = parts[1]
         cat_id = int(parts[2])
+        page = int(parts[3]) if len(parts) == 4 and parts[3].isdigit() else 0
         is_paid = section == "shop"
 
         category = await db.get_category(cat_id)
@@ -688,23 +711,83 @@ def setup_user_router(config: Config, db: Database) -> Router:
 
         settings = await db.get_all_settings()
         use_ce = settings.get("use_custom_emoji", "1") == "1"
-        items = await db.get_catalog_items(is_paid=is_paid, category_id=cat_id)
-        icon = ce("folder" if section == "guides" else "pink_bags", use_ce)
+        all_items = await db.get_catalog_items(is_paid=is_paid, category_id=cat_id)
+        per_page = 10
+        total_pages = max(1, (len(all_items) + per_page - 1) // per_page)
+        page = max(0, min(page, total_pages - 1))
+        page_items = all_items[page * per_page : (page + 1) * per_page]
+
+        icon = category_icon_html(category, use_ce=use_ce)
         text = (
             f"{icon} <b>{html.escape(category['title'])}</b>\n\n"
             f"Выберите нужную позицию {ce('arrow_down', use_ce)}"
         )
-        if not items:
+        if not all_items:
             text = f"{icon} <b>{html.escape(category['title'])}</b>\n\n<i>В этой категории пока пусто.</i>"
 
         kb = build_catalog_kb(
             section=section,
             categories=[],
+            items=page_items,
+            settings=settings,
+            in_category=True,
+            page=page,
+            total_pages=total_pages,
+            page_cb_prefix=f"cat:{section}:{cat_id}",
+        )
+        await render_screen(call, text, kb)
+
+    @router.callback_query(F.data == "search:start")
+    async def cb_search_start(call: CallbackQuery, state: FSMContext) -> None:
+        await call.answer()
+        await state.set_state(UserStates.search)
+        await render_screen(
+            call,
+            "🔎 <b>Поиск по каталогу</b>\n\nВведите название товара (минимум 2 символа):",
+            build_cancel_kb("nav:shop"),
+        )
+
+    @router.message(UserStates.search)
+    async def process_search_query(message: Message, state: FSMContext) -> None:
+        query = (message.text or "").strip()
+        if len(query) < 2:
+            await message.answer(
+                "Введите минимум 2 символа для поиска:",
+                reply_markup=build_cancel_kb("nav:shop"),
+            )
+            return
+        await state.clear()
+        settings = await db.get_all_settings()
+        items = await db.search_catalog_items(query, limit=20)
+        if not items:
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="🔎 Искать снова", callback_data="search:start")],
+                    [
+                        InlineKeyboardButton(text="↩️ В каталог", callback_data="nav:shop"),
+                        InlineKeyboardButton(text="🏠 Меню", callback_data="nav:home"),
+                    ],
+                ]
+            )
+            await render_screen(
+                message,
+                f"🔎 <b>Поиск: «{html.escape(query)}»</b>\n\n<i>Ничего не найдено.</i>",
+                kb,
+            )
+            return
+        kb = build_catalog_kb(
+            section="shop",
+            categories=[],
             items=items,
             settings=settings,
             in_category=True,
+            show_search=True,
         )
-        await render_screen(call, text, kb)
+        await render_screen(
+            message,
+            f"🔎 <b>Результаты поиска «{html.escape(query)}» ({len(items)})</b>",
+            kb,
+        )
 
     @router.callback_query(F.data == "nav:profile")
     async def cb_profile(call: CallbackQuery, bot: Bot) -> None:
@@ -812,7 +895,7 @@ def setup_user_router(config: Config, db: Database) -> Router:
         else:
             quote_block = (
                 f"<blockquote>{ce('gift', use_ce)} <b>ДОСТУПНЫЕ НАГРАДЫ:</b>\n"
-                f"▪ <i>Список наград за бонусы скоро пополнится!</i></blockquote>"
+                f"▪ <i>Скоро здесь появятся награды за бонусы!</i></blockquote>"
             )
             target_cost = 100
 
@@ -1012,9 +1095,9 @@ def setup_user_router(config: Config, db: Database) -> Router:
         items = await db.get_user_items(uid)
         orders = await db.get_user_paid_orders(uid, limit=15)
         waiting_orders = await db.get_user_waiting_code_orders(uid)
-        free_items = [it for it in items if not it.get("is_paid") and it.get("stock_mode") not in ("keys", "accounts")]
+        accessible_items = [it for it in items if not is_stock_based(it)]
         has_any = (
-            bool(free_items)
+            bool(accessible_items)
             or bool(waiting_orders)
             or any(o.get("delivered_payload") for o in orders)
         )

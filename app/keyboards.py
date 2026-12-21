@@ -9,7 +9,20 @@ from aiogram.types import (
 )
 
 from app.config import PRIVACY_POLICY_URL, SUPPORT_URL, TERMS_OF_SERVICE_URL
-from app.emojis import ce_id, fmt_usd, item_icon_for_button, plural_ru
+from app.emojis import (
+    category_icon_for_button,
+    ce_id,
+    fmt_usd,
+    item_icon_for_button,
+    plural_ru,
+)
+from app.product_types import (
+    PRODUCT_TYPES,
+    allows_quantity,
+    is_digital,
+    is_stock_based,
+    mode_of,
+)
 from app.services.payment_gateways import (
     calculate_order_pricing,
     format_rub,
@@ -397,30 +410,37 @@ def build_catalog_kb(
     items: list[dict[str, Any]],
     settings: dict[str, str],
     in_category: bool = False,
+    page: int = 0,
+    total_pages: int = 1,
+    page_cb_prefix: str = "",
+    show_search: bool = False,
 ) -> InlineKeyboardMarkup:
     use_ce = settings.get("use_custom_emoji", "1") == "1"
     rows: list[list[InlineKeyboardButton]] = []
 
     for cat in categories:
-        cnt = int(cat.get("active_count") or 0)
-        rows.append(
-            [
-                _btn(
-                    text=f"{cat['title']} ({cnt})",
-                    emoji_key="folder" if section == "guides" else "pink_bags",
-                    fallback_prefix="📁" if section == "guides" else "🛍",
-                    use_ce=use_ce,
-                    callback_data=f"cat:{section}:{cat['id']}",
-                )
-            ]
-        )
+        cid, fb = category_icon_for_button(cat, use_ce=use_ce)
+        cat_title = str(cat.get("title") or "Раздел")
+        cb_data = f"cat:{section}:{cat['id']}:0"
+        if cid:
+            btn = InlineKeyboardButton(
+                text=cat_title[:64],
+                icon_custom_emoji_id=cid,
+                callback_data=cb_data,
+            )
+        else:
+            btn = InlineKeyboardButton(
+                text=f"{fb} {cat_title}".strip()[:64],
+                callback_data=cb_data,
+            )
+        rows.append([btn])
 
     for item in items:
         cid, fb = item_icon_for_button(item, use_ce=use_ce)
         if item.get("is_paid"):
             badge = format_price_badge(item, settings)
             sc = int(item.get("stock_count") or 0)
-            stock_suffix = f" ({sc} шт.)" if sc > 0 else ""
+            stock_suffix = f" ({sc} шт.)" if (is_stock_based(item) and sc > 0) else ""
             btn_text = f"{item['title']} • {badge}{stock_suffix}"[:64]
         else:
             btn_text = item["title"][:64]
@@ -437,6 +457,40 @@ def build_catalog_kb(
                 callback_data=f"item:view:{item['id']}",
             )
         rows.append([btn])
+
+    if total_pages > 1 and page_cb_prefix:
+        nav_row: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav_row.append(
+                InlineKeyboardButton(
+                    text="◀️",
+                    callback_data=f"{page_cb_prefix}:{page - 1}",
+                )
+            )
+        nav_row.append(
+            InlineKeyboardButton(
+                text=f"{page + 1}/{total_pages}",
+                callback_data="noop",
+            )
+        )
+        if page + 1 < total_pages:
+            nav_row.append(
+                InlineKeyboardButton(
+                    text="▶️",
+                    callback_data=f"{page_cb_prefix}:{page + 1}",
+                )
+            )
+        rows.append(nav_row)
+
+    if show_search:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🔎 Поиск",
+                    callback_data="search:start",
+                )
+            ]
+        )
 
     if in_category:
         rows.append(
@@ -468,19 +522,18 @@ def build_my_items_kb(
     waiting_orders: list[dict[str, Any]] | None = None,
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
-    # 1. Оплаченные заказы, ожидающие пополнения склада
+    # 1. Оплаченные заказы в обработке
     for wo in (waiting_orders or [])[:10]:
         code = wo.get("order_code") or str(wo["id"])
-        wait_lbl = "ожидает акк." if wo.get("stock_mode") == "accounts" else "ожидает код"
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"⏳ #{code} • {wo['item_title']} ({wait_lbl})"[:64],
+                    text=f"⏳ #{code} • {wo['item_title']} (в обработке)"[:64],
                     callback_data=f"order:view:{wo['id']}",
                 )
             ]
         )
-    # 2. Выданные заказы с кодами
+    # 2. Выданные заказы со склада
     for o in orders[:10]:
         if o.get("order_type") == "item" and o.get("delivered_payload"):
             code = o.get("order_code") or str(o["id"])
@@ -495,16 +548,17 @@ def build_my_items_kb(
                     )
                 ]
             )
-    # 3. Бесплатные гайды и безлимитные материалы
+    # 3. Бесплатные гайды и цифровые товары (digital) с открытым доступом
     for item in items:
-        if item.get("is_paid") or item.get("stock_mode") in ("keys", "accounts"):
+        if is_stock_based(item):
             continue
+        is_dig = is_digital(item)
         rows.append(
             [
                 _btn(
                     text=item["title"][:64],
-                    emoji_key="grad_cap",
-                    fallback_prefix="🎓",
+                    emoji_key="diamond" if is_dig else "grad_cap",
+                    fallback_prefix="📦" if is_dig else "🎓",
                     use_ce=use_ce,
                     callback_data=f"item:open:{item['id']}",
                 )
@@ -530,8 +584,10 @@ def build_item_card_kb(
     use_ce = settings.get("use_custom_emoji", "1") == "1"
     rows: list[list[InlineKeyboardButton]] = []
     item_id = item["id"]
-    is_keys = item.get("stock_mode") in ("keys", "accounts") or bool(item.get("is_paid"))
-    is_account = item.get("stock_mode") == "accounts"
+    mode = mode_of(item)
+    stock_based = is_stock_based(item)
+    digital_item = is_digital(item)
+    qty_allowed = allows_quantity(item)
     stock_count = int(item.get("stock_count") or 0)
 
     has_money_price = (
@@ -545,11 +601,11 @@ def build_item_card_kb(
     single_pricing = calculate_order_pricing(item, 1, settings)
     exceeds_single_limit = has_money_price and single_pricing["total_rub"] > max_tx_rub
 
-    if not is_keys and has_access:
+    if not stock_based and has_access:
         rows.append(
             [
                 _btn(
-                    text="Открыть материал",
+                    text="Открыть" if digital_item else "Открыть материал",
                     emoji_key="check_box",
                     fallback_prefix="✅",
                     use_ce=use_ce,
@@ -580,8 +636,7 @@ def build_item_card_kb(
                 )
             ]
         )
-    elif is_keys:
-        # Платный товар: выдача кодов (покупка доступна всегда, даже при 0 на складе)
+    elif stock_based or digital_item:
         if has_money_price:
             if exceeds_single_limit:
                 rows.append(
@@ -593,12 +648,12 @@ def build_item_card_kb(
                     ]
                 )
             else:
-                hard_cap = max(20, stock_count)
-                max_allowed = max_qty_within_rub_limit(item, settings, hard_cap=hard_cap)
+                buy_base = PRODUCT_TYPES[mode]["buy"]
+                buy_text = f"{buy_base} (1 шт.)" if stock_based else buy_base
                 rows.append(
                     [
                         _btn(
-                            text="Купить аккаунт (1 шт.)" if is_account else "Купить код (1 шт.)",
+                            text=buy_text,
                             emoji_key="cart",
                             fallback_prefix="🛒",
                             use_ce=use_ce,
@@ -607,33 +662,40 @@ def build_item_card_kb(
                         )
                     ]
                 )
-                presets = [
-                    q for q in (2, 3, 5, 10)
-                    if q <= max_allowed
-                    and calculate_order_pricing(item, q, settings)["total_rub"] <= max_tx_rub
-                ]
-                if presets:
-                    rows.append(
-                        [
-                            InlineKeyboardButton(
-                                text=f"{q} шт.",
-                                callback_data=f"checkout:{item_id}:{q}",
-                            )
-                            for q in presets
-                        ]
+                if qty_allowed:
+                    hard_cap = max(20, stock_count)
+                    max_allowed = max_qty_within_rub_limit(
+                        item, settings, hard_cap=hard_cap
                     )
-                if max_allowed > 1:
-                    rows.append(
-                        [
-                            _btn(
-                                text=f"Указать другое количество (до {max_allowed})",
-                                emoji_key="receipt",
-                                fallback_prefix="📋",
-                                use_ce=use_ce,
-                                callback_data=f"checkout_custom:{item_id}",
-                            )
-                        ]
-                    )
+                    presets = [
+                        q
+                        for q in (2, 3, 5, 10)
+                        if q <= max_allowed
+                        and calculate_order_pricing(item, q, settings)["total_rub"]
+                        <= max_tx_rub
+                    ]
+                    if presets:
+                        rows.append(
+                            [
+                                InlineKeyboardButton(
+                                    text=f"{q} шт.",
+                                    callback_data=f"checkout:{item_id}:{q}",
+                                )
+                                for q in presets
+                            ]
+                        )
+                    if max_allowed > 1:
+                        rows.append(
+                            [
+                                _btn(
+                                    text=f"Указать другое количество (до {max_allowed})",
+                                    emoji_key="receipt",
+                                    fallback_prefix="📋",
+                                    use_ce=use_ce,
+                                    callback_data=f"checkout_custom:{item_id}",
+                                )
+                            ]
+                        )
         if bonus_cost > 0:
             b_word = plural_ru(bonus_cost, ("бонус", "бонуса", "бонусов"))
             rows.append(
@@ -840,7 +902,7 @@ def build_checkout_kb(
 
     back_label = (
         "↩️ Изменить количество"
-        if item.get("stock_mode") == "keys" or item.get("is_paid")
+        if allows_quantity(item)
         else "↩️ Назад к товару"
     )
     rows.append([InlineKeyboardButton(text=back_label, callback_data=f"item:view:{item_id}")])
@@ -992,7 +1054,7 @@ def build_admin_main_kb(
             [
                 InlineKeyboardButton(
                     text="📚 Товары и склад",
-                    callback_data="adm:items",
+                    callback_data="adm:items:0",
                     style=ButtonStyle.PRIMARY,
                 ),
                 InlineKeyboardButton(
@@ -1249,6 +1311,16 @@ def build_admin_settings_kb(settings: dict[str, str]) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
+                    text="🖼 Баннер Каталога",
+                    callback_data="adm:set_photo:catalog_photo_id",
+                ),
+                InlineKeyboardButton(
+                    text="🖼 Баннер Гайдов",
+                    callback_data="adm:set_photo:guides_photo_id",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
                     text="ℹ️ Текст «О проекте»",
                     callback_data="adm:set_edit:info_text",
                 ),
@@ -1334,7 +1406,9 @@ def build_admin_item_manage_kb(
     deep_link = f"https://t.me/{bot_username}?start=item_{item_id}"
     active_label = "🟢 Опубликован" if item.get("is_active") else "🔴 Скрыт"
     is_paid = bool(item.get("is_paid"))
-    is_account = item.get("stock_mode") == "accounts"
+    mode = mode_of(item)
+    tinfo = PRODUCT_TYPES[mode]
+    stock_based = is_stock_based(item)
     paid_label = (
         "🛒 Раздел: Каталог (в Гайды)"
         if is_paid
@@ -1342,22 +1416,20 @@ def build_admin_item_manage_kb(
     )
     stock_cnt = int(item.get("stock_count") or 0)
     usd_str = fmt_usd(int(item.get("price_usd_cents") or 0))
+    sort_ord = int(item.get("sort_order") or 0)
 
     rows: list[list[InlineKeyboardButton]] = []
-    if is_paid:
+    if stock_based:
+        noun_acc = tinfo["plural_acc"]
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=(
-                        f"👤 Пополнить аккаунты ({stock_cnt} шт.)"
-                        if is_account
-                        else f"📦 Пополнить коды ({stock_cnt} шт.)"
-                    ),
+                    text=f"{tinfo['short_icon']} Пополнить {noun_acc} ({stock_cnt} шт.)"[:64],
                     callback_data=f"adm:stock_add:{item_id}",
                     style=ButtonStyle.SUCCESS,
                 ),
                 InlineKeyboardButton(
-                    text="🗂 Аккаунты в базе" if is_account else "🗂 Коды в базе",
+                    text=f"🗂 {noun_acc.capitalize()} в базе"[:64],
                     callback_data=f"adm:stock_list:{item_id}:0",
                     style=ButtonStyle.PRIMARY,
                 ),
@@ -1409,21 +1481,14 @@ def build_admin_item_manage_kb(
     )
 
     if is_paid:
-        mode_label = (
-            "🔄 Формат: 👤 Аккаунты (в Коды)"
-            if is_account
-            else "🔄 Формат: 📦 Коды (в Аккаунты)"
-        )
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=mode_label,
-                    callback_data=f"adm:item_toggle_mode:{item_id}",
+                    text=f"🔄 Тип: {tinfo['label']}"[:64],
+                    callback_data=f"adm:item_type:{item_id}",
                 )
             ]
         )
-
-    if is_paid:
         rows.extend(
             [
                 [
@@ -1447,6 +1512,10 @@ def build_admin_item_manage_kb(
                         callback_data=f"adm:item_edit:{item_id}:price_rub",
                     ),
                 ],
+            ]
+        )
+        if stock_based:
+            rows.append(
                 [
                     InlineKeyboardButton(
                         text="🏷 Оптовые скидки",
@@ -1456,7 +1525,27 @@ def build_admin_item_manage_kb(
                         text="📁 Инструкция к товару",
                         callback_data=f"adm:item_edit:{item_id}:instruction_text",
                     ),
-                ],
+                ]
+            )
+        else:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text="📁 Инструкция к товару",
+                        callback_data=f"adm:item_edit:{item_id}:instruction_text",
+                    )
+                ]
+            )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🌐 Ссылка активации",
+                    callback_data=f"adm:item_edit:{item_id}:activation_url",
+                ),
+                InlineKeyboardButton(
+                    text="📖 Ссылка-инструкция",
+                    callback_data=f"adm:item_edit:{item_id}:guide_url",
+                ),
             ]
         )
 
@@ -1473,7 +1562,7 @@ def build_admin_item_manage_kb(
         ]
     )
 
-    if not is_paid:
+    if not stock_based:
         rows.append(
             [
                 InlineKeyboardButton(
@@ -1504,17 +1593,25 @@ def build_admin_item_manage_kb(
                     text="📁 Категория",
                     callback_data=f"adm:item_cat:{item_id}",
                 ),
+                InlineKeyboardButton(
+                    text=f"🔢 Позиция ({sort_ord})",
+                    callback_data=f"adm:item_edit:{item_id}:sort_order",
+                ),
             ],
             [
                 InlineKeyboardButton(
-                    text="🗑 Удалить материал",
+                    text="📑 Дублировать",
+                    callback_data=f"adm:item_dup:{item_id}",
+                ),
+                InlineKeyboardButton(
+                    text="🗑 Удалить",
                     callback_data=f"adm:item_del_ask:{item_id}",
                     style=ButtonStyle.DANGER,
-                )
+                ),
             ],
             [
                 InlineKeyboardButton(
-                    text="⬅️ Ко всем материалам", callback_data="adm:items"
+                    text="⬅️ Ко всем материалам", callback_data="adm:items:0"
                 )
             ],
         ]

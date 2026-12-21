@@ -7,8 +7,9 @@ from aiogram.enums import ButtonStyle
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup
 
-from app.config import ACTIVATION_GUIDE_URL, ACTIVATION_SITE_URL, SUPPORT_URL, TWOFA_SITE_URL
+from app.config import SUPPORT_URL, TWOFA_SITE_URL
 from app.emojis import ce, ce_id, plural_ru, strip_custom_emoji_from_markup
+from app.product_types import PRODUCT_TYPES, mode_of
 
 logger = logging.getLogger(__name__)
 
@@ -32,16 +33,22 @@ def build_delivery_keyboard(
     is_code_delivery: bool = False,
     is_account_delivery: bool = False,
     use_ce: bool = True,
+    delivered_keys: list[str] | None = None,
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
+    mode = mode_of(item)
+    keys_list = [k.strip() for k in (delivered_keys or []) if k.strip()]
 
     snippet = (copy_payload or item.get("copy_snippet") or "").strip()
     if snippet and len(snippet) <= 256:
-        copy_label = (
-            "Скопировать аккаунт"
-            if is_account_delivery
-            else ("Скопировать код" if is_code_delivery else "Скопировать товар")
-        )
+        if mode == "accounts" or is_account_delivery:
+            copy_label = "Скопировать аккаунт"
+        elif mode == "links":
+            copy_label = "Скопировать ссылку"
+        elif is_code_delivery:
+            copy_label = "Скопировать код"
+        else:
+            copy_label = "Скопировать товар"
         rows.append(
             [
                 _deliv_btn(
@@ -54,7 +61,21 @@ def build_delivery_keyboard(
             ]
         )
 
-    if is_account_delivery and is_code_delivery:
+    if mode == "links" and len(keys_list) == 1 and keys_list[0].startswith(("http://", "https://")):
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🔗 Открыть ссылку",
+                    url=keys_list[0],
+                    style=ButtonStyle.SUCCESS,
+                )
+            ]
+        )
+
+    has_2fa_key = any(k.count(":") >= 2 for k in keys_list) or (
+        not keys_list and copy_payload.count(":") >= 2
+    )
+    if (mode == "accounts" or is_account_delivery) and is_code_delivery and has_2fa_key:
         rows.append(
             [
                 InlineKeyboardButton(
@@ -64,21 +85,26 @@ def build_delivery_keyboard(
                 )
             ]
         )
-    elif is_code_delivery:
+
+    activation_url = (item.get("activation_url") or "").strip()
+    if activation_url and activation_url.startswith(("http://", "https://")):
         rows.append(
             [
                 InlineKeyboardButton(
                     text="🌐 Активировать на сайте",
-                    url=ACTIVATION_SITE_URL,
+                    url=activation_url,
                     style=ButtonStyle.SUCCESS,
                 )
             ]
         )
+
+    guide_url = (item.get("guide_url") or "").strip()
+    if guide_url and guide_url.startswith(("http://", "https://")):
         rows.append(
             [
                 InlineKeyboardButton(
                     text="📖 Гайд по активации",
-                    url=ACTIVATION_GUIDE_URL,
+                    url=guide_url,
                     style=ButtonStyle.PRIMARY,
                 )
             ]
@@ -118,6 +144,48 @@ def build_delivery_keyboard(
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_waiting_text(
+    item: dict[str, Any],
+    *,
+    order_code: str = "",
+    quantity: int = 1,
+    payment_kind: str = "stars",
+    bonus_earned: int = 0,
+    bonus_spent: int = 0,
+    use_ce: bool = True,
+) -> str:
+    """Нейтральный текст для покупателя, пока заказ находится в обработке (без упоминаний отсутствия товара)."""
+    title = html.escape(item.get("title", "Материал"))
+    code_suffix = f" | <code>#{html.escape(order_code)}</code>" if order_code else ""
+    qty = max(1, int(quantity or 1))
+    qty_str = f" ×{qty}" if qty > 1 else ""
+    head = (
+        f"{ce('check_box', use_ce)} <b>Обмен успешно выполнен!</b>"
+        if payment_kind == "bonus"
+        else f"{ce('check_box', use_ce)} <b>Заказ успешно оплачен!</b>"
+    )
+    lines = [
+        head,
+        "",
+        f"📦 <b>{title}</b>{qty_str}{code_suffix}",
+        "",
+        "⏳ <b>Заказ принят и уже обрабатывается.</b>",
+        "Товар будет автоматически отправлен вам сюда в чат в ближайшее время. Статус — в разделе «Мои покупки».",
+    ]
+    if bonus_earned > 0:
+        lines.append("")
+        lines.append(
+            f"{ce('star', use_ce)} <b>Бонус за покупку: +{bonus_earned} начислен.</b>"
+        )
+    elif bonus_spent > 0:
+        b_word = plural_ru(bonus_spent, ("бонус", "бонуса", "бонусов"))
+        lines.append("")
+        lines.append(
+            f"{ce('star', use_ce)} <b>Списано с бонусного баланса: {bonus_spent} {b_word}.</b>"
+        )
+    return "\n".join(lines)
 
 
 async def _safe_send_html(
@@ -168,9 +236,9 @@ async def deliver_item_content(
 ) -> None:
     """
     Выдача заказа/материала:
-    - платные товары: выдача кодов со склада + кнопка активации на https://neurostore.work.gd/;
-    - если кодов не хватило (delivery_status='waiting_codes'): заказ НЕ отменяется, клиент ждёт авто-выдачу;
-    - бесплатные гайды: файлы, медиа и текст.
+    - платные складские товары (keys / accounts / links): выдача позиций со склада;
+    - платные цифровые товары (digital) и бесплатные гайды: файлы, медиа и текст;
+    - если delivery_status='waiting_codes': заказ в обработке, отправляется нейтральный статус без упоминания отсутствия.
     """
     title = html.escape(item.get("title", "Материал"))
     body = (item.get("content_text") or "").strip()
@@ -178,57 +246,28 @@ async def deliver_item_content(
     file_type = (item.get("file_type") or "").strip()
     keys_list = [k.strip() for k in (delivered_keys or []) if k.strip()]
     code_suffix = f" | <code>#{html.escape(order_code)}</code>" if order_code else ""
-    is_account_item = item.get("stock_mode") == "accounts"
+    mode = mode_of(item)
+    is_account_item = mode == "accounts"
 
-    # Заказ оплачен, но товара на складе не хватило — ждём пополнения (заказ НЕ отменяется)
+    # Заказ оплачен и ждёт обработки (клиент видит нейтральный статус «в обработке»)
     if delivery_status == "waiting_codes":
-        qty = max(1, int(quantity or 1))
-        qty_str = f" ×{qty}" if qty > 1 else ""
-        head = (
-            f"{ce('check_box', use_ce)} <b>Обмен успешно выполнен!</b>"
-            if payment_kind == "bonus"
-            else f"{ce('check_box', use_ce)} <b>Заказ успешно оплачен!</b>"
+        wait_text = build_waiting_text(
+            item,
+            order_code=order_code,
+            quantity=quantity,
+            payment_kind=payment_kind,
+            bonus_earned=bonus_earned,
+            bonus_spent=bonus_spent,
+            use_ce=use_ce,
         )
-        if is_account_item:
-            lines = [
-                head,
-                "",
-                f"📦 <b>{title}</b>{qty_str}{code_suffix}",
-                "",
-                "⏳ <b>Заказ принят — ожидаем пополнение аккаунтов.</b>",
-                "Заказ <b>не отменён</b>, но выполнение может занять некоторое время. Администратор уже получил уведомление и пополняет склад.",
-                "Как только аккаунты поступят, бот <b>автоматически</b> отправит данные для входа вам сюда в чат.",
-            ]
-        else:
-            lines = [
-                head,
-                "",
-                f"📦 <b>{title}</b>{qty_str}{code_suffix}",
-                "",
-                "⏳ <b>Заказ принят — ожидаем пополнение кодов.</b>",
-                "Заказ <b>не отменён</b>, но выполнение может занять некоторое время. Администратор уже получил уведомление и пополняет склад.",
-                "Как только коды поступят, бот <b>автоматически</b> отправит их вам сюда в чат.",
-                "",
-                f'🌐 После получения вы сможете активировать код на сайте: <a href="{ACTIVATION_SITE_URL}">neurostore.work.gd</a>',
-            ]
-        if bonus_earned > 0:
-            lines.append("")
-            lines.append(
-                f"{ce('star', use_ce)} <b>Бонус за покупку: +{bonus_earned} начислен.</b>"
-            )
-        elif bonus_spent > 0:
-            b_word = plural_ru(bonus_spent, ("бонус", "бонуса", "бонусов"))
-            lines.append("")
-            lines.append(
-                f"{ce('star', use_ce)} <b>Списано с бонусного баланса: {bonus_spent} {b_word}.</b>"
-            )
         rows_w: list[list[InlineKeyboardButton]] = []
-        if not is_account_item:
+        guide_url = (item.get("guide_url") or "").strip()
+        if guide_url and guide_url.startswith(("http://", "https://")):
             rows_w.append(
                 [
                     InlineKeyboardButton(
                         text="📖 Гайд по активации",
-                        url=ACTIVATION_GUIDE_URL,
+                        url=guide_url,
                         style=ButtonStyle.PRIMARY,
                     )
                 ]
@@ -265,17 +304,13 @@ async def deliver_item_content(
         await _safe_send_html(
             bot,
             chat_id,
-            "\n".join(lines),
+            wait_text,
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows_w),
         )
         return
 
     if payment_kind == "restock_fulfill":
-        if is_account_item:
-            acc_done = "аккаунт выдан" if len(keys_list) == 1 else "аккаунты выданы"
-            top_title = f"{ce('check_box', use_ce)} <b>Ваш заказ готов — {acc_done}!</b>"
-        else:
-            top_title = f"{ce('check_box', use_ce)} <b>Ваш заказ готов — коды выданы!</b>"
+        top_title = f"{ce('check_box', use_ce)} <b>Ваш заказ готов!</b>"
     elif payment_kind == "bonus":
         top_title = f"{ce('check_box', use_ce)} <b>Обмен успешно выполнен!</b>"
     elif payment_kind in ("stars", "cryptobot", "balance", "manual", "trc20", "bep20", "binance_uid"):
@@ -294,37 +329,29 @@ async def deliver_item_content(
     if keys_list:
         joined = "\n".join(keys_list)
         copy_target = keys_list[0] if len(keys_list) == 1 else joined[:256]
+        tinfo = PRODUCT_TYPES[mode]
+        heading = (
+            tinfo["heading_one"]
+            if len(keys_list) == 1
+            else f"{tinfo['heading_many']} ({len(keys_list)} шт.):"
+        )
+        lines.append("")
+        lines.append(f"{ce('green_dot', use_ce)} <b>{heading}</b>")
+        lines.append(f"<code>{html.escape(joined)}</code>")
+
         if is_account_item:
-            acc_heading = (
-                "Данные вашего готового аккаунта:"
-                if len(keys_list) == 1
-                else f"Данные ваших готовых аккаунтов ({len(keys_list)} шт.):"
-            )
-            lines.append("")
-            lines.append(f"{ce('green_dot', use_ce)} <b>{acc_heading}</b>")
-            lines.append(f"<code>{html.escape(joined)}</code>")
             lines.append("")
             lines.append(
-                "🔐 <b>Как войти в аккаунт:</b>\n"
-                "1. Введите <b>Gmail</b> и <b>пароль</b> на странице входа Google.\n"
-                f'2. Когда Google запросит код 2FA — откройте <a href="{TWOFA_SITE_URL}">2fa.fun</a>, вставьте <b>ключ 2FA</b> и скопируйте 6-значный код.\n'
-                "3. Введите полученный код для входа.\n"
-                "‼️ <i>Не удаляйте платёжную карту из аккаунта — иначе подписка слетит.</i>"
+                "🔐 <b>Формат:</b> <code>логин:пароль:ключ 2FA</code>.\n"
+                f'Если сервис запросит код 2FA — откройте <a href="{TWOFA_SITE_URL}">2fa.fun</a>, '
+                "вставьте ключ и введите 6-значный код."
             )
-        else:
-            code_heading = (
-                "Ваш код для активации:"
-                if len(keys_list) == 1
-                else f"Ваши коды для активации ({len(keys_list)} шт.):"
-            )
-            lines.append("")
-            lines.append(f"{ce('green_dot', use_ce)} <b>{code_heading}</b>")
-            lines.append(f"<code>{html.escape(joined)}</code>")
+
+        activation_url = (item.get("activation_url") or "").strip()
+        if activation_url and activation_url.startswith(("http://", "https://")):
             lines.append("")
             lines.append(
-                f'🌐 <b>Активация:</b> перейдите на наш сайт '
-                f'<a href="{ACTIVATION_SITE_URL}">neurostore.work.gd</a> и введите полученный код.\n'
-                f"⏳ <i>Активация на сайте может занять некоторое время (обычно 5–15 мин., в часы нагрузки — дольше).</i>"
+                f'🌐 <b>Активация:</b> <a href="{html.escape(activation_url, quote=True)}">{html.escape(activation_url)}</a>'
             )
     elif body:
         lines.append("")
@@ -355,6 +382,7 @@ async def deliver_item_content(
         is_code_delivery=is_code_delivery,
         is_account_delivery=is_account_item,
         use_ce=use_ce,
+        delivered_keys=keys_list,
     )
 
     if not file_id:
@@ -426,8 +454,9 @@ async def notify_admins_missing_codes(
     buyer_username: str = "",
     stock_mode: str = "keys",
 ) -> None:
-    """Уведомляет админов, что заказ оплачен, но на складе не хватает кодов/аккаунтов (заказ НЕ отменяется)."""
-    is_acc = stock_mode == "accounts"
+    """Уведомляет админов, что заказ оплачен, но на складе не хватает позиций (заказ НЕ отменяется)."""
+    mode = mode_of(stock_mode)
+    tinfo = PRODUCT_TYPES[mode]
     uname = f"@{buyer_username}" if buyer_username else "без @username"
     qty = max(1, int(quantity or 1))
     miss = max(1, int(missing_count or qty))
@@ -437,9 +466,9 @@ async def notify_admins_missing_codes(
         if reserved > 0
         else f"×{qty} (<b>не хватает: {miss} шт.</b>)"
     )
-    noun_gen = "готовых аккаунтов" if is_acc else "кодов"
-    noun_acc = "аккаунты" if is_acc else "коды"
-    btn_label = "👤 Пополнить аккаунты" if is_acc else "📦 Пополнить коды"
+    noun_gen = tinfo["plural_gen"]
+    noun_acc = tinfo["plural_acc"]
+    btn_label = f"{tinfo['short_icon']} Пополнить {noun_acc}"
     text = (
         f"🚨 <b>Нет {noun_gen} на складе для заказа <code>#{html.escape(order_code)}</code>!</b>\n\n"
         f"• <b>Товар:</b> <b>{html.escape(item_title)}</b> — {stock_detail}\n"

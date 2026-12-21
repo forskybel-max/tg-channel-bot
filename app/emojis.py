@@ -94,6 +94,32 @@ def item_icon_for_button(item: dict, use_ce: bool = True) -> tuple[str | None, s
     return ce_id(key, enabled=use_ce), fb
 
 
+def category_icon_for_button(cat: dict, use_ce: bool = True) -> tuple[str | None, str]:
+    """Возвращает (icon_custom_emoji_id, fallback_prefix) для кнопки категории."""
+    raw_icon = str(cat.get("icon") or "").strip()
+    if raw_icon:
+        if raw_icon.isdigit() and len(raw_icon) >= 10:
+            return (raw_icon if use_ce else None), "📁"
+        return None, raw_icon
+    is_shop = cat.get("section") == "shop"
+    key = "pink_bags" if is_shop else "folder"
+    fb = "🛍" if is_shop else "📁"
+    return ce_id(key, enabled=use_ce), fb
+
+
+def category_icon_html(cat: dict, use_ce: bool = True) -> str:
+    """Возвращает HTML-иконку категории для заголовка экрана."""
+    raw_icon = str(cat.get("icon") or "").strip()
+    if raw_icon:
+        if raw_icon.isdigit() and len(raw_icon) >= 10:
+            if use_ce:
+                return f'<tg-emoji emoji-id="{raw_icon}">📁</tg-emoji>'
+            return "📁"
+        return raw_icon
+    key = "pink_bags" if cat.get("section") == "shop" else "folder"
+    return ce(key, use_ce)
+
+
 def ce(key: str, enabled: bool = True) -> str:
     """Возвращает HTML-тег анимированного кастомного эмодзи <tg-emoji> или обычный эмодзи."""
     cid, fallback = CUSTOM_EMOJI_MAP.get(key, ("", "•"))

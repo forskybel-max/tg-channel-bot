@@ -8,11 +8,14 @@ from urllib.parse import urlparse
 import asyncpg
 
 from app.config import (
+    ACTIVATION_GUIDE_URL,
+    ACTIVATION_SITE_URL,
     DEFAULT_INFO_TEXT,
     DEFAULT_MAX_TX_RUB,
     DEFAULT_VERIFICATION_CODE,
     DEFAULT_WELCOME_TEXT,
 )
+from app.product_types import is_stock_based
 
 ALLOWED_ITEM_FIELDS = {
     "category_id",
@@ -32,8 +35,17 @@ ALLOWED_ITEM_FIELDS = {
     "price_stars",
     "price_bonus_stars",
     "bulk_discounts_json",
+    "activation_url",
+    "guide_url",
     "is_active",
     "sort_order",
+}
+
+ALLOWED_CATEGORY_FIELDS = {
+    "title",
+    "icon",
+    "sort_order",
+    "is_active",
 }
 
 ORDER_CODE_ALPHABET = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
@@ -122,9 +134,15 @@ class Database:
                     id SERIAL PRIMARY KEY,
                     title TEXT NOT NULL,
                     section TEXT NOT NULL DEFAULT 'guides',
+                    icon TEXT NOT NULL DEFAULT '',
+                    is_active BOOLEAN NOT NULL DEFAULT TRUE,
                     sort_order INTEGER NOT NULL DEFAULT 0,
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 );
+
+                ALTER TABLE categories
+                    ADD COLUMN IF NOT EXISTS icon TEXT NOT NULL DEFAULT '',
+                    ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
 
                 CREATE TABLE IF NOT EXISTS items (
                     id SERIAL PRIMARY KEY,
@@ -144,6 +162,8 @@ class Database:
                     price_stars INTEGER NOT NULL DEFAULT 0,
                     price_bonus_stars INTEGER NOT NULL DEFAULT 0,
                     bulk_discounts_json TEXT NOT NULL DEFAULT '[]',
+                    activation_url TEXT NOT NULL DEFAULT '',
+                    guide_url TEXT NOT NULL DEFAULT '',
                     claims_count INTEGER NOT NULL DEFAULT 0,
                     is_active BOOLEAN NOT NULL DEFAULT TRUE,
                     sort_order INTEGER NOT NULL DEFAULT 0,
@@ -156,11 +176,13 @@ class Database:
                     ADD COLUMN IF NOT EXISTS price_usd_cents INTEGER NOT NULL DEFAULT 0,
                     ADD COLUMN IF NOT EXISTS instruction_text TEXT NOT NULL DEFAULT '',
                     ADD COLUMN IF NOT EXISTS price_bonus_stars INTEGER NOT NULL DEFAULT 0,
-                    ADD COLUMN IF NOT EXISTS bulk_discounts_json TEXT NOT NULL DEFAULT '[]';
+                    ADD COLUMN IF NOT EXISTS bulk_discounts_json TEXT NOT NULL DEFAULT '[]',
+                    ADD COLUMN IF NOT EXISTS activation_url TEXT NOT NULL DEFAULT '',
+                    ADD COLUMN IF NOT EXISTS guide_url TEXT NOT NULL DEFAULT '';
 
                 UPDATE items
                 SET stock_mode = 'keys'
-                WHERE is_paid = TRUE AND stock_mode NOT IN ('keys', 'accounts');
+                WHERE is_paid = TRUE AND stock_mode NOT IN ('keys', 'accounts', 'links', 'digital');
 
                 UPDATE items
                 SET stock_mode = 'keys'
@@ -264,6 +286,8 @@ class Database:
             defaults = {
                 "welcome_text": DEFAULT_WELCOME_TEXT,
                 "welcome_photo_id": "",
+                "catalog_photo_id": "",
+                "guides_photo_id": "",
                 "info_text": DEFAULT_INFO_TEXT,
                 "require_sub": "1" if default_channel_id else "0",
                 "channel_id": default_channel_id,
@@ -309,6 +333,23 @@ class Database:
                     "INSERT INTO bot_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING",
                     k,
                     v,
+                )
+
+            migr_links = await conn.fetchval(
+                "SELECT value FROM bot_settings WHERE key = 'migr_item_links_v1'"
+            )
+            if not migr_links:
+                await conn.execute(
+                    """
+                    UPDATE items
+                    SET activation_url = $1, guide_url = $2
+                    WHERE stock_mode = 'keys' AND activation_url = '' AND guide_url = ''
+                    """,
+                    ACTIVATION_SITE_URL,
+                    ACTIVATION_GUIDE_URL,
+                )
+                await conn.execute(
+                    "INSERT INTO bot_settings (key, value) VALUES ('migr_item_links_v1', '1') ON CONFLICT (key) DO NOTHING"
                 )
 
     # --- Настройки (с in-memory кэшем на 60 сек) ---
@@ -557,7 +598,7 @@ class Database:
                 if not item or not item["is_active"]:
                     return False, "unavailable", None
 
-                is_keys = item["stock_mode"] in ("keys", "accounts") or bool(item["is_paid"])
+                is_keys = is_stock_based(item)
                 if not is_keys:
                     already = await conn.fetchval(
                         "SELECT 1 FROM user_items WHERE user_id = $1 AND item_id = $2",
@@ -692,7 +733,7 @@ class Database:
                 if not item or not item["is_active"]:
                     return False, "unavailable", None
 
-                is_keys = item["stock_mode"] in ("keys", "accounts") or bool(item["is_paid"])
+                is_keys = is_stock_based(item)
                 if not is_keys:
                     qty = 1
 
@@ -927,17 +968,32 @@ class Database:
 
     # --- Категории ---
 
-    async def create_category(self, title: str, section: str = "guides") -> int:
+    async def create_category(
+        self, title: str, section: str = "guides", icon: str = ""
+    ) -> int:
         pool = self._require_pool()
         cat_id = await pool.fetchval(
-            "INSERT INTO categories (title, section) VALUES ($1, $2) RETURNING id",
+            """
+            INSERT INTO categories (title, section, icon, sort_order)
+            VALUES (
+                $1,
+                $2,
+                $3,
+                COALESCE((SELECT MAX(sort_order) FROM categories WHERE section = $2), 0) + 1
+            )
+            RETURNING id
+            """,
             title.strip(),
             section,
+            (icon or "").strip(),
         )
         return int(cat_id)
 
     async def get_categories(
-        self, section: str | None = None, only_with_active_items: bool = False
+        self,
+        section: str | None = None,
+        only_with_active_items: bool = False,
+        include_hidden: bool = True,
     ) -> list[dict[str, Any]]:
         pool = self._require_pool()
         is_paid_filter = None
@@ -946,16 +1002,17 @@ class Database:
         elif section == "shop":
             is_paid_filter = True
 
+        active_clause = "" if include_hidden else "AND c.is_active = TRUE"
         if section:
             rows = await pool.fetch(
-                """
+                f"""
                 SELECT c.*,
                        COUNT(i.id) FILTER (
                            WHERE i.is_active = TRUE AND ($2::boolean IS NULL OR i.is_paid = $2)
                        ) AS active_count
                 FROM categories c
                 LEFT JOIN items i ON i.category_id = c.id
-                WHERE c.section = $1
+                WHERE c.section = $1 {active_clause}
                 GROUP BY c.id
                 ORDER BY c.sort_order ASC, c.id ASC
                 """,
@@ -963,12 +1020,14 @@ class Database:
                 is_paid_filter,
             )
         else:
+            where_all = "" if include_hidden else "WHERE c.is_active = TRUE"
             rows = await pool.fetch(
-                """
+                f"""
                 SELECT c.*,
                        COUNT(i.id) FILTER (WHERE i.is_active = TRUE) AS active_count
                 FROM categories c
                 LEFT JOIN items i ON i.category_id = c.id
+                {where_all}
                 GROUP BY c.id
                 ORDER BY c.section ASC, c.sort_order ASC, c.id ASC
                 """
@@ -983,6 +1042,160 @@ class Database:
         pool = self._require_pool()
         row = await pool.fetchrow("SELECT * FROM categories WHERE id = $1", cat_id)
         return dict(row) if row else None
+
+    async def update_category_field(
+        self, cat_id: int, field: str, value: Any
+    ) -> None:
+        if field not in ALLOWED_CATEGORY_FIELDS:
+            raise ValueError(f"Forbidden category field update: {field}")
+        pool = self._require_pool()
+        await pool.execute(
+            f"UPDATE categories SET {field} = $1 WHERE id = $2",
+            value,
+            cat_id,
+        )
+
+    async def move_category(self, cat_id: int, direction: int) -> bool:
+        """Сдвигает категорию вверх (direction < 0) или вниз (direction > 0) внутри её раздела."""
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    "SELECT id, section FROM categories WHERE id = $1", cat_id
+                )
+                if not row:
+                    return False
+                section = row["section"]
+                rows = await conn.fetch(
+                    """
+                    SELECT id, sort_order
+                    FROM categories
+                    WHERE section = $1
+                    ORDER BY sort_order ASC, id ASC
+                    FOR UPDATE
+                    """,
+                    section,
+                )
+                if len(rows) < 2:
+                    return False
+
+                orders = [int(r["sort_order"]) for r in rows]
+                if len(set(orders)) < len(orders):
+                    for idx_num, r in enumerate(rows, start=1):
+                        await conn.execute(
+                            "UPDATE categories SET sort_order = $1 WHERE id = $2",
+                            idx_num,
+                            int(r["id"]),
+                        )
+                    orders = list(range(1, len(rows) + 1))
+
+                ids = [int(r["id"]) for r in rows]
+                if cat_id not in ids:
+                    return False
+                pos = ids.index(cat_id)
+                target = pos - 1 if direction < 0 else pos + 1
+                if target < 0 or target >= len(ids):
+                    return False
+
+                await conn.execute(
+                    "UPDATE categories SET sort_order = $1 WHERE id = $2",
+                    orders[target],
+                    ids[pos],
+                )
+                await conn.execute(
+                    "UPDATE categories SET sort_order = $1 WHERE id = $2",
+                    orders[pos],
+                    ids[target],
+                )
+                return True
+
+    async def seed_ai_categories(self) -> int:
+        """Создаёт недостающие категории ИИ-сервисов в разделе 'shop'. Возвращает число созданных."""
+        preset = [
+            ("Google AI", "✨"),
+            ("ChatGPT", "🤖"),
+            ("Claude", "🧡"),
+            ("Perplexity", "🔎"),
+            ("Grok", "⚡"),
+            ("Midjourney", "🎨"),
+            ("CapCut", "🎬"),
+            ("Spotify", "🎵"),
+            ("Прокси", "🌐"),
+            ("Разное", "🧩"),
+        ]
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                existing_rows = await conn.fetch(
+                    "SELECT lower(title) AS t FROM categories WHERE section = 'shop'"
+                )
+                existing = {str(r["t"]) for r in existing_rows}
+                max_order = int(
+                    await conn.fetchval(
+                        "SELECT COALESCE(MAX(sort_order), 0) FROM categories WHERE section = 'shop'"
+                    )
+                    or 0
+                )
+                created = 0
+                for title, icon in preset:
+                    if title.lower() in existing:
+                        continue
+                    max_order += 1
+                    await conn.execute(
+                        """
+                        INSERT INTO categories (title, section, icon, sort_order, is_active)
+                        VALUES ($1, 'shop', $2, $3, TRUE)
+                        """,
+                        title,
+                        icon,
+                        max_order,
+                    )
+                    existing.add(title.lower())
+                    created += 1
+                return created
+
+    async def auto_assign_items_by_keywords(self) -> int:
+        """Назначает категории платным товарам без категории по ключевым словам в названии."""
+        rules: list[tuple[tuple[str, ...], str]] = [
+            (("google", "gemini"), "google ai"),
+            (("gpt", "openai", "chatgpt", "sora"), "chatgpt"),
+            (("claude", "anthropic"), "claude"),
+            (("perplexity",), "perplexity"),
+            (("grok",), "grok"),
+            (("midjourney",), "midjourney"),
+            (("capcut",), "capcut"),
+            (("spotify",), "spotify"),
+            (("proxy", "прокси"), "прокси"),
+        ]
+        pool = self._require_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                cat_rows = await conn.fetch(
+                    "SELECT id, lower(title) AS t FROM categories WHERE section = 'shop'"
+                )
+                cat_map = {str(r["t"]): int(r["id"]) for r in cat_rows}
+                if not cat_map:
+                    return 0
+
+                item_rows = await conn.fetch(
+                    "SELECT id, title FROM items WHERE is_paid = TRUE AND category_id IS NULL"
+                )
+                assigned = 0
+                for it in item_rows:
+                    title_l = str(it["title"] or "").lower()
+                    matched_cat_id: int | None = None
+                    for keywords, cat_key in rules:
+                        if cat_key in cat_map and any(kw in title_l for kw in keywords):
+                            matched_cat_id = cat_map[cat_key]
+                            break
+                    if matched_cat_id is not None:
+                        await conn.execute(
+                            "UPDATE items SET category_id = $1 WHERE id = $2",
+                            matched_cat_id,
+                            int(it["id"]),
+                        )
+                        assigned += 1
+                return assigned
 
     async def delete_category(self, cat_id: int) -> None:
         pool = self._require_pool()
@@ -1007,6 +1220,9 @@ class Database:
         price_rub: int = 0,
         price_stars: int = 0,
         price_bonus_stars: int = 0,
+        is_active: bool = True,
+        activation_url: str = "",
+        guide_url: str = "",
     ) -> int:
         pool = self._require_pool()
         item_id = await pool.fetchval(
@@ -1014,9 +1230,10 @@ class Database:
             INSERT INTO items (
                 category_id, title, description, cover_photo_id,
                 content_text, instruction_text, file_id, file_type, copy_snippet,
-                stock_mode, is_paid, price_usd_cents, price_rub, price_stars, price_bonus_stars, is_active
+                stock_mode, is_paid, price_usd_cents, price_rub, price_stars, price_bonus_stars,
+                activation_url, guide_url, is_active
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, TRUE)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
             RETURNING id
             """,
             category_id,
@@ -1034,8 +1251,37 @@ class Database:
             max(0, int(price_rub)),
             max(0, int(price_stars)),
             max(0, int(price_bonus_stars)),
+            (activation_url or "").strip(),
+            (guide_url or "").strip(),
+            bool(is_active),
         )
         return int(item_id)
+
+    async def duplicate_item(self, item_id: int) -> int | None:
+        """Создаёт скрытую копию товара без склада и счётчиков."""
+        pool = self._require_pool()
+        new_id = await pool.fetchval(
+            """
+            INSERT INTO items (
+                category_id, title, description, cover_photo_id, icon_emoji_id,
+                content_text, instruction_text, file_id, file_type, copy_snippet,
+                stock_mode, is_paid, price_usd_cents, price_rub, price_stars,
+                price_bonus_stars, bulk_discounts_json, activation_url, guide_url,
+                claims_count, is_active, sort_order
+            )
+            SELECT
+                category_id, title || ' (копия)', description, cover_photo_id, icon_emoji_id,
+                content_text, instruction_text, file_id, file_type, copy_snippet,
+                stock_mode, is_paid, price_usd_cents, price_rub, price_stars,
+                price_bonus_stars, bulk_discounts_json, activation_url, guide_url,
+                0, FALSE, sort_order
+            FROM items
+            WHERE id = $1
+            RETURNING id
+            """,
+            item_id,
+        )
+        return int(new_id) if new_id is not None else None
 
     async def update_item_field(self, item_id: int, field: str, value: Any) -> None:
         if field not in ALLOWED_ITEM_FIELDS:
@@ -1254,6 +1500,85 @@ class Database:
             LEFT JOIN categories c ON c.id = i.category_id
             ORDER BY i.is_paid ASC, i.sort_order ASC, i.id DESC
             """
+        )
+        return [dict(r) for r in rows]
+
+    async def get_items_admin_page(
+        self,
+        offset: int = 0,
+        limit: int = 15,
+        category_id: int | None = None,
+        query: str = "",
+    ) -> tuple[list[dict[str, Any]], int]:
+        pool = self._require_pool()
+        conditions: list[str] = []
+        params: list[Any] = []
+
+        if category_id is not None:
+            if category_id == 0:
+                conditions.append("i.category_id IS NULL")
+            else:
+                params.append(int(category_id))
+                conditions.append(f"i.category_id = ${len(params)}")
+
+        q = (query or "").strip()
+        if q:
+            q_num = q.lstrip("#")
+            if q_num.isdigit():
+                params.append(int(q_num))
+                conditions.append(f"i.id = ${len(params)}")
+            else:
+                params.append(f"%{q}%")
+                conditions.append(f"i.title ILIKE ${len(params)}")
+
+        where_sql = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+        total = int(
+            await pool.fetchval(
+                f"SELECT COUNT(*) FROM items i {where_sql}",
+                *params,
+            )
+            or 0
+        )
+
+        lim_idx = len(params) + 1
+        off_idx = len(params) + 2
+        rows = await pool.fetch(
+            f"""
+            SELECT i.*,
+                   c.title AS category_title,
+                   (SELECT COUNT(*) FROM item_stock s WHERE s.item_id = i.id AND s.is_sold = FALSE) AS stock_count
+            FROM items i
+            LEFT JOIN categories c ON c.id = i.category_id
+            {where_sql}
+            ORDER BY i.is_paid DESC, i.sort_order ASC, i.id DESC
+            LIMIT ${lim_idx} OFFSET ${off_idx}
+            """,
+            *params,
+            max(1, int(limit)),
+            max(0, int(offset)),
+        )
+        return [dict(r) for r in rows], total
+
+    async def search_catalog_items(
+        self, query: str, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        q = (query or "").strip()
+        if not q:
+            return []
+        pool = self._require_pool()
+        pattern = f"%{q}%"
+        rows = await pool.fetch(
+            """
+            SELECT i.*,
+                   (SELECT COUNT(*) FROM item_stock s WHERE s.item_id = i.id AND s.is_sold = FALSE) AS stock_count
+            FROM items i
+            WHERE i.is_active = TRUE
+              AND (i.title ILIKE $1 OR i.description ILIKE $1)
+            ORDER BY i.is_paid DESC, i.sort_order ASC, i.id DESC
+            LIMIT $2
+            """,
+            pattern,
+            max(1, int(limit)),
         )
         return [dict(r) for r in rows]
 
@@ -1523,9 +1848,7 @@ class Database:
                         order["item_id"],
                     )
                     qty = max(1, int(order.get("quantity") or 1))
-                    is_keys = bool(item_row) and (
-                        item_row["stock_mode"] in ("keys", "accounts") or bool(item_row["is_paid"])
-                    )
+                    is_keys = bool(item_row) and is_stock_based(item_row)
                     if is_keys:
                         stock_rows = await conn.fetch(
                             """
@@ -1703,9 +2026,7 @@ class Database:
                         order["item_id"],
                     )
                     qty = max(1, int(order.get("quantity") or 1))
-                    is_keys = bool(item_row) and (
-                        item_row["stock_mode"] in ("keys", "accounts") or bool(item_row["is_paid"])
-                    )
+                    is_keys = bool(item_row) and is_stock_based(item_row)
                     if is_keys:
                         stock_rows = await conn.fetch(
                             """
