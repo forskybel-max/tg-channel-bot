@@ -145,7 +145,7 @@ def _build_restock_message(
     price_str = format_price_badge(item, settings)
 
     lines = [
-        f"{ce('megaphone', use_ce)} <b>Пополнение товара</b>\n",
+        f"{ce('speaker', use_ce)} <b>Пополнение товара</b>\n",
         f"{item_icon_html(item, use_ce=use_ce)} <b>{html.escape(item['title'])}</b>",
     ]
     if added_count > 0:
