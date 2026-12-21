@@ -18,14 +18,14 @@ async def run_smoke() -> None:
         await db.init_schema()
         await db.init_schema()
 
-        # 2. Шаблон ИИ-категорий
+        # 2. Шаблон категорий магазина
         created_first = await db.seed_ai_categories()
-        assert created_first == 10, f"Expected 10 seeded categories, got {created_first}"
+        assert created_first == 9, f"Expected 9 seeded categories, got {created_first}"
         created_second = await db.seed_ai_categories()
         assert created_second == 0, f"Expected 0 on second seed, got {created_second}"
 
         cats = await db.get_categories(section="shop", include_hidden=True)
-        assert len(cats) == 10
+        assert len(cats) == 9
         first_id, second_id = cats[0]["id"], cats[1]["id"]
 
         # 3. Перемещение категорий

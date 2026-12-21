@@ -1409,42 +1409,21 @@ def build_admin_item_manage_kb(
     mode = mode_of(item)
     tinfo = PRODUCT_TYPES[mode]
     stock_based = is_stock_based(item)
-    paid_label = (
-        "🛒 Раздел: Каталог (в Гайды)"
-        if is_paid
-        else "📘 Раздел: Гайды (в Каталог)"
-    )
     stock_cnt = int(item.get("stock_count") or 0)
-    usd_str = fmt_usd(int(item.get("price_usd_cents") or 0))
-    sort_ord = int(item.get("sort_order") or 0)
 
     rows: list[list[InlineKeyboardButton]] = []
     if stock_based:
-        noun_acc = tinfo["plural_acc"]
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"{tinfo['short_icon']} Пополнить {noun_acc} ({stock_cnt} шт.)"[:64],
+                    text=f"{tinfo['short_icon']} Пополнить ({stock_cnt} шт.)"[:64],
                     callback_data=f"adm:stock_add:{item_id}",
                     style=ButtonStyle.SUCCESS,
                 ),
                 InlineKeyboardButton(
-                    text=f"🗂 {noun_acc.capitalize()} в базе"[:64],
+                    text=f"🗂 Склад ({stock_cnt})"[:64],
                     callback_data=f"adm:stock_list:{item_id}:0",
                     style=ButtonStyle.PRIMARY,
-                ),
-            ]
-        )
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text="📣 Уведомить о пополнении",
-                    callback_data=f"adm:restock_ask:{item_id}:{stock_cnt}",
-                    style=ButtonStyle.PRIMARY,
-                ),
-                InlineKeyboardButton(
-                    text="🔗 Ссылка для поста",
-                    copy_text=CopyTextButton(text=deep_link),
                 ),
             ]
         )
@@ -1452,90 +1431,139 @@ def build_admin_item_manage_kb(
         rows.append(
             [
                 InlineKeyboardButton(
-                    text="🔗 Ссылка для поста",
-                    copy_text=CopyTextButton(text=deep_link),
+                    text="📄 Текст выдачи",
+                    callback_data=f"adm:item_edit:{item_id}:content_text",
                     style=ButtonStyle.PRIMARY,
-                )
+                ),
+                InlineKeyboardButton(
+                    text="📎 Файл выдачи",
+                    callback_data=f"adm:item_file:{item_id}",
+                    style=ButtonStyle.PRIMARY,
+                ),
             ]
         )
-
-    rows.extend(
-        [
-            [
-                InlineKeyboardButton(
-                    text="👁 Предпросмотр выдачи",
-                    callback_data=f"adm:item_test:{item_id}",
-                ),
-                InlineKeyboardButton(
-                    text=active_label,
-                    callback_data=f"adm:item_toggle_active:{item_id}",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    text=paid_label,
-                    callback_data=f"adm:item_toggle_paid:{item_id}",
-                )
-            ],
-        ]
-    )
 
     if is_paid:
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"🔄 Тип: {tinfo['label']}"[:64],
-                    callback_data=f"adm:item_type:{item_id}",
+                    text="📝 Текст и вид",
+                    callback_data=f"adm:item_tab:{item_id}:text",
+                ),
+                InlineKeyboardButton(
+                    text="💰 Цены и опт",
+                    callback_data=f"adm:item_tab:{item_id}:prices",
+                ),
+            ]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="⚙️ Параметры",
+                    callback_data=f"adm:item_tab:{item_id}:opts",
+                ),
+                InlineKeyboardButton(
+                    text="👁 Как у клиента",
+                    callback_data=f"adm:item_preview:{item_id}",
+                ),
+            ]
+        )
+        second_action = (
+            InlineKeyboardButton(
+                text="📣 Пополнение",
+                callback_data=f"adm:restock_ask:{item_id}:{stock_cnt}",
+            )
+            if stock_based
+            else InlineKeyboardButton(
+                text="🔗 Ссылка",
+                copy_text=CopyTextButton(text=deep_link),
+            )
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=active_label,
+                    callback_data=f"adm:item_toggle_active:{item_id}",
+                ),
+                second_action,
+            ]
+        )
+    else:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="📝 Текст и вид",
+                    callback_data=f"adm:item_tab:{item_id}:text",
+                ),
+                InlineKeyboardButton(
+                    text="⚙️ Параметры",
+                    callback_data=f"adm:item_tab:{item_id}:opts",
+                ),
+            ]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="👁 Как у клиента",
+                    callback_data=f"adm:item_preview:{item_id}",
+                ),
+                InlineKeyboardButton(
+                    text="🔗 Ссылка для поста",
+                    copy_text=CopyTextButton(text=deep_link),
+                ),
+            ]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=active_label,
+                    callback_data=f"adm:item_toggle_active:{item_id}",
                 )
             ]
         )
-        rows.extend(
+
+    rows.append(
+        [InlineKeyboardButton(text="⬅️ К товарам", callback_data="adm:items:0")]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_admin_item_text_kb(item: dict[str, Any]) -> InlineKeyboardMarkup:
+    item_id = item["id"]
+    is_paid = bool(item.get("is_paid"))
+    stock_based = is_stock_based(item)
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text="✏️ Название",
+                callback_data=f"adm:item_edit:{item_id}:title",
+            ),
+            InlineKeyboardButton(
+                text="📝 Описание",
+                callback_data=f"adm:item_edit:{item_id}:description",
+                style=ButtonStyle.PRIMARY,
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text="🖼 Обложка",
+                callback_data=f"adm:item_cover:{item_id}",
+            ),
+            InlineKeyboardButton(
+                text="✨ Иконка",
+                callback_data=f"adm:item_icon:{item_id}",
+            ),
+        ],
+    ]
+    if is_paid:
+        rows.append(
             [
-                [
-                    InlineKeyboardButton(
-                        text=f"💲 Цена USD ({usd_str})",
-                        callback_data=f"adm:item_edit:{item_id}:price_usd_cents",
-                        style=ButtonStyle.PRIMARY,
-                    ),
-                    InlineKeyboardButton(
-                        text=f"⭐️ TG Stars ({item.get('price_stars', 0)})",
-                        callback_data=f"adm:item_edit:{item_id}:price_stars",
-                    ),
-                ],
-                [
-                    InlineKeyboardButton(
-                        text=f"🎁 Бонусами ({item.get('price_bonus_stars', 0)} ⭐️)",
-                        callback_data=f"adm:item_edit:{item_id}:price_bonus_stars",
-                    ),
-                    InlineKeyboardButton(
-                        text=f"💳 Рублями ({item.get('price_rub', 0)} ₽)",
-                        callback_data=f"adm:item_edit:{item_id}:price_rub",
-                    ),
-                ],
+                InlineKeyboardButton(
+                    text="📋 Инструкция",
+                    callback_data=f"adm:item_edit:{item_id}:instruction_text",
+                )
             ]
         )
-        if stock_based:
-            rows.append(
-                [
-                    InlineKeyboardButton(
-                        text="🏷 Оптовые скидки",
-                        callback_data=f"adm:item_edit:{item_id}:bulk_discounts_json",
-                    ),
-                    InlineKeyboardButton(
-                        text="📁 Инструкция к товару",
-                        callback_data=f"adm:item_edit:{item_id}:instruction_text",
-                    ),
-                ]
-            )
-        else:
-            rows.append(
-                [
-                    InlineKeyboardButton(
-                        text="📁 Инструкция к товару",
-                        callback_data=f"adm:item_edit:{item_id}:instruction_text",
-                    )
-                ]
-            )
         rows.append(
             [
                 InlineKeyboardButton(
@@ -1548,46 +1576,99 @@ def build_admin_item_manage_kb(
                 ),
             ]
         )
-
-    rows.append(
-        [
-            InlineKeyboardButton(
-                text="✏️ Название",
-                callback_data=f"adm:item_edit:{item_id}:title",
-            ),
-            InlineKeyboardButton(
-                text="📝 Описание",
-                callback_data=f"adm:item_edit:{item_id}:description",
-            ),
-        ]
-    )
-
     if not stock_based:
         rows.append(
             [
                 InlineKeyboardButton(
-                    text="📄 Текст внутри",
+                    text="📄 Текст выдачи",
                     callback_data=f"adm:item_edit:{item_id}:content_text",
                 ),
                 InlineKeyboardButton(
-                    text="📎 Файл внутри",
+                    text="📎 Файл выдачи",
                     callback_data=f"adm:item_file:{item_id}",
                 ),
             ]
         )
-
-    rows.extend(
+    rows.append(
         [
+            InlineKeyboardButton(
+                text="👁 Как у клиента",
+                callback_data=f"adm:item_preview:{item_id}",
+            ),
+            InlineKeyboardButton(
+                text="⬅️ К товару",
+                callback_data=f"adm:item:{item_id}",
+            ),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_admin_item_prices_kb(item: dict[str, Any]) -> InlineKeyboardMarkup:
+    item_id = item["id"]
+    usd_str = fmt_usd(int(item.get("price_usd_cents") or 0))
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text=f"💲 USD ({usd_str})",
+                callback_data=f"adm:item_edit:{item_id}:price_usd_cents",
+                style=ButtonStyle.PRIMARY,
+            ),
+            InlineKeyboardButton(
+                text=f"💳 Рубли ({item.get('price_rub', 0)} ₽)",
+                callback_data=f"adm:item_edit:{item_id}:price_rub",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text=f"⭐️ Stars ({item.get('price_stars', 0)})",
+                callback_data=f"adm:item_edit:{item_id}:price_stars",
+            ),
+            InlineKeyboardButton(
+                text=f"🎁 Бонусы ({item.get('price_bonus_stars', 0)} ⭐️)",
+                callback_data=f"adm:item_edit:{item_id}:price_bonus_stars",
+            ),
+        ],
+    ]
+    if is_stock_based(item):
+        rows.append(
             [
                 InlineKeyboardButton(
-                    text="🖼 Обложка",
-                    callback_data=f"adm:item_cover:{item_id}",
-                ),
+                    text="🏷 Оптовые скидки",
+                    callback_data=f"adm:item_edit:{item_id}:bulk_discounts_json",
+                )
+            ]
+        )
+    rows.append(
+        [InlineKeyboardButton(text="⬅️ К товару", callback_data=f"adm:item:{item_id}")]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_admin_item_opts_kb(
+    item: dict[str, Any], bot_username: str
+) -> InlineKeyboardMarkup:
+    item_id = item["id"]
+    is_paid = bool(item.get("is_paid"))
+    mode = mode_of(item)
+    tinfo = PRODUCT_TYPES[mode]
+    sort_ord = int(item.get("sort_order") or 0)
+    deep_link = f"https://t.me/{bot_username}?start=item_{item_id}"
+    paid_label = "📘 В Гайды" if is_paid else "🛒 В Каталог"
+
+    rows: list[list[InlineKeyboardButton]] = []
+    if is_paid:
+        rows.append(
+            [
                 InlineKeyboardButton(
-                    text="✨ Иконка товара",
-                    callback_data=f"adm:item_icon:{item_id}",
-                ),
-            ],
+                    text=f"🔄 Тип: {tinfo['label']}"[:64],
+                    callback_data=f"adm:item_type:{item_id}",
+                    style=ButtonStyle.PRIMARY,
+                )
+            ]
+        )
+    rows.extend(
+        [
             [
                 InlineKeyboardButton(
                     text="📁 Категория",
@@ -1600,18 +1681,35 @@ def build_admin_item_manage_kb(
             ],
             [
                 InlineKeyboardButton(
-                    text="📑 Дублировать",
-                    callback_data=f"adm:item_dup:{item_id}",
+                    text=paid_label,
+                    callback_data=f"adm:item_toggle_paid:{item_id}",
                 ),
                 InlineKeyboardButton(
-                    text="🗑 Удалить",
-                    callback_data=f"adm:item_del_ask:{item_id}",
-                    style=ButtonStyle.DANGER,
+                    text="👁 Тест выдачи",
+                    callback_data=f"adm:item_test:{item_id}",
                 ),
             ],
             [
                 InlineKeyboardButton(
-                    text="⬅️ Ко всем материалам", callback_data="adm:items:0"
+                    text="🔗 Ссылка для поста",
+                    copy_text=CopyTextButton(text=deep_link),
+                ),
+                InlineKeyboardButton(
+                    text="📑 Дублировать",
+                    callback_data=f"adm:item_dup:{item_id}",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🗑 Удалить товар",
+                    callback_data=f"adm:item_del_ask:{item_id}",
+                    style=ButtonStyle.DANGER,
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⬅️ К товару",
+                    callback_data=f"adm:item:{item_id}",
                 )
             ],
         ]

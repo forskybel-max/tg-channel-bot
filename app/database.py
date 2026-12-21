@@ -1110,16 +1110,15 @@ class Database:
                 return True
 
     async def seed_ai_categories(self) -> int:
-        """Создаёт недостающие категории ИИ-сервисов в разделе 'shop'. Возвращает число созданных."""
+        """Создаёт недостающие категории магазина в разделе 'shop'. Возвращает число созданных."""
         preset = [
-            ("Google AI", "✨"),
+            ("Google AI", "5796314805564346672"),
             ("ChatGPT", "🤖"),
             ("Claude", "🧡"),
             ("Perplexity", "🔎"),
-            ("Grok", "⚡"),
-            ("Midjourney", "🎨"),
             ("CapCut", "🎬"),
             ("Spotify", "🎵"),
+            ("Fortnite", "🎮"),
             ("Прокси", "🌐"),
             ("Разное", "🧩"),
         ]
@@ -1161,10 +1160,9 @@ class Database:
             (("gpt", "openai", "chatgpt", "sora"), "chatgpt"),
             (("claude", "anthropic"), "claude"),
             (("perplexity",), "perplexity"),
-            (("grok",), "grok"),
-            (("midjourney",), "midjourney"),
             (("capcut",), "capcut"),
             (("spotify",), "spotify"),
+            (("fortnite", "в-бакс", "vbuck"), "fortnite"),
             (("proxy", "прокси"), "прокси"),
         ]
         pool = self._require_pool()

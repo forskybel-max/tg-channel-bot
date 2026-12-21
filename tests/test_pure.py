@@ -1,8 +1,17 @@
 import unittest
 
 from app.emojis import category_icon_for_button
+from app.handlers.admin import build_edit_field_prompt
 from app.handlers.user import format_item_card_text
-from app.keyboards import build_catalog_kb, build_item_card_kb, build_my_items_kb
+from app.keyboards import (
+    build_admin_item_manage_kb,
+    build_admin_item_opts_kb,
+    build_admin_item_prices_kb,
+    build_admin_item_text_kb,
+    build_catalog_kb,
+    build_item_card_kb,
+    build_my_items_kb,
+)
 from app.product_types import (
     allows_quantity,
     demo_payload,
@@ -238,6 +247,71 @@ class CardAndDeliveryTextTests(unittest.TestCase):
         self.assertIn("https://example.com/inv/123", urls)
         self.assertNotIn("https://neurostore.work.gd/", urls)
         self.assertNotIn("https://2fa.fun/", urls)
+
+
+class AdminItemEditorTests(unittest.TestCase):
+    def test_compact_admin_item_tabs(self) -> None:
+        item = {
+            "id": 18,
+            "title": "Google Plus - 12 месяцев (link)",
+            "is_paid": True,
+            "is_active": True,
+            "stock_mode": "links",
+            "stock_count": 3,
+            "price_usd_cents": 300,
+            "price_rub": 0,
+            "price_stars": 0,
+            "price_bonus_stars": 0,
+            "sort_order": 1,
+        }
+        main_kb = build_admin_item_manage_kb(item, "test_bot")
+        self.assertLessEqual(len(main_kb.inline_keyboard), 6)
+        cbs = [b.callback_data for r in main_kb.inline_keyboard for b in r if b.callback_data]
+        self.assertIn("adm:item_tab:18:text", cbs)
+        self.assertIn("adm:item_tab:18:prices", cbs)
+        self.assertIn("adm:item_tab:18:opts", cbs)
+        self.assertIn("adm:item_preview:18", cbs)
+
+        text_cbs = [b.callback_data for r in build_admin_item_text_kb(item).inline_keyboard for b in r if b.callback_data]
+        self.assertIn("adm:item_edit:18:description", text_cbs)
+        self.assertIn("adm:item_edit:18:title", text_cbs)
+
+        prices_cbs = [b.callback_data for r in build_admin_item_prices_kb(item).inline_keyboard for b in r if b.callback_data]
+        self.assertIn("adm:item_edit:18:price_usd_cents", prices_cbs)
+        self.assertIn("adm:item_edit:18:bulk_discounts_json", prices_cbs)
+
+        opts_cbs = [b.callback_data for r in build_admin_item_opts_kb(item, "test_bot").inline_keyboard for b in r if b.callback_data]
+        self.assertIn("adm:item_type:18", opts_cbs)
+        self.assertIn("adm:item_dup:18", opts_cbs)
+
+    def test_edit_field_prompt_shows_current_values(self) -> None:
+        item = {
+            "id": 18,
+            "title": "Google Plus",
+            "description": "<b>Текущее описание</b>",
+            "price_usd_cents": 1500,
+            "bulk_discounts_json": '[{"min_qty": 5, "price_cents": 800}]',
+        }
+        desc_prompt, desc_copy, can_send_copy, tab = build_edit_field_prompt(item, "description")
+        self.assertIn("<b>Текущее описание</b>", desc_prompt)
+        self.assertIsNone(desc_copy)
+        self.assertTrue(can_send_copy)
+        self.assertEqual(tab, "text")
+
+        title_prompt, title_copy, can_send, tab_t = build_edit_field_prompt(item, "title")
+        self.assertIn("Google Plus", title_prompt)
+        self.assertEqual(title_copy, "Google Plus")
+        self.assertFalse(can_send)
+        self.assertEqual(tab_t, "text")
+
+        usd_prompt, usd_copy, _, tab_p = build_edit_field_prompt(item, "price_usd_cents")
+        self.assertIn("$15", usd_prompt)
+        self.assertEqual(usd_copy, "15")
+        self.assertEqual(tab_p, "prices")
+
+        bulk_prompt, bulk_copy, _, _ = build_edit_field_prompt(item, "bulk_discounts_json")
+        self.assertIn("5:8", bulk_prompt)
+        self.assertEqual(bulk_copy, "5:8")
 
 
 if __name__ == "__main__":
