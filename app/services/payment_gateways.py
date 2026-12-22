@@ -11,6 +11,7 @@ from urllib.parse import urlencode
 import aiohttp
 
 from app.config import DEFAULT_MAX_TX_RUB
+from app.emojis import fmt_usd
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +86,20 @@ def max_qty_within_rub_limit(
 def format_rub(amount: int) -> str:
     """10000 -> '10 000 ₽'."""
     return f"{int(amount):,} ₽".replace(",", " ")
+
+
+def format_usd_with_rub(
+    usd_cents: int,
+    settings: dict[str, str],
+    rub_override: int | None = None,
+) -> str:
+    """Форматирует USD-центы с рублёвым эквивалентом в скобках: '$0.00 (0 ₽)', '$12 (1 140 ₽)'."""
+    rub = (
+        int(rub_override)
+        if rub_override is not None and int(rub_override) >= 0
+        else rub_for_usd_cents(usd_cents, settings)
+    )
+    return f"{fmt_usd(usd_cents)} ({format_rub(rub)})"
 
 
 class BinanceGeoBlockError(RuntimeError):

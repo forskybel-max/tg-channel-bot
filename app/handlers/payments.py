@@ -36,6 +36,7 @@ from app.services.payment_gateways import (
     calculate_order_pricing,
     format_milli_usdt,
     format_rub,
+    format_usd_with_rub,
     get_max_topup_usd_cents,
     get_max_tx_rub,
     max_qty_within_rub_limit,
@@ -390,11 +391,11 @@ def setup_payments_router(config: Config, db: Database) -> Router:
                 )
                 await db.complete_order_atomically(order_id)
                 u = await db.get_user(user.id)
-                new_bal = fmt_usd(int(u["balance_cents"])) if u else fmt_usd(usd_cents)
+                new_bal_cents = int(u["balance_cents"]) if u else usd_cents
                 await message.answer(
-                    f"{ce('check_box', use_ce)} <b>Баланс пополнен на {fmt_usd(usd_cents)}!</b>\n"
+                    f"{ce('check_box', use_ce)} <b>Баланс пополнен на {format_usd_with_rub(usd_cents, settings)}!</b>\n"
                     f"Номер операции: <code>#{code}</code>\n"
-                    f"{ce('money_bag', use_ce)} Текущий баланс: <b>{new_bal}</b>",
+                    f"{ce('money_bag', use_ce)} Текущий баланс: <b>{format_usd_with_rub(new_bal_cents, settings)}</b>",
                     parse_mode="HTML",
                 )
             return
@@ -653,11 +654,12 @@ def setup_payments_router(config: Config, db: Database) -> Router:
 
         if completed["order_type"] == "topup":
             u = await db.get_user(call.from_user.id)
-            bal = fmt_usd(int(u["balance_cents"])) if u else fmt_usd(int(completed["amount"]))
+            amt_cents = int(completed["amount"])
+            bal_cents = int(u["balance_cents"]) if u else amt_cents
             await call.message.answer(
-                f"{ce('check_box', use_ce)} <b>Баланс успешно пополнен на {fmt_usd(int(completed['amount']))}!</b>\n"
+                f"{ce('check_box', use_ce)} <b>Баланс успешно пополнен на {format_usd_with_rub(amt_cents, settings)}!</b>\n"
                 f"Счёт: <code>#{completed['order_code']}</code>\n"
-                f"{ce('money_bag', use_ce)} Текущий баланс: <b>{bal}</b>",
+                f"{ce('money_bag', use_ce)} Текущий баланс: <b>{format_usd_with_rub(bal_cents, settings)}</b>",
                 parse_mode="HTML",
             )
             return
@@ -750,8 +752,12 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         if not ok or not info:
             if status.startswith("insufficient:"):
                 _, bal, need = status.split(":")
+                need_rub = pricing["total_rub"] if pricing["total_rub"] > 0 else None
                 await call.answer(
-                    f"❌ Недостаточно средств на балансе!\nУ вас: {fmt_usd(int(bal))}, нужно: {fmt_usd(int(need))}.\nПополните баланс в разделе «Профиль».",
+                    f"❌ Недостаточно средств на балансе!\n"
+                    f"У вас: {format_usd_with_rub(int(bal), settings)}, "
+                    f"нужно: {format_usd_with_rub(int(need), settings, rub_override=need_rub)}.\n"
+                    f"Пополните баланс в разделе «Профиль».",
                     show_alert=True,
                 )
                 return

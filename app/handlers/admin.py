@@ -54,6 +54,7 @@ from app.services.payment_gateways import (
     CryptoBotClient,
     calculate_order_pricing,
     format_rub,
+    format_usd_with_rub,
     get_max_topup_usd_cents,
     get_max_tx_rub,
     parse_bulk_discounts,
@@ -527,16 +528,17 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             return
 
         await state.clear()
+        settings = await db.get_all_settings()
         await message.answer(
-            f"✅ Баланс пользователя <code>{uid}</code> обновлён: <b>{fmt_usd(new_bal)}</b>",
+            f"✅ Баланс пользователя <code>{uid}</code> обновлён: <b>{format_usd_with_rub(new_bal, settings)}</b>",
             parse_mode="HTML",
         )
         if delta_cents > 0:
             try:
                 await bot.send_message(
                     uid,
-                    f"💰 Администратор пополнил ваш баланс на <b>+{fmt_usd(delta_cents)}</b>!\n"
-                    f"Текущий баланс: <b>{fmt_usd(new_bal)}</b>",
+                    f"💰 Администратор пополнил ваш баланс на <b>+{format_usd_with_rub(delta_cents, settings)}</b>!\n"
+                    f"Текущий баланс: <b>{format_usd_with_rub(new_bal, settings)}</b>",
                     parse_mode="HTML",
                 )
             except Exception:
@@ -2868,7 +2870,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             try:
                 await bot.send_message(
                     resolved["user_id"],
-                    f"{ce('check_box', use_ce)} <b>Баланс пополнен на {fmt_usd(int(resolved['amount']))}!</b>",
+                    f"{ce('check_box', use_ce)} <b>Баланс пополнен на {format_usd_with_rub(int(resolved['amount']), settings)}!</b>",
                     parse_mode="HTML",
                 )
             except Exception:

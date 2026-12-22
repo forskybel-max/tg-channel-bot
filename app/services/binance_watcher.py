@@ -14,6 +14,7 @@ from app.services.payment_gateways import (
     BinanceClient,
     BinanceGeoBlockError,
     format_milli_usdt,
+    format_usd_with_rub,
 )
 
 logger = logging.getLogger(__name__)
@@ -48,14 +49,15 @@ async def _deliver_completed_binance_order(
     if order.get("order_type") == "topup":
         item = None
         u = await db.get_user(user_id)
-        bal = fmt_usd(int(u["balance_cents"])) if u else fmt_usd(int(order["amount"]))
+        amt_cents = int(order["amount"])
+        bal_cents = int(u["balance_cents"]) if u else amt_cents
         try:
             await bot.send_message(
                 chat_id=user_id,
                 text=(
-                    f"{ce('check_box', use_ce)} <b>Баланс автоматически пополнен на {fmt_usd(int(order['amount']))}!</b>\n\n"
+                    f"{ce('check_box', use_ce)} <b>Баланс автоматически пополнен на {format_usd_with_rub(amt_cents, settings)}!</b>\n\n"
                     f"Счёт: <code>#{order['order_code']}</code>\n"
-                    f"{ce('money_bag', use_ce)} Текущий баланс: <b>{bal}</b>"
+                    f"{ce('money_bag', use_ce)} Текущий баланс: <b>{format_usd_with_rub(bal_cents, settings)}</b>"
                 ),
                 parse_mode="HTML",
             )

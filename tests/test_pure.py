@@ -9,6 +9,7 @@ from app.keyboards import (
     build_admin_item_prices_kb,
     build_admin_item_text_kb,
     build_catalog_kb,
+    build_checkout_kb,
     build_item_card_kb,
     build_my_items_kb,
 )
@@ -22,6 +23,7 @@ from app.product_types import (
     type_noun,
 )
 from app.services.delivery import build_delivery_keyboard, build_waiting_text
+from app.services.payment_gateways import format_usd_with_rub
 
 BASE_SETTINGS = {
     "use_custom_emoji": "0",
@@ -312,6 +314,35 @@ class AdminItemEditorTests(unittest.TestCase):
         bulk_prompt, bulk_copy, _, _ = build_edit_field_prompt(item, "bulk_discounts_json")
         self.assertIn("5:8", bulk_prompt)
         self.assertEqual(bulk_copy, "5:8")
+
+    def test_balance_rub_parentheses(self) -> None:
+        self.assertEqual(format_usd_with_rub(0, BASE_SETTINGS), "$0.00 (0 ₽)")
+        self.assertEqual(format_usd_with_rub(1200, BASE_SETTINGS), "$12 (1 140 ₽)")
+        self.assertEqual(
+            format_usd_with_rub(1200, BASE_SETTINGS, rub_override=1200),
+            "$12 (1 200 ₽)",
+        )
+        item = {
+            "id": 7,
+            "title": "Test",
+            "is_paid": True,
+            "stock_mode": "keys",
+            "stock_count": 5,
+            "price_usd_cents": 1200,
+            "price_rub": 0,
+            "price_stars": 0,
+            "price_bonus_stars": 0,
+            "bulk_discounts_json": "[]",
+        }
+        kb = build_checkout_kb(
+            item=item,
+            quantity=1,
+            settings={**BASE_SETTINGS, "enable_balance": "1"},
+            user_balance_cents=0,
+            user_bonus_stars=0,
+        )
+        texts = [b.text for r in kb.inline_keyboard for b in r]
+        self.assertTrue(any("$0.00 (0 ₽)" in t for t in texts))
 
 
 if __name__ == "__main__":

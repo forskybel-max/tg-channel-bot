@@ -26,6 +26,7 @@ from app.product_types import (
 from app.services.payment_gateways import (
     calculate_order_pricing,
     format_rub,
+    format_usd_with_rub,
     get_max_tx_rub,
     max_qty_within_rub_limit,
 )
@@ -859,11 +860,11 @@ def build_checkout_kb(
 
     # 4. Внутренний баланс
     if settings.get("enable_balance", "1") == "1" and pricing["total_usd_cents"] > 0:
-        bal_str = fmt_usd(user_balance_cents)
+        bal_str = format_usd_with_rub(user_balance_cents, settings)
         rows.append(
             [
                 _btn(
-                    text=f"Оплатить с баланса ({bal_str})",
+                    text=f"Оплатить с баланса: {bal_str}",
                     emoji_key="dollar",
                     fallback_prefix="💲",
                     use_ce=use_ce,

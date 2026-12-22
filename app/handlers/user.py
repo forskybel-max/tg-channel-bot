@@ -51,6 +51,7 @@ from app.services.delivery import deliver_item_content
 from app.services.payment_gateways import (
     calculate_order_pricing,
     format_rub,
+    format_usd_with_rub,
     get_max_tx_rub,
     parse_bulk_discounts,
     rub_for_usd_cents,
@@ -499,7 +500,7 @@ def setup_user_router(config: Config, db: Database) -> Router:
             bal_cents = int(u["balance_cents"]) if u else 0
             profile_block = (
                 f"{ce('id_card', use_ce)} <b>Telegram ID:</b> <code>{user_id}</code>\n"
-                f"{ce('money_bag', use_ce)} <b>Баланс:</b> {fmt_usd(bal_cents)}\n"
+                f"{ce('money_bag', use_ce)} <b>Баланс:</b> {format_usd_with_rub(bal_cents, settings)}\n"
                 f"{ce('star', use_ce)} <b>Бонусы:</b> {bonus_stars}\n\n"
                 f"<b>Выберите раздел ниже</b> {ce('arrow_down', use_ce)}"
             )
@@ -810,7 +811,7 @@ def setup_user_router(config: Config, db: Database) -> Router:
             f"{ce('shield', use_ce)} <b>Личный профиль</b>\n\n"
             f"{ce('id_card', use_ce)} <b>Telegram ID:</b> <code>{uid}</code>\n"
             f"{ce('user', use_ce)} <b>Username:</b> {html.escape(uname_str)}\n"
-            f"{ce('money_bag', use_ce)} <b>Баланс:</b> {fmt_usd(bal_cents)}\n"
+            f"{ce('money_bag', use_ce)} <b>Баланс:</b> {format_usd_with_rub(bal_cents, settings)}\n"
             f"{ce('star', use_ce)} <b>Бонусы:</b> {bonus_stars}\n"
             f"{ce('users', use_ce)} <b>Приглашено друзей:</b> {refs_cnt}\n"
             f"{ce('gift', use_ce)} <b>Покупок / материалов:</b> {orders_cnt} / {len(owned)}\n\n"
