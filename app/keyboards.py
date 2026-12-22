@@ -24,11 +24,13 @@ from app.product_types import (
     mode_of,
 )
 from app.services.delivery import get_item_attachments
+from app.services.exchange_rate import format_markup_pct, parse_markup_pct
 from app.services.payment_gateways import (
     calculate_order_pricing,
     format_rub,
     format_usd_with_rub,
     get_max_tx_rub,
+    get_rub_per_usd,
     max_qty_within_rub_limit,
 )
 
@@ -1133,6 +1135,9 @@ def build_admin_pay_settings_kb(settings: dict[str, str]) -> InlineKeyboardMarku
     bep_on = "🟢" if settings.get("enable_bep20") == "1" else "🔴"
     uid_on = "🟢" if settings.get("enable_binance_uid") == "1" else "🔴"
     man_on = "🟢" if settings.get("enable_manual_pay") == "1" else "🔴"
+    auto_rub_on = "🟢" if settings.get("auto_rub_rate", "1") == "1" else "🔴"
+    cur_rub_rate = get_rub_per_usd(settings)
+    markup_str = format_markup_pct(parse_markup_pct(settings))
 
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -1223,12 +1228,28 @@ def build_admin_pay_settings_kb(settings: dict[str, str]) -> InlineKeyboardMarku
             ],
             [
                 InlineKeyboardButton(
-                    text=f"⭐️ Курс: {settings.get('stars_per_usd', '77')} ⭐️ / $1",
-                    callback_data="adm:set_edit:stars_per_usd",
+                    text=f"{auto_rub_on} Авто-курс ₽",
+                    callback_data="adm:pay_toggle:auto_rub_rate",
                 ),
                 InlineKeyboardButton(
-                    text=f"₽ Курс: {settings.get('rub_per_usd', '95')} ₽ / $1",
+                    text=f"📈 Наценка: +{markup_str}",
+                    callback_data="adm:set_edit:rub_rate_markup_pct",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🔄 Обновить курс ₽",
+                    callback_data="adm:rub_rate_refresh",
+                ),
+                InlineKeyboardButton(
+                    text=f"₽ Курс: {cur_rub_rate} ₽ / $1",
                     callback_data="adm:set_edit:rub_per_usd",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"⭐️ Курс: {settings.get('stars_per_usd', '77')} ⭐️ / $1",
+                    callback_data="adm:set_edit:stars_per_usd",
                 ),
             ],
             [

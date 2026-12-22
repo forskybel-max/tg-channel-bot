@@ -12,11 +12,25 @@ import aiohttp
 
 from app.config import DEFAULT_MAX_TX_RUB
 from app.emojis import fmt_usd
+from app.services.exchange_rate import (
+    compute_favorable_rub_rate,
+    parse_live_base_rate,
+    parse_markup_pct,
+)
 
 logger = logging.getLogger(__name__)
 
 
 def get_rub_per_usd(settings: dict[str, str]) -> int:
+    """
+    Возвращает актуальный курс RUB за $1.
+    Если включён авто-курс и есть сохранённый рыночный курс — считает рынок + наценка (округление вверх).
+    Иначе использует ручной rub_per_usd.
+    """
+    if settings.get("auto_rub_rate") == "1":
+        live_base = parse_live_base_rate(settings)
+        if live_base is not None:
+            return compute_favorable_rub_rate(live_base, parse_markup_pct(settings))
     try:
         return max(1, int(settings.get("rub_per_usd", "95") or "95"))
     except ValueError:
@@ -131,10 +145,7 @@ def calculate_order_pricing(
         stars_per_usd = max(1, int(settings.get("stars_per_usd", "77") or "77"))
     except ValueError:
         stars_per_usd = 77
-    try:
-        rub_per_usd = max(1, int(settings.get("rub_per_usd", "95") or "95"))
-    except ValueError:
-        rub_per_usd = 95
+    rub_per_usd = get_rub_per_usd(settings)
 
     base_usd_cents = int(item.get("price_usd_cents") or 0)
     base_stars = int(item.get("price_stars") or 0)

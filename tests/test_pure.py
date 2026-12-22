@@ -15,6 +15,7 @@ from app.keyboards import (
     build_admin_item_opts_kb,
     build_admin_item_prices_kb,
     build_admin_item_text_kb,
+    build_admin_pay_settings_kb,
     build_catalog_kb,
     build_checkout_kb,
     build_item_card_kb,
@@ -39,7 +40,17 @@ from app.services.delivery import (
     serialize_attachments,
     split_html_text,
 )
-from app.services.payment_gateways import format_usd_with_rub
+from app.services.exchange_rate import (
+    compute_favorable_rub_rate,
+    format_markup_pct,
+    parse_markup_pct,
+)
+from app.services.payment_gateways import (
+    calculate_order_pricing,
+    format_usd_with_rub,
+    get_rub_per_usd,
+    rub_for_usd_cents,
+)
 
 BASE_SETTINGS = {
     "use_custom_emoji": "0",
@@ -560,6 +571,76 @@ class DeliveryAndBroadcastBugfixTests(unittest.IsolatedAsyncioTestCase):
             await send_with_retry(blocked_send, max_retries=3, sleep_fn=fake_sleep),
             "blocked",
         )
+
+
+class FavorableRubRateTests(unittest.TestCase):
+    def test_compute_favorable_rub_rate_rounds_up(self) -> None:
+        self.assertEqual(compute_favorable_rub_rate(84.20, 5.0), 89)
+        self.assertEqual(compute_favorable_rub_rate(100.0, 5.0), 105)
+        self.assertEqual(compute_favorable_rub_rate(80.01, 0.0), 81)
+        self.assertEqual(compute_favorable_rub_rate(90.0, 7.5), 97)
+
+    def test_get_rub_per_usd_auto_vs_manual(self) -> None:
+        auto_settings = {
+            **BASE_SETTINGS,
+            "auto_rub_rate": "1",
+            "rub_live_base": "84.20",
+            "rub_rate_markup_pct": "5",
+            "rub_per_usd": "95",
+        }
+        self.assertEqual(get_rub_per_usd(auto_settings), 89)
+        self.assertEqual(rub_for_usd_cents(1000, auto_settings), 890)
+
+        manual_settings = {**auto_settings, "auto_rub_rate": "0", "rub_per_usd": "99"}
+        self.assertEqual(get_rub_per_usd(manual_settings), 99)
+
+        fallback_settings = {
+            **BASE_SETTINGS,
+            "auto_rub_rate": "1",
+            "rub_live_base": "",
+            "rub_per_usd": "95",
+        }
+        self.assertEqual(get_rub_per_usd(fallback_settings), 95)
+
+    def test_calculate_order_pricing_uses_auto_favorable_rate(self) -> None:
+        auto_settings = {
+            **BASE_SETTINGS,
+            "auto_rub_rate": "1",
+            "rub_live_base": "82.00",
+            "rub_rate_markup_pct": "6",
+        }
+        # 82 * 1.06 = 86.92 -> ceil = 87 ₽/$
+        item = {
+            "id": 1,
+            "title": "Test",
+            "is_paid": True,
+            "price_usd_cents": 1000,
+            "price_rub": 0,
+            "price_stars": 0,
+            "price_bonus_stars": 0,
+            "bulk_discounts_json": "[]",
+        }
+        pricing = calculate_order_pricing(item, 1, auto_settings)
+        self.assertEqual(pricing["unit_rub"], 870)
+
+    def test_pay_settings_kb_shows_auto_rate_controls(self) -> None:
+        s = {
+            **BASE_SETTINGS,
+            "auto_rub_rate": "1",
+            "rub_live_base": "84.20",
+            "rub_rate_markup_pct": "5",
+        }
+        kb = build_admin_pay_settings_kb(s)
+        texts = [b.text for r in kb.inline_keyboard for b in r]
+        cbs = [b.callback_data for r in kb.inline_keyboard for b in r]
+        self.assertIn("adm:pay_toggle:auto_rub_rate", cbs)
+        self.assertIn("adm:set_edit:rub_rate_markup_pct", cbs)
+        self.assertIn("adm:rub_rate_refresh", cbs)
+        self.assertTrue(any("89 ₽ / $1" in t for t in texts))
+        self.assertTrue(any("+5%" in t for t in texts))
+        self.assertEqual(parse_markup_pct({"rub_rate_markup_pct": "3,5"}), 3.5)
+        self.assertEqual(format_markup_pct(3.5), "3.5%")
+        self.assertEqual(format_markup_pct(5.0), "5%")
 
 
 if __name__ == "__main__":

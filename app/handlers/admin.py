@@ -67,6 +67,13 @@ from app.services.delivery import (
     notify_admins_missing_codes,
     serialize_attachments,
 )
+from app.services.exchange_rate import (
+    compute_favorable_rub_rate,
+    format_markup_pct,
+    parse_live_base_rate,
+    parse_markup_pct,
+    refresh_rub_rate_in_db,
+)
 from app.services.payment_gateways import (
     BinanceClient,
     BinanceGeoBlockError,
@@ -76,6 +83,7 @@ from app.services.payment_gateways import (
     format_usd_with_rub,
     get_max_topup_usd_cents,
     get_max_tx_rub,
+    get_rub_per_usd,
     parse_bulk_discounts,
     rub_for_usd_cents,
 )
@@ -619,8 +627,29 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         bep_s = f"<code>{html.escape(s['bep20_address'])}</code>" if s.get("bep20_address") else "не задан"
         uid_s = f"<code>{html.escape(s['binance_uid'])}</code>" if s.get("binance_uid") else "не задан"
 
+        eff_rub = get_rub_per_usd(s)
+        auto_rub = s.get("auto_rub_rate", "1") == "1"
+        live_base = parse_live_base_rate(s)
+        markup_str = format_markup_pct(parse_markup_pct(s))
+        if auto_rub and live_base is not None:
+            src = html.escape(s.get("rub_live_source") or "рынок")
+            upd = html.escape(s.get("rub_live_updated_at") or "")
+            upd_part = f" · {upd}" if upd else ""
+            rate_line = (
+                f"₽ <b>Курс USD→RUB:</b> <b>{eff_rub} ₽ / $1</b> "
+                f"(авто: {live_base:.2f} ₽ + {markup_str} ↑ · {src}{upd_part})"
+            )
+        elif auto_rub:
+            rate_line = (
+                f"₽ <b>Курс USD→RUB:</b> <b>{eff_rub} ₽ / $1</b> "
+                f"(авто +{markup_str}, ждёт обновления)"
+            )
+        else:
+            rate_line = f"₽ <b>Курс USD→RUB:</b> <b>{eff_rub} ₽ / $1</b> (ручной)"
+
         text = (
             "💳 <b>Автоматические платёжные системы</b>\n\n"
+            f"{rate_line}\n"
             f"🛡 <b>Лимит одной транзакции:</b> {format_rub(get_max_tx_rub(s))}\n\n"
             f"🟡 <b>Binance Auto-Pay (без проверки чеков!):</b>\n"
             f"• API Key: {b_key} | Secret: {b_sec}\n"
@@ -684,9 +713,37 @@ def setup_admin_router(config: Config, db: Database) -> Router:
     @router.callback_query(F.data.startswith("adm:pay_toggle:"))
     async def cb_pay_toggle(call: CallbackQuery) -> None:
         key = (call.data or "").split(":")[-1]
-        cur = await db.get_setting(key, "0")
-        await db.set_setting(key, "0" if cur == "1" else "1")
-        await call.answer("Обновлено!")
+        default_cur = "1" if key in ("enable_stars", "enable_balance", "auto_rub_rate") else "0"
+        cur = await db.get_setting(key, default_cur)
+        new_val = "0" if cur == "1" else "1"
+        await db.set_setting(key, new_val)
+        if key == "auto_rub_rate" and new_val == "1":
+            res = await refresh_rub_rate_in_db(db, force=True)
+            if res:
+                await call.answer(
+                    f"Авто-курс включён: {res['effective_rub']} ₽/$ ({res['base_rate']:.2f} + {format_markup_pct(res['markup_pct'])})",
+                    show_alert=True,
+                )
+            else:
+                await call.answer("Авто-курс включён (обновится при следующей синхронизации)")
+        else:
+            await call.answer("Обновлено!")
+        await show_pay_settings_screen(call)
+
+    @router.callback_query(F.data == "adm:rub_rate_refresh")
+    async def cb_rub_rate_refresh(call: CallbackQuery) -> None:
+        res = await refresh_rub_rate_in_db(db, force=True)
+        if res:
+            await call.answer(
+                f"✅ Курс обновлён: {res['effective_rub']} ₽/$ "
+                f"(рынок {res['base_rate']:.2f} ₽ + {format_markup_pct(res['markup_pct'])}, {res['source']})",
+                show_alert=True,
+            )
+        else:
+            await call.answer(
+                "⚠️ Не удалось получить актуальный курс. Попробуйте позже.",
+                show_alert=True,
+            )
         await show_pay_settings_screen(call)
 
     @router.callback_query(F.data == "adm:balance_give")
@@ -3595,6 +3652,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             "payment_requisites",
             "stars_per_usd",
             "rub_per_usd",
+            "rub_rate_markup_pct",
             "max_tx_rub",
         }
         dest = (
@@ -3632,7 +3690,16 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             "binance_uid": "🟡 Отправьте ваш <b>Binance UID</b> (или <code>-</code>):",
             "payment_requisites": "🏦 Отправьте реквизиты <b>СБП / карты</b> (или <code>-</code>):",
             "stars_per_usd": "⭐️ Сколько Telegram Stars брать за $1 (например: <code>77</code>):",
-            "rub_per_usd": "₽ Курс рубля к $1 для расчёта СБП (например: <code>95</code>):",
+            "rub_per_usd": (
+                "₽ <b>Ручной курс рубля к $1</b>\n\n"
+                "Введите целое число (например: <code>95</code>).\n"
+                "<i>После ручного ввода авто-курс автоматически выключится, чтобы ваш курс не перезаписывался.</i>"
+            ),
+            "rub_rate_markup_pct": (
+                "📈 <b>Наценка к рыночному курсу USD→RUB (%)</b>\n\n"
+                "Бот берёт актуальный курс USD→RUB, прибавляет указанный процент в вашу пользу и округляет вверх до целого рубля.\n"
+                "Введите число от <code>0</code> до <code>50</code> (например: <code>5</code>, <code>7</code> или <code>3.5</code>):"
+            ),
             "max_tx_rub": "🛡 Максимальная сумма одной транзакции в рублях (по требованиям Platega — <code>10000</code>):",
             "welcome_text": "👋 Отправьте новый приветственный текст для /start:",
             "info_text": "ℹ️ Отправьте новый текст «О проекте»:",
@@ -3665,6 +3732,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             "self_repeat_buy_bonus",
             "stars_per_usd",
             "rub_per_usd",
+            "rub_rate_markup_pct",
             "max_tx_rub",
         }
         if key in int_keys:
@@ -3675,7 +3743,21 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             if key == "max_tx_rub" and int(raw_num) < 100:
                 await message.answer("Лимит транзакции должен быть не менее 100 ₽.")
                 return
+            if key == "rub_per_usd" and int(raw_num) < 1:
+                await message.answer("Курс должен быть не менее 1 ₽.")
+                return
             val = raw_num
+        elif key == "rub_rate_markup_pct":
+            raw_pct = (message.text or "").strip().replace("%", "").replace(",", ".")
+            try:
+                pct = float(raw_pct)
+            except ValueError:
+                await message.answer("Введите число от <code>0</code> до <code>50</code> (например <code>5</code> или <code>3.5</code>).", parse_mode="HTML")
+                return
+            if pct < 0 or pct > 50:
+                await message.answer("Наценка должна быть от <code>0</code> до <code>50</code>%.", parse_mode="HTML")
+                return
+            val = str(int(pct)) if abs(pct - round(pct)) < 1e-6 else f"{pct:.1f}"
         elif key == "channel_id" and message.forward_from_chat:
             val = str(message.forward_from_chat.id)
             if message.forward_from_chat.username and not await db.get_setting("channel_url"):
@@ -3711,6 +3793,14 @@ def setup_admin_router(config: Config, db: Database) -> Router:
 
         await state.clear()
         await db.set_setting(key, val)
+        if key == "rub_per_usd":
+            await db.set_setting("auto_rub_rate", "0")
+        elif key == "rub_rate_markup_pct":
+            cur_s = await db.get_all_settings()
+            live_b = parse_live_base_rate(cur_s)
+            if live_b is not None and cur_s.get("auto_rub_rate", "1") == "1":
+                eff = compute_favorable_rub_rate(live_b, float(val))
+                await db.set_setting("rub_per_usd", str(eff))
         if dest == "ref":
             await show_ref_settings_screen(message)
         elif dest == "pay":
@@ -3981,7 +4071,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             cents = max(1, round((amount / rate) * 100))
             return cents, 0, f"{fmt_usd(cents)} на баланс"
         if currency == "RUB":
-            rate = max(1, int(settings.get("rub_per_usd", "95") or "95"))
+            rate = get_rub_per_usd(settings)
             cents = max(1, round((amount / rate) * 100))
             return cents, 0, f"{fmt_usd(cents)} на баланс"
         return 0, 0, "$0"
