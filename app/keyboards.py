@@ -23,6 +23,7 @@ from app.product_types import (
     is_stock_based,
     mode_of,
 )
+from app.services.delivery import get_item_attachments
 from app.services.payment_gateways import (
     calculate_order_pricing,
     format_rub,
@@ -1429,6 +1430,8 @@ def build_admin_item_manage_kb(
             ]
         )
     else:
+        att_cnt = len(get_item_attachments(item))
+        files_lbl = f"📎 Файлы выдачи ({att_cnt})" if att_cnt > 0 else "📎 Файлы выдачи"
         rows.append(
             [
                 InlineKeyboardButton(
@@ -1437,7 +1440,7 @@ def build_admin_item_manage_kb(
                     style=ButtonStyle.PRIMARY,
                 ),
                 InlineKeyboardButton(
-                    text="📎 Файл выдачи",
+                    text=files_lbl,
                     callback_data=f"adm:item_file:{item_id}",
                     style=ButtonStyle.PRIMARY,
                 ),
@@ -1578,6 +1581,8 @@ def build_admin_item_text_kb(item: dict[str, Any]) -> InlineKeyboardMarkup:
             ]
         )
     if not stock_based:
+        att_cnt = len(get_item_attachments(item))
+        files_lbl = f"📎 Файлы выдачи ({att_cnt})" if att_cnt > 0 else "📎 Файлы выдачи"
         rows.append(
             [
                 InlineKeyboardButton(
@@ -1585,7 +1590,7 @@ def build_admin_item_text_kb(item: dict[str, Any]) -> InlineKeyboardMarkup:
                     callback_data=f"adm:item_edit:{item_id}:content_text",
                 ),
                 InlineKeyboardButton(
-                    text="📎 Файл выдачи",
+                    text=files_lbl,
                     callback_data=f"adm:item_file:{item_id}",
                 ),
             ]
@@ -1716,3 +1721,36 @@ def build_admin_item_opts_kb(
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_wizard_preview_kb(has_icon: bool = False) -> InlineKeyboardMarkup:
+    icon_btn_text = "✨ Изменить иконку" if has_icon else "✨ Задать иконку"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🚀 Опубликовать",
+                    callback_data="adm:nc_save:1",
+                    style=ButtonStyle.SUCCESS,
+                ),
+                InlineKeyboardButton(
+                    text="💾 Сохранить скрытым",
+                    callback_data="adm:nc_save:0",
+                    style=ButtonStyle.PRIMARY,
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=icon_btn_text,
+                    callback_data="adm:nc_icon",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="✖️ Отмена",
+                    callback_data="adm:menu",
+                    style=ButtonStyle.DANGER,
+                )
+            ],
+        ]
+    )

@@ -2,11 +2,18 @@ import asyncio
 import html
 import json
 import logging
+import secrets
+import time
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from aiogram import Bot, F, Router
 from aiogram.enums import ButtonStyle
-from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
+from aiogram.exceptions import (
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramRetryAfter,
+)
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -20,7 +27,14 @@ from aiogram.types import (
 
 from app.config import Config
 from app.database import Database
-from app.emojis import category_icon_html, ce, ce_id, fmt_usd, item_icon_html
+from app.emojis import (
+    category_icon_html,
+    ce,
+    ce_id,
+    fmt_usd,
+    item_icon_html,
+    strip_custom_emoji_from_markup,
+)
 from app.handlers.payments import notify_purchase_bonuses
 from app.handlers.user import format_item_card_text, render_screen
 from app.keyboards import (
@@ -34,6 +48,7 @@ from app.keyboards import (
     build_admin_settings_kb,
     build_cancel_kb,
     build_order_review_kb,
+    build_wizard_preview_kb,
     format_price_badge,
 )
 from app.product_types import (
@@ -44,9 +59,13 @@ from app.product_types import (
     split_stock_text,
 )
 from app.services.delivery import (
+    MAX_ITEM_ATTACHMENTS,
     deliver_fulfilled_waiting_orders,
     deliver_item_content,
+    format_attachment_label,
+    get_item_attachments,
     notify_admins_missing_codes,
+    serialize_attachments,
 )
 from app.services.payment_gateways import (
     BinanceClient,
@@ -73,6 +92,7 @@ class AdminStates(StatesGroup):
     new_content = State()
     new_prices = State()
     new_cover = State()
+    new_icon = State()
 
     # Редактирование материала, поиск и склад
     edit_item_field = State()
@@ -113,16 +133,82 @@ def _extract_html(message: Message) -> str:
     return ""
 
 
-def _extract_media(message: Message) -> tuple[str, str]:
+def _extract_media(message: Message) -> tuple[str, str, str]:
+    """Извлекает (file_id, file_type, display_name) из поддерживаемых вложений Telegram."""
     if message.document:
-        return message.document.file_id, "document"
+        return (
+            message.document.file_id,
+            "document",
+            (message.document.file_name or "Файл")[:120],
+        )
     if message.video:
-        return message.video.file_id, "video"
+        return (
+            message.video.file_id,
+            "video",
+            (message.video.file_name or "Видео")[:120],
+        )
     if message.photo:
-        return message.photo[-1].file_id, "photo"
+        return message.photo[-1].file_id, "photo", "Фото"
     if message.audio:
-        return message.audio.file_id, "audio"
-    return "", ""
+        name = message.audio.file_name or message.audio.title or "Аудио"
+        return message.audio.file_id, "audio", name[:120]
+    if message.voice:
+        return message.voice.file_id, "voice", "Голосовое"
+    if message.animation:
+        return (
+            message.animation.file_id,
+            "animation",
+            (message.animation.file_name or "GIF")[:120],
+        )
+    if message.video_note:
+        return message.video_note.file_id, "video_note", "Кружочек"
+    return "", "", ""
+
+
+def parse_icon_input(
+    raw: str, custom_emoji_ids: list[str] | None = None
+) -> tuple[bool, str]:
+    """
+    Разбирает ввод иконки товара.
+    Возвращает (is_valid, icon_value), где '' означает сброс на иконку по умолчанию.
+    """
+    cleaned = (raw or "").strip()
+    if cleaned == "-":
+        return True, ""
+    for cid in custom_emoji_ids or []:
+        c = str(cid or "").strip()
+        if c:
+            return True, c
+    if cleaned.isdigit() and len(cleaned) >= 10:
+        return True, cleaned
+    if cleaned and len(cleaned) <= 12:
+        return True, cleaned
+    return False, ""
+
+
+async def send_with_retry(
+    send_fn: Callable[[], Awaitable[Any]],
+    *,
+    max_retries: int = 3,
+    sleep_fn: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+) -> str:
+    """
+    Выполняет отправку одного сообщения с корректным повтором при TelegramRetryAfter.
+    Возвращает: 'sent' | 'blocked' | 'error'.
+    """
+    for attempt in range(max_retries):
+        try:
+            await send_fn()
+            return "sent"
+        except TelegramRetryAfter as exc:
+            if attempt + 1 >= max_retries:
+                return "error"
+            await sleep_fn(float(exc.retry_after) + 1.0)
+        except TelegramForbiddenError:
+            return "blocked"
+        except Exception:
+            return "error"
+    return "error"
 
 
 def _parse_usd_to_cents(raw: str) -> int | None:
@@ -298,9 +384,105 @@ def build_edit_field_prompt(
 def setup_admin_router(config: Config, db: Database) -> Router:
     router = Router(name="admin")
     cached_bot_username = ""
+    active_broadcasts: dict[str, dict[str, Any]] = {}
 
     router.message.filter(F.from_user.id.in_(config.admin_ids))
     router.callback_query.filter(F.from_user.id.in_(config.admin_ids))
+
+    def _start_broadcast_job(
+        *,
+        status_msg: Message,
+        user_ids: list[int],
+        send_one: Callable[[int], Awaitable[Any]],
+        title: str,
+        back_cb: str,
+        back_label: str,
+        delay: float = 0.05,
+    ) -> str:
+        job_id = secrets.token_hex(4)
+        cancel_event = asyncio.Event()
+
+        def _stop_kb() -> InlineKeyboardMarkup:
+            return InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="⏹ Остановить рассылку",
+                            callback_data=f"adm:bc_stop:{job_id}",
+                            style=ButtonStyle.DANGER,
+                        )
+                    ]
+                ]
+            )
+
+        async def _worker() -> None:
+            sent, blocked, errors = 0, 0, 0
+            total = len(user_ids)
+            last_edit = 0.0
+            stopped = False
+            try:
+                for idx, uid in enumerate(user_ids, start=1):
+                    if cancel_event.is_set():
+                        stopped = True
+                        break
+                    res = await send_with_retry(lambda u=uid: send_one(u))
+                    if res == "sent":
+                        sent += 1
+                    elif res == "blocked":
+                        blocked += 1
+                        await db.set_user_blocked(uid, True)
+                    else:
+                        errors += 1
+
+                    now = time.monotonic()
+                    if idx % 20 == 0 or (now - last_edit) >= 3.0:
+                        last_edit = now
+                        try:
+                            await status_msg.edit_text(
+                                f"⏳ <b>{html.escape(title)}</b> ({idx} / {total})\n"
+                                f"Доставлено: <b>{sent}</b> | Блок: <b>{blocked}</b> | Ошибок: <b>{errors}</b>",
+                                parse_mode="HTML",
+                                reply_markup=_stop_kb(),
+                            )
+                        except Exception:
+                            pass
+                    await asyncio.sleep(delay)
+            except asyncio.CancelledError:
+                stopped = True
+            finally:
+                active_broadcasts.pop(job_id, None)
+                heading = (
+                    f"⏹ <b>{html.escape(title)} остановлена</b> ({sent + blocked + errors} / {total})"
+                    if stopped
+                    else f"✅ <b>{html.escape(title)} завершена!</b>"
+                )
+                try:
+                    await status_msg.edit_text(
+                        f"{heading}\n"
+                        f"Доставлено: <b>{sent}</b> | Блок: <b>{blocked}</b> | Ошибок: <b>{errors}</b>",
+                        parse_mode="HTML",
+                        reply_markup=InlineKeyboardMarkup(
+                            inline_keyboard=[
+                                [InlineKeyboardButton(text=back_label, callback_data=back_cb)]
+                            ]
+                        ),
+                    )
+                except Exception:
+                    pass
+
+        task = asyncio.create_task(_worker())
+        active_broadcasts[job_id] = {"cancel": cancel_event, "task": task}
+        return job_id
+
+    @router.callback_query(F.data.startswith("adm:bc_stop:"))
+    async def cb_broadcast_stop(call: CallbackQuery) -> None:
+        job_id = (call.data or "").split(":")[-1]
+        job = active_broadcasts.get(job_id)
+        if not job:
+            await call.answer("Рассылка уже завершена", show_alert=True)
+            return
+        job["cancel"].set()
+        await call.answer("Останавливаем рассылку...")
 
     async def get_bot_username(bot: Bot) -> str:
         nonlocal cached_bot_username
@@ -380,6 +562,20 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             else ""
         )
 
+        att_list = get_item_attachments(item)
+        files_s = f"✅ {len(att_list)} шт." if att_list else "нет"
+        content_s = (
+            f"✅ {len((item.get('content_text') or '').strip())} симв."
+            if (item.get("content_text") or "").strip()
+            else "нет"
+        )
+        content_line = (
+            f"• <b>Инструкция:</b> {'✅ есть' if item.get('instruction_text') else 'нет'} | "
+            f"<b>Файлы:</b> {files_s}\n"
+            if stock_based
+            else f"• <b>Текст выдачи:</b> {content_s} | <b>Файлы:</b> {files_s}\n"
+        )
+
         text = (
             f"🛠 <b>Товар #{item['id']}: {html.escape(item['title'])}</b>\n\n"
             f"• <b>Раздел:</b> {kind_str} | {status_str}\n"
@@ -388,8 +584,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             f"• <b>Цены:</b> <b>{format_rub(unit_pricing['unit_rub'])}</b> ({fmt_usd(int(item.get('price_usd_cents') or 0))}) | "
             f"⭐️ {item.get('price_stars', 0)} | 🎁 {item.get('price_bonus_stars', 0)} бон. | фикс. {item.get('price_rub', 0)} ₽{limit_warn}\n"
             f"• <b>Опт:</b> {disc_str}{urls_line}\n"
-            f"• <b>Инструкция:</b> {'✅ есть' if item.get('instruction_text') else 'нет'} | "
-            f"<b>Файл:</b> {'✅ ' + item['file_type'] if item.get('file_id') else 'нет'}\n"
+            f"{content_line}"
             f"• <b>Продано / выдано:</b> {item.get('claims_count', 0)} шт.\n\n"
             f"🔗 <code>{deep_link}</code>"
         )
@@ -1349,11 +1544,153 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             )
             return
 
+        await state.update_data(
+            content_text="",
+            attachments=[],
+            file_id="",
+            file_type="",
+        )
         await message.answer(
             f"🎁 <b>Шаг 4 из {total_steps} — Выдаваемый контент</b>\n\n"
-            "Отправьте PDF/архив/видео/фото/аудио или текст со ссылкой, которые бот выдаст пользователю:",
+            "Отправляйте материал в любом удобном виде:\n"
+            "• <b>только текст / ссылки</b> (поддерживается форматирование);\n"
+            "• <b>один или несколько файлов</b> (PDF, архив, фото, видео, аудио, голосовое, GIF, кружочек — до 10 шт.);\n"
+            "• <b>текст + файлы</b> (в одном сообщении подписью или несколькими сообщениями подряд).\n\n"
+            "<i>После добавления нажмите кнопку «✅ Готово, далее».</i>",
             parse_mode="HTML",
             reply_markup=build_cancel_kb("adm:menu"),
+        )
+
+    def _build_wizard_content_status(
+        data: dict[str, Any],
+    ) -> tuple[str, InlineKeyboardMarkup]:
+        total_steps = 6 if data.get("is_paid") else 5
+        content_text = (data.get("content_text") or "").strip()
+        attachments: list[dict[str, str]] = list(data.get("attachments") or [])
+        lines = [
+            f"🎁 <b>Шаг 4 из {total_steps} — Контент выдачи</b>\n",
+            f"• <b>Текст:</b> {'✅ ' + str(len(content_text)) + ' симв.' if content_text else 'не добавлен'}",
+            f"• <b>Файлы:</b> {len(attachments)} / {MAX_ITEM_ATTACHMENTS}",
+        ]
+        if attachments:
+            lines.append("")
+            for idx, att in enumerate(attachments, start=1):
+                lines.append(f"  {html.escape(format_attachment_label(att, index=idx))}")
+        lines.append(
+            "\n<i>Можете дослать ещё текст или файлы (PDF, фото, видео, аудио, GIF), либо нажмите «✅ Готово, далее».</i>"
+        )
+        rows: list[list[InlineKeyboardButton]] = [
+            [
+                InlineKeyboardButton(
+                    text="✅ Готово, далее",
+                    callback_data="adm:nc_content_done",
+                    style=ButtonStyle.SUCCESS,
+                )
+            ]
+        ]
+        clear_row: list[InlineKeyboardButton] = []
+        if content_text:
+            clear_row.append(
+                InlineKeyboardButton(
+                    text="🗑 Очистить текст",
+                    callback_data="adm:nc_content_clr_txt",
+                )
+            )
+        if attachments:
+            clear_row.append(
+                InlineKeyboardButton(
+                    text="↩️ Убрать последний файл",
+                    callback_data="adm:nc_content_pop_file",
+                )
+            )
+        if clear_row:
+            rows.append(clear_row)
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="✖️ Отмена",
+                    callback_data="adm:menu",
+                    style=ButtonStyle.DANGER,
+                )
+            ]
+        )
+        return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+    async def _advance_after_content(
+        event: Message | CallbackQuery, state: FSMContext
+    ) -> None:
+        data = await state.get_data()
+        if data.get("is_paid"):
+            await state.set_state(AdminStates.new_prices)
+            await render_screen(
+                event,
+                "💲 <b>Шаг 5 из 6 — Цена товара</b>\n\n"
+                "Отправьте цену в <b>USD</b> (Stars и ₽ пересчитаются автоматически по курсу!) и опционально цену в <b>бонусах</b>:\n"
+                "• <code>3</code> → <b>$3</b> (авто-расчёт Stars и ₽)\n"
+                "• <code>3 150</code> → <b>$3</b> ИЛИ <b>150 бонусных звёзд</b>\n"
+                "• <code>0 25</code> → товар ТОЛЬКО за <b>25 бонусных звёзд</b>",
+                build_cancel_kb("adm:menu"),
+            )
+            return
+
+        await state.update_data(price_usd_cents=0, price_bonus_stars=0)
+        await _ask_wizard_cover(event, state)
+
+    async def _render_wizard_preview(
+        event: Message | CallbackQuery, state: FSMContext
+    ) -> None:
+        data = await state.get_data()
+        settings = await db.get_all_settings()
+        use_ce = settings.get("use_custom_emoji", "1") == "1"
+        init_keys = data.get("initial_keys") or []
+        attachments = list(data.get("attachments") or [])
+        icon_val = str(data.get("icon_emoji_id") or "").strip()
+        cover_id = str(data.get("cover_photo_id") or "").strip()
+        draft_item: dict[str, Any] = {
+            "id": 0,
+            "title": data.get("title", ""),
+            "description": data.get("description", ""),
+            "stock_mode": data.get("stock_mode", "unlimited"),
+            "is_paid": bool(data.get("is_paid")),
+            "price_usd_cents": int(data.get("price_usd_cents") or 0),
+            "price_rub": 0,
+            "price_stars": 0,
+            "price_bonus_stars": int(data.get("price_bonus_stars") or 0),
+            "bulk_discounts_json": "[]",
+            "stock_count": len(init_keys),
+            "instruction_text": "",
+            "activation_url": "",
+            "guide_url": "",
+            "icon_emoji_id": icon_val,
+        }
+        card_preview = format_item_card_text(draft_item, settings, has_access=False)
+        mode_lbl = PRODUCT_TYPES[mode_of(draft_item)]["label"]
+        cat_lbl = html.escape(data.get("category_title") or "Без категории")
+        if is_stock_based(draft_item):
+            content_note = f" | Склад: {len(init_keys)} шт."
+        else:
+            c_parts: list[str] = []
+            if (data.get("content_text") or "").strip():
+                c_parts.append("текст")
+            if attachments:
+                c_parts.append(f"файлов: {len(attachments)}")
+            content_note = f" | Контент: {', '.join(c_parts)}" if c_parts else ""
+        icon_note = (
+            f" | Иконка: {item_icon_html(draft_item, use_ce=use_ce)}"
+            if icon_val
+            else ""
+        )
+        summary = (
+            f"👁 <b>Предпросмотр новой позиции</b>\n"
+            f"<i>Тип: {mode_lbl} | Категория: {cat_lbl}{content_note}</i>{icon_note}\n"
+            f"{'─' * 20}\n"
+            f"{card_preview}"
+        )
+        await render_screen(
+            event,
+            summary,
+            build_wizard_preview_kb(has_icon=bool(icon_val)),
+            photo_id=cover_id,
         )
 
     async def _extract_stock_lines(message: Message, bot: Bot) -> list[str]:
@@ -1376,36 +1713,95 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             raw_txt = (message.text or "").strip()
             lines = [] if raw_txt == "-" else await _extract_stock_lines(message, bot)
             await state.update_data(
-                initial_keys=lines, content_text="", file_id="", file_type=""
+                initial_keys=lines,
+                content_text="",
+                attachments=[],
+                file_id="",
+                file_type="",
             )
-        else:
-            content_text = _extract_html(message)
-            file_id, file_type = _extract_media(message)
-            if not content_text and not file_id:
-                await message.answer("Отправьте текст, ссылку или файл.")
-                return
-            await state.update_data(
-                initial_keys=[],
-                content_text=content_text,
-                file_id=file_id,
-                file_type=file_type,
-            )
+            await _advance_after_content(message, state)
+            return
 
-        if data.get("is_paid"):
-            await state.set_state(AdminStates.new_prices)
+        msg_html = _extract_html(message)
+        file_id, file_type, file_name = _extract_media(message)
+        if not msg_html and not file_id:
             await message.answer(
-                "💲 <b>Шаг 5 из 6 — Цена товара</b>\n\n"
-                "Отправьте цену в <b>USD</b> (Stars и ₽ пересчитаются автоматически по курсу!) и опционально цену в <b>бонусах</b>:\n"
-                "• <code>3</code> → <b>$3</b> (авто-расчёт Stars и ₽)\n"
-                "• <code>3 150</code> → <b>$3</b> ИЛИ <b>150 бонусных звёзд</b>\n"
-                "• <code>0 25</code> → товар ТОЛЬКО за <b>25 бонусных звёзд</b>",
-                parse_mode="HTML",
-                reply_markup=build_cancel_kb("adm:menu"),
+                "Отправьте текст, ссылку или поддерживаемый файл (документ, фото, видео, аудио, голосовое, GIF, кружочек)."
             )
             return
 
-        await state.update_data(price_usd_cents=0, price_bonus_stars=0)
-        await _ask_wizard_cover(message, state)
+        cur_text = (data.get("content_text") or "").strip()
+        attachments: list[dict[str, str]] = list(data.get("attachments") or [])
+
+        if file_id:
+            if len(attachments) >= MAX_ITEM_ATTACHMENTS:
+                await message.answer(
+                    f"⚠️ Достигнут лимит вложений ({MAX_ITEM_ATTACHMENTS} шт.). "
+                    "Уберите лишний файл или нажмите «✅ Готово, далее»."
+                )
+                return
+            att_caption = ""
+            if msg_html:
+                if not cur_text and not attachments:
+                    cur_text = msg_html
+                else:
+                    att_caption = msg_html
+            attachments.append(
+                {
+                    "file_id": file_id,
+                    "file_type": file_type,
+                    "name": file_name,
+                    "caption": att_caption,
+                }
+            )
+        else:
+            cur_text = f"{cur_text}\n\n{msg_html}" if cur_text else msg_html
+
+        await state.update_data(
+            initial_keys=[],
+            content_text=cur_text,
+            attachments=attachments,
+            file_id=attachments[0]["file_id"] if attachments else "",
+            file_type=attachments[0]["file_type"] if attachments else "",
+        )
+        updated_data = await state.get_data()
+        status_text, status_kb = _build_wizard_content_status(updated_data)
+        await message.answer(status_text, parse_mode="HTML", reply_markup=status_kb)
+
+    @router.callback_query(AdminStates.new_content, F.data == "adm:nc_content_done")
+    async def cb_nc_content_done(call: CallbackQuery, state: FSMContext) -> None:
+        data = await state.get_data()
+        has_text = bool((data.get("content_text") or "").strip())
+        has_files = bool(data.get("attachments"))
+        if not has_text and not has_files:
+            await call.answer("Сначала отправьте текст или хотя бы один файл", show_alert=True)
+            return
+        await call.answer()
+        await _advance_after_content(call, state)
+
+    @router.callback_query(AdminStates.new_content, F.data == "adm:nc_content_clr_txt")
+    async def cb_nc_content_clr_txt(call: CallbackQuery, state: FSMContext) -> None:
+        await state.update_data(content_text="")
+        await call.answer("Текст очищен")
+        data = await state.get_data()
+        status_text, status_kb = _build_wizard_content_status(data)
+        await render_screen(call, status_text, status_kb)
+
+    @router.callback_query(AdminStates.new_content, F.data == "adm:nc_content_pop_file")
+    async def cb_nc_content_pop_file(call: CallbackQuery, state: FSMContext) -> None:
+        data = await state.get_data()
+        attachments: list[dict[str, str]] = list(data.get("attachments") or [])
+        if attachments:
+            attachments.pop()
+        await state.update_data(
+            attachments=attachments,
+            file_id=attachments[0]["file_id"] if attachments else "",
+            file_type=attachments[0]["file_type"] if attachments else "",
+        )
+        await call.answer("Последний файл убран")
+        updated = await state.get_data()
+        status_text, status_kb = _build_wizard_content_status(updated)
+        await render_screen(call, status_text, status_kb)
 
     @router.message(AdminStates.new_prices)
     async def process_new_prices(
@@ -1457,60 +1853,67 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             return
 
         await state.update_data(cover_photo_id=cover_id)
+        await state.set_state(None)
+        await _render_wizard_preview(message, state)
+
+    @router.callback_query(F.data == "adm:nc_icon")
+    async def cb_nc_icon(call: CallbackQuery, state: FSMContext) -> None:
         data = await state.get_data()
-        settings = await db.get_all_settings()
-        init_keys = data.get("initial_keys") or []
-        draft_item: dict[str, Any] = {
-            "id": 0,
-            "title": data.get("title", ""),
-            "description": data.get("description", ""),
-            "stock_mode": data.get("stock_mode", "unlimited"),
-            "is_paid": bool(data.get("is_paid")),
-            "price_usd_cents": int(data.get("price_usd_cents") or 0),
-            "price_rub": 0,
-            "price_stars": 0,
-            "price_bonus_stars": int(data.get("price_bonus_stars") or 0),
-            "bulk_discounts_json": "[]",
-            "stock_count": len(init_keys),
-            "instruction_text": "",
-            "activation_url": "",
-            "guide_url": "",
-            "icon_emoji_id": "",
-        }
-        card_preview = format_item_card_text(draft_item, settings, has_access=False)
-        mode_lbl = PRODUCT_TYPES[mode_of(draft_item)]["label"]
-        cat_lbl = html.escape(data.get("category_title") or "Без категории")
-        stock_note = f" | Склад: {len(init_keys)} шт." if is_stock_based(draft_item) else ""
-        summary = (
-            f"👁 <b>Предпросмотр новой позиции</b>\n"
-            f"<i>Тип: {mode_lbl} | Категория: {cat_lbl}{stock_note}</i>\n"
-            f"{'─' * 20}\n"
-            f"{card_preview}"
+        if not data.get("title"):
+            await call.answer("Черновик устарел, начните заново", show_alert=True)
+            await state.clear()
+            await show_admin_home(call)
+            return
+        cur_ic = str(data.get("icon_emoji_id") or "").strip()
+        cur_line = (
+            f"<b>Текущая:</b> <code>{html.escape(cur_ic)}</code>"
+            if cur_ic
+            else "<b>Текущая:</b> <i>по умолчанию</i>"
         )
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(
-                        text="🚀 Опубликовать",
-                        callback_data="adm:nc_save:1",
-                        style=ButtonStyle.SUCCESS,
-                    ),
-                    InlineKeyboardButton(
-                        text="💾 Сохранить скрытым",
-                        callback_data="adm:nc_save:0",
-                        style=ButtonStyle.PRIMARY,
-                    ),
-                ],
-                [
-                    InlineKeyboardButton(
-                        text="✖️ Отмена",
-                        callback_data="adm:menu",
-                        style=ButtonStyle.DANGER,
-                    )
-                ],
-            ]
+        await call.answer()
+        await state.set_state(AdminStates.new_icon)
+        await render_screen(
+            call,
+            f"✨ <b>Иконка новой позиции</b>\n\n{cur_line}\n\n"
+            "Отправьте:\n"
+            "• <b>любой кастомный эмодзи</b> (Telegram Premium) — бот сам вытащит его ID;\n"
+            "• <b>числовой ID</b> кастомного эмодзи (например <code>5796314805564346672</code>);\n"
+            "• <b>обычный эмодзи</b> (например <code>🤖</code> или <code>🔥</code>);\n"
+            "• или <code>-</code>, чтобы вернуть стандартную иконку.",
+            build_cancel_kb("adm:nc_preview"),
         )
-        await render_screen(message, summary, kb, photo_id=cover_id)
+
+    @router.callback_query(F.data == "adm:nc_preview")
+    async def cb_nc_preview(call: CallbackQuery, state: FSMContext) -> None:
+        data = await state.get_data()
+        if not data.get("title"):
+            await call.answer("Черновик устарел, начните заново", show_alert=True)
+            await state.clear()
+            await show_admin_home(call)
+            return
+        await call.answer()
+        await state.set_state(None)
+        await _render_wizard_preview(call, state)
+
+    @router.message(AdminStates.new_icon)
+    async def process_new_icon(message: Message, state: FSMContext) -> None:
+        raw = (message.text or "").strip()
+        entities = (message.entities or []) + (message.caption_entities or [])
+        ce_ids = [
+            str(e.custom_emoji_id)
+            for e in entities
+            if e.type == "custom_emoji" and e.custom_emoji_id
+        ]
+        ok, icon_val = parse_icon_input(raw, ce_ids)
+        if not ok:
+            await message.answer(
+                "Отправьте кастомный эмодзи, обычный эмодзи, его числовой ID или <code>-</code> для сброса.",
+                parse_mode="HTML",
+            )
+            return
+        await state.update_data(icon_emoji_id=icon_val)
+        await state.set_state(None)
+        await _render_wizard_preview(message, state)
 
     @router.callback_query(F.data.startswith("adm:nc_save:"))
     async def cb_nc_save(call: CallbackQuery, state: FSMContext, bot: Bot) -> None:
@@ -1521,15 +1924,20 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             await show_admin_home(call)
             return
         is_active = (call.data or "").endswith(":1")
+        attachments: list[dict[str, str]] = list(data.get("attachments") or [])
+        first_fid = attachments[0]["file_id"] if attachments else data.get("file_id", "")
+        first_ft = attachments[0]["file_type"] if attachments else data.get("file_type", "")
         await state.clear()
         await call.answer("Опубликовано! 🚀" if is_active else "Сохранено скрытым 💾")
         item_id = await db.create_item(
             title=data["title"],
             description=data.get("description", ""),
             cover_photo_id=data.get("cover_photo_id", ""),
+            icon_emoji_id=data.get("icon_emoji_id", ""),
             content_text=data.get("content_text", ""),
-            file_id=data.get("file_id", ""),
-            file_type=data.get("file_type", ""),
+            file_id=first_fid,
+            file_type=first_ft,
+            attachments_json=serialize_attachments(attachments),
             category_id=data.get("category_id"),
             stock_mode=data.get("stock_mode", "unlimited"),
             is_paid=bool(data.get("is_paid")),
@@ -2010,7 +2418,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
                 await call.answer(f"Ошибка публикации в канал: {exc}", show_alert=True)
             return
 
-        # Рассылка по всем активным пользователям бота
+        # Рассылка по всем активным пользователям бота (фоново, с ретраем при флуд-лимите и кнопкой «Стоп»)
         await call.answer("Рассылка о пополнении запущена!")
         btn = (
             InlineKeyboardButton(
@@ -2020,27 +2428,30 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             else InlineKeyboardButton(text="🛒 Купить", callback_data=f"item:view:{item_id}")
         )
         buy_kb = InlineKeyboardMarkup(inline_keyboard=[[btn]])
+        fallback_kb = strip_custom_emoji_from_markup(buy_kb)
         users = await db.get_all_active_user_ids()
-        status_msg = await call.message.edit_text(f"⏳ Отправляем уведомление о пополнении... (0 / {len(users)})")
-        sent = 0
-        for uid in users:
+        status_msg = await call.message.edit_text(
+            f"⏳ <b>Уведомление о пополнении</b> (0 / {len(users)})",
+            parse_mode="HTML",
+        )
+
+        async def _send_restock(uid: int) -> None:
             try:
                 await bot.send_message(uid, text, parse_mode="HTML", reply_markup=buy_kb)
-                sent += 1
-            except TelegramRetryAfter as exc:
-                await asyncio.sleep(exc.retry_after + 1)
-            except TelegramForbiddenError:
-                await db.set_user_blocked(uid, True)
-            except Exception:
-                pass
-            await asyncio.sleep(0.04)
+            except TelegramBadRequest as exc:
+                if "CUSTOM_EMOJI" in str(exc).upper():
+                    await bot.send_message(uid, text, parse_mode="HTML", reply_markup=fallback_kb)
+                else:
+                    raise
 
-        await status_msg.edit_text(
-            f"✅ <b>Уведомление о пополнении доставлено {sent} пользователям!</b>",
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup(
-                inline_keyboard=[[InlineKeyboardButton(text="⬅️ К товару", callback_data=f"adm:item:{item_id}")]]
-            ),
+        _start_broadcast_job(
+            status_msg=status_msg,
+            user_ids=users,
+            send_one=_send_restock,
+            title="Рассылка о пополнении",
+            back_cb=f"adm:item:{item_id}",
+            back_label="⬅️ К товару",
+            delay=0.04,
         )
 
     async def show_admin_item_tab(
@@ -2070,6 +2481,13 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             if item.get("is_paid"):
                 lines.append(f"• <b>Активация:</b> {html.escape(act_s[:60])}")
                 lines.append(f"• <b>Гайд:</b> {html.escape(guide_s[:60])}")
+            if not is_stock_based(item):
+                c_txt = (item.get("content_text") or "").strip()
+                atts = get_item_attachments(item)
+                lines.append(
+                    f"• <b>Контент выдачи:</b> текст {'✅ ' + str(len(c_txt)) + ' симв.' if c_txt else 'нет'} | "
+                    f"файлы {'✅ ' + str(len(atts)) + ' шт.' if atts else 'нет'}"
+                )
             await render_screen(event, "\n".join(lines), build_admin_item_text_kb(item))
             return
 
@@ -2467,17 +2885,148 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         else:
             await show_admin_item(message, bot, item_id)
 
+    async def show_item_files_screen(
+        event: Message | CallbackQuery, item_id: int
+    ) -> None:
+        item = await db.get_item(item_id)
+        if not item:
+            if isinstance(event, CallbackQuery):
+                await event.answer("Материал не найден", show_alert=True)
+            return
+        atts = get_item_attachments(item)
+        title_esc = html.escape(item["title"])
+        lines = [
+            f"📎 <b>Файлы выдачи — #{item_id} {title_esc}</b> ({len(atts)} / {MAX_ITEM_ATTACHMENTS})\n"
+        ]
+        rows: list[list[InlineKeyboardButton]] = []
+        if atts:
+            for idx, att in enumerate(atts):
+                lbl = format_attachment_label(att, index=idx + 1)
+                cap_mark = " 💬" if att.get("caption") else ""
+                lines.append(f"{html.escape(lbl)}{cap_mark}")
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            text=f"🗑 Удалить #{idx + 1}: {format_attachment_label(att)}"[:64],
+                            callback_data=f"adm:item_file_del:{item_id}:{idx}",
+                        )
+                    ]
+                )
+        else:
+            lines.append("<i>Файлы пока не прикреплены — выдаётся только текст (если задан).</i>")
+
+        if len(atts) < MAX_ITEM_ATTACHMENTS:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text="➕ Добавить файлы",
+                        callback_data=f"adm:item_file_add:{item_id}",
+                        style=ButtonStyle.SUCCESS,
+                    )
+                ]
+            )
+        if atts:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text="🗑 Удалить все файлы",
+                        callback_data=f"adm:item_file_clear:{item_id}",
+                        style=ButtonStyle.DANGER,
+                    )
+                ]
+            )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="📄 Текст выдачи",
+                    callback_data=f"adm:item_edit:{item_id}:content_text",
+                ),
+                InlineKeyboardButton(
+                    text="⬅️ К товару",
+                    callback_data=f"adm:item:{item_id}",
+                ),
+            ]
+        )
+        await render_screen(event, "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows))
+
     @router.callback_query(F.data.startswith("adm:item_file:"))
     async def cb_item_file(call: CallbackQuery, state: FSMContext) -> None:
-        item_id = int((call.data or "").split(":")[-1])
+        await state.clear()
+        raw_id = (call.data or "").split(":")[-1]
+        if not raw_id.isdigit():
+            await call.answer()
+            return
+        await call.answer()
+        await show_item_files_screen(call, int(raw_id))
+
+    @router.callback_query(F.data.startswith("adm:item_file_add:"))
+    async def cb_item_file_add(call: CallbackQuery, state: FSMContext) -> None:
+        raw_id = (call.data or "").split(":")[-1]
+        if not raw_id.isdigit():
+            await call.answer()
+            return
+        item_id = int(raw_id)
+        item = await db.get_item(item_id)
+        cur_cnt = len(get_item_attachments(item))
         await call.answer()
         await state.set_state(AdminStates.edit_item_file)
         await state.update_data(edit_item_id=item_id)
         await render_screen(
             call,
-            "📎 Отправьте новый файл (PDF/документ, видео, фото или аудио), или <code>-</code> чтобы удалить файл:",
-            build_cancel_kb(f"adm:item:{item_id}"),
+            f"➕ <b>Добавление файлов</b> (сейчас: {cur_cnt} / {MAX_ITEM_ATTACHMENTS})\n\n"
+            "Отправляйте один или несколько файлов подряд:\n"
+            "• PDF / архив / документ, фото, видео, аудио, голосовое, GIF или кружочек;\n"
+            "• можно добавить подпись к файлу — она придёт вместе с ним;\n"
+            "• отправьте <code>-</code>, чтобы очистить все файлы.\n\n"
+            "<i>Когда закончите, нажмите «✅ Готово».</i>",
+            InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="✅ Готово",
+                            callback_data=f"adm:item_file:{item_id}",
+                            style=ButtonStyle.SUCCESS,
+                        )
+                    ]
+                ]
+            ),
         )
+
+    @router.callback_query(F.data.startswith("adm:item_file_del:"))
+    async def cb_item_file_del(call: CallbackQuery) -> None:
+        parts = (call.data or "").split(":")
+        if len(parts) != 4 or not parts[2].isdigit() or not parts[3].isdigit():
+            await call.answer()
+            return
+        item_id, idx = int(parts[2]), int(parts[3])
+        item = await db.get_item(item_id)
+        if not item:
+            await call.answer("Материал не найден", show_alert=True)
+            return
+        atts = get_item_attachments(item)
+        if 0 <= idx < len(atts):
+            atts.pop(idx)
+            await db.update_item_attachments(
+                item_id,
+                serialize_attachments(atts),
+                first_file_id=atts[0]["file_id"] if atts else "",
+                first_file_type=atts[0]["file_type"] if atts else "",
+            )
+            await call.answer("Файл удалён")
+        else:
+            await call.answer()
+        await show_item_files_screen(call, item_id)
+
+    @router.callback_query(F.data.startswith("adm:item_file_clear:"))
+    async def cb_item_file_clear(call: CallbackQuery) -> None:
+        raw_id = (call.data or "").split(":")[-1]
+        if not raw_id.isdigit():
+            await call.answer()
+            return
+        item_id = int(raw_id)
+        await db.update_item_attachments(item_id, "[]", first_file_id="", first_file_type="")
+        await call.answer("Все файлы удалены")
+        await show_item_files_screen(call, item_id)
 
     @router.message(AdminStates.edit_item_file)
     async def process_item_file(
@@ -2487,19 +3036,61 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         item_id = int(data["edit_item_id"])
         if (message.text or "").strip() == "-":
             await state.clear()
-            await db.update_item_field(item_id, "file_id", "")
-            await db.update_item_field(item_id, "file_type", "")
-            await show_admin_item(message, bot, item_id)
+            await db.update_item_attachments(item_id, "[]", first_file_id="", first_file_type="")
+            await show_item_files_screen(message, item_id)
             return
 
-        file_id, file_type = _extract_media(message)
+        file_id, file_type, file_name = _extract_media(message)
         if not file_id:
-            await message.answer("Прикрепите файл или отправьте <code>-</code>.", parse_mode="HTML")
+            await message.answer(
+                "Прикрепите файл/медиа (PDF, фото, видео, аудио, голосовое, GIF, кружочек) или отправьте <code>-</code>.",
+                parse_mode="HTML",
+            )
             return
-        await state.clear()
-        await db.update_item_field(item_id, "file_id", file_id)
-        await db.update_item_field(item_id, "file_type", file_type)
-        await show_admin_item(message, bot, item_id)
+
+        item = await db.get_item(item_id)
+        if not item:
+            await state.clear()
+            return
+        atts = get_item_attachments(item)
+        if len(atts) >= MAX_ITEM_ATTACHMENTS:
+            await message.answer(
+                f"⚠️ Достигнут лимит файлов ({MAX_ITEM_ATTACHMENTS} шт.). Нажмите «✅ Готово»."
+            )
+            return
+
+        caption_html = _extract_html(message)
+        atts.append(
+            {
+                "file_id": file_id,
+                "file_type": file_type,
+                "name": file_name,
+                "caption": caption_html,
+            }
+        )
+        await db.update_item_attachments(
+            item_id,
+            serialize_attachments(atts),
+            first_file_id=atts[0]["file_id"],
+            first_file_type=atts[0]["file_type"],
+        )
+        await message.answer(
+            f"✅ Добавлено: <b>{html.escape(format_attachment_label(atts[-1]))}</b> "
+            f"(всего файлов: <b>{len(atts)}/{MAX_ITEM_ATTACHMENTS}</b>)\n"
+            "<i>Можете отправить ещё файл или нажать «✅ Готово».</i>",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="✅ Готово",
+                            callback_data=f"adm:item_file:{item_id}",
+                            style=ButtonStyle.SUCCESS,
+                        )
+                    ]
+                ]
+            ),
+        )
 
     @router.callback_query(F.data.startswith("adm:item_cover:"))
     async def cb_item_cover(call: CallbackQuery, state: FSMContext) -> None:
@@ -2562,22 +3153,14 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         data = await state.get_data()
         item_id = int(data["edit_item_id"])
         raw = (message.text or "").strip()
-
-        if raw == "-":
-            await state.clear()
-            await db.update_item_field(item_id, "icon_emoji_id", "")
-            await show_admin_item_tab(message, bot, item_id, "text")
-            return
-
         entities = (message.entities or []) + (message.caption_entities or [])
-        ce_list = [e for e in entities if e.type == "custom_emoji" and e.custom_emoji_id]
-        if ce_list:
-            icon_val = str(ce_list[0].custom_emoji_id)
-        elif raw.isdigit() and len(raw) >= 10:
-            icon_val = raw
-        elif raw and len(raw) <= 12:
-            icon_val = raw
-        else:
+        ce_ids = [
+            str(e.custom_emoji_id)
+            for e in entities
+            if e.type == "custom_emoji" and e.custom_emoji_id
+        ]
+        ok, icon_val = parse_icon_input(raw, ce_ids)
+        if not ok:
             await message.answer(
                 "Отправьте кастомный эмодзи, обычный эмодзи, его числовой ID или <code>-</code> для сброса.",
                 parse_mode="HTML",
@@ -3248,27 +3831,22 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             else None
         )
         user_ids = await db.get_all_active_user_ids()
-        status_msg = await call.message.edit_text(f"⏳ Рассылка... (0 / {len(user_ids)})")
-        sent, blocked, errors = 0, 0, 0
-        for uid in user_ids:
-            try:
-                await bot.copy_message(uid, data["bc_chat_id"], data["bc_message_id"], reply_markup=btn_markup)
-                sent += 1
-            except TelegramRetryAfter as exc:
-                await asyncio.sleep(exc.retry_after + 1)
-            except TelegramForbiddenError:
-                blocked += 1
-                await db.set_user_blocked(uid, True)
-            except Exception:
-                errors += 1
-            await asyncio.sleep(0.05)
-
-        await status_msg.edit_text(
-            f"✅ <b>Рассылка завершена!</b>\nДоставлено: <b>{sent}</b> | Блок: <b>{blocked}</b> | Ошибок: <b>{errors}</b>",
+        bc_chat_id = data["bc_chat_id"]
+        bc_message_id = data["bc_message_id"]
+        status_msg = await call.message.edit_text(
+            f"⏳ <b>Рассылка</b> (0 / {len(user_ids)})",
             parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup(
-                inline_keyboard=[[InlineKeyboardButton(text="⬅️ В админку", callback_data="adm:menu")]]
+        )
+        _start_broadcast_job(
+            status_msg=status_msg,
+            user_ids=user_ids,
+            send_one=lambda uid: bot.copy_message(
+                uid, bc_chat_id, bc_message_id, reply_markup=btn_markup
             ),
+            title="Рассылка",
+            back_cb="adm:menu",
+            back_label="⬅️ В админку",
+            delay=0.05,
         )
 
     # ==========================================

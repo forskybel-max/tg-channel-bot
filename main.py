@@ -6,11 +6,11 @@ import sys
 import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher
-from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BotCommand, BotCommandScopeChat, BotCommandScopeDefault
 
 from app.config import load_config
 from app.database import Database
+from app.fsm_storage import PostgresFSMStorage
 from app.handlers.admin import setup_admin_router
 from app.handlers.payments import setup_payments_router
 from app.handlers.user import setup_user_router
@@ -110,7 +110,7 @@ async def main() -> None:
     logger.info("База данных готова, таблицы проверены!")
 
     bot = Bot(token=config.bot_token)
-    dp = Dispatcher(storage=MemoryStorage())
+    dp = Dispatcher(storage=PostgresFSMStorage(db))
 
     dp.include_router(setup_admin_router(config, db))
     dp.include_router(setup_payments_router(config, db))

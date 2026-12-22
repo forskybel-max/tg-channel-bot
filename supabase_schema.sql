@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS items (
     instruction_text TEXT NOT NULL DEFAULT '',
     file_id TEXT NOT NULL DEFAULT '',
     file_type TEXT NOT NULL DEFAULT '',
+    attachments_json TEXT NOT NULL DEFAULT '[]',
     copy_snippet TEXT NOT NULL DEFAULT '',
     stock_mode TEXT NOT NULL DEFAULT 'unlimited', -- 'unlimited' (гайды) | 'keys' (коды/CDK) | 'accounts' (аккаунты) | 'links' (уникальные ссылки) | 'digital' (общий цифровой товар)
     is_paid BOOLEAN NOT NULL DEFAULT FALSE,
@@ -120,6 +121,13 @@ CREATE TABLE IF NOT EXISTS bonus_transactions (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS bot_fsm_states (
+    storage_key TEXT PRIMARY KEY,
+    state TEXT,
+    data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE INDEX IF NOT EXISTS idx_users_referred_by ON users(referred_by);
 CREATE INDEX IF NOT EXISTS idx_items_category_id ON items(category_id);
 CREATE INDEX IF NOT EXISTS idx_items_paid_active ON items(is_paid, is_active, sort_order);
@@ -143,5 +151,6 @@ ALTER TABLE user_items ENABLE ROW LEVEL SECURITY;
 ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
 ALTER TABLE used_payment_txs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE bonus_transactions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE bot_fsm_states ENABLE ROW LEVEL SECURITY;
 
-REVOKE ALL ON TABLE bot_settings, users, categories, items, item_stock, user_items, orders, used_payment_txs, bonus_transactions FROM anon, authenticated;
+REVOKE ALL ON TABLE bot_settings, users, categories, items, item_stock, user_items, orders, used_payment_txs, bonus_transactions, bot_fsm_states FROM anon, authenticated;

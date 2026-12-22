@@ -27,6 +27,7 @@ ALLOWED_ITEM_FIELDS = {
     "instruction_text",
     "file_id",
     "file_type",
+    "attachments_json",
     "copy_snippet",
     "stock_mode",
     "is_paid",
@@ -154,6 +155,7 @@ class Database:
                     instruction_text TEXT NOT NULL DEFAULT '',
                     file_id TEXT NOT NULL DEFAULT '',
                     file_type TEXT NOT NULL DEFAULT '',
+                    attachments_json TEXT NOT NULL DEFAULT '[]',
                     copy_snippet TEXT NOT NULL DEFAULT '',
                     stock_mode TEXT NOT NULL DEFAULT 'unlimited',
                     is_paid BOOLEAN NOT NULL DEFAULT FALSE,
@@ -178,7 +180,8 @@ class Database:
                     ADD COLUMN IF NOT EXISTS price_bonus_stars INTEGER NOT NULL DEFAULT 0,
                     ADD COLUMN IF NOT EXISTS bulk_discounts_json TEXT NOT NULL DEFAULT '[]',
                     ADD COLUMN IF NOT EXISTS activation_url TEXT NOT NULL DEFAULT '',
-                    ADD COLUMN IF NOT EXISTS guide_url TEXT NOT NULL DEFAULT '';
+                    ADD COLUMN IF NOT EXISTS guide_url TEXT NOT NULL DEFAULT '',
+                    ADD COLUMN IF NOT EXISTS attachments_json TEXT NOT NULL DEFAULT '[]';
 
                 UPDATE items
                 SET stock_mode = 'keys'
@@ -257,6 +260,13 @@ class Database:
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 );
 
+                CREATE TABLE IF NOT EXISTS bot_fsm_states (
+                    storage_key TEXT PRIMARY KEY,
+                    state TEXT,
+                    data JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_users_referred_by ON users(referred_by);
                 CREATE INDEX IF NOT EXISTS idx_items_category_id ON items(category_id);
                 CREATE INDEX IF NOT EXISTS idx_items_paid_active ON items(is_paid, is_active, sort_order);
@@ -280,6 +290,7 @@ class Database:
                 ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
                 ALTER TABLE used_payment_txs ENABLE ROW LEVEL SECURITY;
                 ALTER TABLE bonus_transactions ENABLE ROW LEVEL SECURITY;
+                ALTER TABLE bot_fsm_states ENABLE ROW LEVEL SECURITY;
                 """
             )
 
@@ -1206,10 +1217,12 @@ class Database:
         title: str,
         description: str = "",
         cover_photo_id: str = "",
+        icon_emoji_id: str = "",
         content_text: str = "",
         instruction_text: str = "",
         file_id: str = "",
         file_type: str = "",
+        attachments_json: str = "[]",
         copy_snippet: str = "",
         category_id: int | None = None,
         stock_mode: str = "unlimited",
@@ -1226,22 +1239,24 @@ class Database:
         item_id = await pool.fetchval(
             """
             INSERT INTO items (
-                category_id, title, description, cover_photo_id,
-                content_text, instruction_text, file_id, file_type, copy_snippet,
+                category_id, title, description, cover_photo_id, icon_emoji_id,
+                content_text, instruction_text, file_id, file_type, attachments_json, copy_snippet,
                 stock_mode, is_paid, price_usd_cents, price_rub, price_stars, price_bonus_stars,
                 activation_url, guide_url, is_active
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
             RETURNING id
             """,
             category_id,
             title.strip(),
             description.strip(),
             cover_photo_id,
+            (icon_emoji_id or "").strip(),
             content_text.strip(),
             instruction_text.strip(),
             file_id,
             file_type,
+            (attachments_json or "[]").strip() or "[]",
             copy_snippet.strip(),
             stock_mode,
             is_paid,
@@ -1262,14 +1277,14 @@ class Database:
             """
             INSERT INTO items (
                 category_id, title, description, cover_photo_id, icon_emoji_id,
-                content_text, instruction_text, file_id, file_type, copy_snippet,
+                content_text, instruction_text, file_id, file_type, attachments_json, copy_snippet,
                 stock_mode, is_paid, price_usd_cents, price_rub, price_stars,
                 price_bonus_stars, bulk_discounts_json, activation_url, guide_url,
                 claims_count, is_active, sort_order
             )
             SELECT
                 category_id, title || ' (копия)', description, cover_photo_id, icon_emoji_id,
-                content_text, instruction_text, file_id, file_type, copy_snippet,
+                content_text, instruction_text, file_id, file_type, attachments_json, copy_snippet,
                 stock_mode, is_paid, price_usd_cents, price_rub, price_stars,
                 price_bonus_stars, bulk_discounts_json, activation_url, guide_url,
                 0, FALSE, sort_order
@@ -1288,6 +1303,27 @@ class Database:
         await pool.execute(
             f"UPDATE items SET {field} = $1 WHERE id = $2",
             value,
+            item_id,
+        )
+
+    async def update_item_attachments(
+        self,
+        item_id: int,
+        attachments_json: str,
+        first_file_id: str = "",
+        first_file_type: str = "",
+    ) -> None:
+        """Сохраняет список вложений и синхронизирует legacy-поля file_id/file_type."""
+        pool = self._require_pool()
+        await pool.execute(
+            """
+            UPDATE items
+            SET attachments_json = $1, file_id = $2, file_type = $3
+            WHERE id = $4
+            """,
+            (attachments_json or "[]").strip() or "[]",
+            first_file_id,
+            first_file_type,
             item_id,
         )
 

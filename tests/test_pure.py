@@ -1,7 +1,14 @@
+import asyncio
+import json
 import unittest
+from unittest.mock import AsyncMock, MagicMock
+
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+from aiogram.fsm.storage.base import StorageKey
 
 from app.emojis import category_icon_for_button
-from app.handlers.admin import build_edit_field_prompt
+from app.fsm_storage import PostgresFSMStorage, _storage_key_str
+from app.handlers.admin import build_edit_field_prompt, parse_icon_input, send_with_retry
 from app.handlers.user import format_item_card_text
 from app.keyboards import (
     build_admin_item_manage_kb,
@@ -12,6 +19,7 @@ from app.keyboards import (
     build_checkout_kb,
     build_item_card_kb,
     build_my_items_kb,
+    build_wizard_preview_kb,
 )
 from app.product_types import (
     allows_quantity,
@@ -22,7 +30,15 @@ from app.product_types import (
     split_stock_text,
     type_noun,
 )
-from app.services.delivery import build_delivery_keyboard, build_waiting_text
+from app.services.delivery import (
+    build_delivery_keyboard,
+    build_waiting_text,
+    deliver_item_content,
+    format_attachment_label,
+    get_item_attachments,
+    serialize_attachments,
+    split_html_text,
+)
 from app.services.payment_gateways import format_usd_with_rub
 
 BASE_SETTINGS = {
@@ -343,6 +359,207 @@ class AdminItemEditorTests(unittest.TestCase):
         )
         texts = [b.text for r in kb.inline_keyboard for b in r]
         self.assertTrue(any("$0.00 (0 ₽)" in t for t in texts))
+
+
+class WizardIconAndAttachmentsTests(unittest.TestCase):
+    def test_parse_icon_input(self) -> None:
+        self.assertEqual(parse_icon_input("-"), (True, ""))
+        self.assertEqual(parse_icon_input("🤖"), (True, "🤖"))
+        self.assertEqual(
+            parse_icon_input("5796314805564346672"),
+            (True, "5796314805564346672"),
+        )
+        self.assertEqual(
+            parse_icon_input("💎", custom_emoji_ids=["5427168083074628963"]),
+            (True, "5427168083074628963"),
+        )
+        self.assertEqual(parse_icon_input(""), (False, ""))
+        self.assertEqual(parse_icon_input("слишком длинный текст для иконки"), (False, ""))
+
+    def test_wizard_preview_kb_icon_button(self) -> None:
+        kb_no_icon = build_wizard_preview_kb(has_icon=False)
+        texts_no = [b.text for r in kb_no_icon.inline_keyboard for b in r]
+        cbs_no = [b.callback_data for r in kb_no_icon.inline_keyboard for b in r]
+        self.assertIn("✨ Задать иконку", texts_no)
+        self.assertIn("adm:nc_icon", cbs_no)
+        self.assertIn("adm:nc_save:1", cbs_no)
+        self.assertIn("adm:nc_save:0", cbs_no)
+
+        kb_with_icon = build_wizard_preview_kb(has_icon=True)
+        texts_yes = [b.text for r in kb_with_icon.inline_keyboard for b in r]
+        self.assertIn("✨ Изменить иконку", texts_yes)
+
+    def test_get_item_attachments_and_legacy_fallback(self) -> None:
+        legacy = {"file_id": "doc_123", "file_type": "document", "attachments_json": "[]"}
+        atts = get_item_attachments(legacy)
+        self.assertEqual(len(atts), 1)
+        self.assertEqual(atts[0]["file_id"], "doc_123")
+        self.assertEqual(atts[0]["file_type"], "document")
+
+        multi_raw = serialize_attachments(
+            [
+                {"file_id": "f1", "file_type": "document", "name": "guide.pdf", "caption": ""},
+                {"file_id": "f2", "file_type": "video", "name": "lesson.mp4", "caption": "Урок 1"},
+            ]
+        )
+        multi = get_item_attachments({"attachments_json": multi_raw, "file_id": "ignored"})
+        self.assertEqual(len(multi), 2)
+        self.assertEqual(multi[0]["name"], "guide.pdf")
+        self.assertEqual(multi[1]["caption"], "Урок 1")
+        self.assertIn("guide.pdf", format_attachment_label(multi[0], index=1))
+
+        # Невалидный JSON не роняет парсер
+        self.assertEqual(get_item_attachments({"attachments_json": "{broken"}), [])
+
+    def test_admin_guide_kb_shows_attachment_count(self) -> None:
+        atts_json = json.dumps(
+            [
+                {"file_id": "f1", "file_type": "document", "name": "a.pdf", "caption": ""},
+                {"file_id": "f2", "file_type": "photo", "name": "Фото", "caption": ""},
+            ]
+        )
+        guide = {
+            "id": 5,
+            "title": "AI Guide",
+            "is_paid": False,
+            "is_active": True,
+            "stock_mode": "unlimited",
+            "attachments_json": atts_json,
+        }
+        kb = build_admin_item_manage_kb(guide, "test_bot")
+        texts = [b.text for r in kb.inline_keyboard for b in r]
+        self.assertTrue(any("Файлы выдачи (2)" in t for t in texts))
+
+    def test_split_html_text(self) -> None:
+        short = "Привет"
+        self.assertEqual(split_html_text(short, limit=100), ["Привет"])
+        long_text = ("Строка текста\n" * 400).strip()
+        chunks = split_html_text(long_text, limit=1000)
+        self.assertGreater(len(chunks), 1)
+        for ch in chunks:
+            self.assertLessEqual(len(ch), 1000)
+
+    def test_fsm_storage_key_str(self) -> None:
+        sk = StorageKey(bot_id=1, chat_id=2, user_id=3)
+        self.assertEqual(_storage_key_str(sk), "1:2:3:::default")
+        self.assertIsNotNone(PostgresFSMStorage)
+
+
+class DeliveryAndBroadcastBugfixTests(unittest.IsolatedAsyncioTestCase):
+    def _mock_bot(self) -> MagicMock:
+        bot = MagicMock()
+        bot.send_message = AsyncMock()
+        bot.send_photo = AsyncMock()
+        bot.send_document = AsyncMock()
+        bot.send_video = AsyncMock()
+        bot.send_audio = AsyncMock()
+        bot.send_voice = AsyncMock()
+        bot.send_animation = AsyncMock()
+        bot.send_video_note = AsyncMock()
+        return bot
+
+    async def test_deliver_text_only_and_long_split(self) -> None:
+        bot = self._mock_bot()
+        long_guide = {
+            "id": 1,
+            "title": "Большой гайд",
+            "is_paid": False,
+            "stock_mode": "unlimited",
+            "content_text": "Абзац гайда.\n\n" * 400,
+            "attachments_json": "[]",
+        }
+        await deliver_item_content(bot, 100, long_guide, use_ce=False)
+        self.assertGreaterEqual(bot.send_message.await_count, 2)
+        # Клавиатура прикреплена только к последнему сообщению
+        first_kb = bot.send_message.await_args_list[0].kwargs.get("reply_markup")
+        last_kb = bot.send_message.await_args_list[-1].kwargs.get("reply_markup")
+        self.assertIsNone(first_kb)
+        self.assertIsNotNone(last_kb)
+
+    async def test_deliver_single_file_with_short_text(self) -> None:
+        bot = self._mock_bot()
+        item = {
+            "id": 2,
+            "title": "PDF-гайд",
+            "is_paid": False,
+            "stock_mode": "unlimited",
+            "content_text": "Краткое описание гайда",
+            "attachments_json": serialize_attachments(
+                [{"file_id": "PDF1", "file_type": "document", "name": "g.pdf", "caption": ""}]
+            ),
+        }
+        await deliver_item_content(bot, 100, item, use_ce=False)
+        self.assertEqual(bot.send_document.await_count, 1)
+        self.assertEqual(bot.send_message.await_count, 0)
+
+    async def test_deliver_multi_files_with_text(self) -> None:
+        bot = self._mock_bot()
+        item = {
+            "id": 3,
+            "title": "Комплексный гайд",
+            "is_paid": False,
+            "stock_mode": "unlimited",
+            "content_text": "Текстовая часть гайда",
+            "attachments_json": serialize_attachments(
+                [
+                    {"file_id": "DOC1", "file_type": "document", "name": "1.pdf", "caption": "Чек-лист"},
+                    {"file_id": "VID1", "file_type": "video", "name": "2.mp4", "caption": "Видеоурок"},
+                    {"file_id": "VN1", "file_type": "video_note", "name": "Кружочек", "caption": ""},
+                ]
+            ),
+        }
+        await deliver_item_content(bot, 100, item, use_ce=False)
+        self.assertEqual(bot.send_message.await_count, 1)
+        self.assertEqual(bot.send_document.await_count, 1)
+        self.assertEqual(bot.send_video.await_count, 1)
+        self.assertEqual(bot.send_video_note.await_count, 1)
+        # Кнопки на последнем вложении (video_note)
+        self.assertIsNone(bot.send_document.await_args.kwargs.get("reply_markup"))
+        self.assertIsNotNone(bot.send_video_note.await_args.kwargs.get("reply_markup"))
+
+    async def test_deliver_photo_fallback_uses_send_photo_not_document(self) -> None:
+        bot = self._mock_bot()
+        bad_req = TelegramBadRequest(method=MagicMock(), message="can't parse entities")
+        bot.send_photo = AsyncMock(side_effect=[bad_req, None])
+        item = {
+            "id": 4,
+            "title": "Фото-гайд",
+            "is_paid": False,
+            "stock_mode": "unlimited",
+            "content_text": "Текст <broken",
+            "attachments_json": serialize_attachments(
+                [{"file_id": "PH1", "file_type": "photo", "name": "Фото", "caption": ""}]
+            ),
+        }
+        await deliver_item_content(bot, 100, item, use_ce=False)
+        self.assertEqual(bot.send_photo.await_count, 2)
+        self.assertEqual(bot.send_document.await_count, 0)
+
+    async def test_send_with_retry_retries_on_flood_limit(self) -> None:
+        calls = 0
+        sleeps: list[float] = []
+
+        async def fake_sleep(sec: float) -> None:
+            sleeps.append(sec)
+
+        async def flaky_send() -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise TelegramRetryAfter(method=MagicMock(), message="flood", retry_after=2)
+
+        res = await send_with_retry(flaky_send, max_retries=3, sleep_fn=fake_sleep)
+        self.assertEqual(res, "sent")
+        self.assertEqual(calls, 2)
+        self.assertEqual(sleeps, [3.0])
+
+        async def blocked_send() -> None:
+            raise TelegramForbiddenError(method=MagicMock(), message="blocked")
+
+        self.assertEqual(
+            await send_with_retry(blocked_send, max_retries=3, sleep_fn=fake_sleep),
+            "blocked",
+        )
 
 
 if __name__ == "__main__":

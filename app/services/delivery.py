@@ -1,5 +1,7 @@
 import html
+import json
 import logging
+from collections.abc import Mapping
 from typing import Any
 
 from aiogram import Bot
@@ -12,6 +14,128 @@ from app.emojis import ce, ce_id, plural_ru, strip_custom_emoji_from_markup
 from app.product_types import PRODUCT_TYPES, mode_of
 
 logger = logging.getLogger(__name__)
+
+MAX_ITEM_ATTACHMENTS = 10
+
+ATTACHMENT_TYPE_META: dict[str, tuple[str, str]] = {
+    "document": ("📄", "Файл"),
+    "photo": ("🖼", "Фото"),
+    "video": ("🎥", "Видео"),
+    "audio": ("🎵", "Аудио"),
+    "voice": ("🎤", "Голосовое"),
+    "animation": ("🎞", "GIF"),
+    "video_note": ("⚪️", "Кружочек"),
+}
+
+
+def get_item_attachments(item: Mapping[str, Any] | None) -> list[dict[str, str]]:
+    """
+    Возвращает нормализованный список вложений товара/гайда.
+    Поддерживает новый формат attachments_json и старые поля file_id/file_type.
+    """
+    if not item:
+        return []
+    raw = item.get("attachments_json")
+    parsed: list[dict[str, str]] = []
+    if isinstance(raw, list):
+        candidates = raw
+    elif isinstance(raw, str) and raw.strip():
+        try:
+            loaded = json.loads(raw)
+            candidates = loaded if isinstance(loaded, list) else []
+        except Exception:
+            candidates = []
+    else:
+        candidates = []
+
+    for entry in candidates:
+        if not isinstance(entry, Mapping):
+            continue
+        fid = str(entry.get("file_id") or "").strip()
+        ftype = str(entry.get("file_type") or "document").strip().lower()
+        if not fid:
+            continue
+        if ftype not in ATTACHMENT_TYPE_META:
+            ftype = "document"
+        parsed.append(
+            {
+                "file_id": fid,
+                "file_type": ftype,
+                "name": str(entry.get("name") or "").strip()[:120],
+                "caption": str(entry.get("caption") or "").strip(),
+            }
+        )
+        if len(parsed) >= MAX_ITEM_ATTACHMENTS:
+            break
+
+    if parsed:
+        return parsed
+
+    legacy_fid = str(item.get("file_id") or "").strip()
+    if legacy_fid:
+        legacy_ft = str(item.get("file_type") or "document").strip().lower()
+        if legacy_ft not in ATTACHMENT_TYPE_META:
+            legacy_ft = "document"
+        return [
+            {
+                "file_id": legacy_fid,
+                "file_type": legacy_ft,
+                "name": "",
+                "caption": "",
+            }
+        ]
+    return []
+
+
+def serialize_attachments(attachments: list[dict[str, str]]) -> str:
+    clean: list[dict[str, str]] = []
+    for entry in attachments[:MAX_ITEM_ATTACHMENTS]:
+        fid = str(entry.get("file_id") or "").strip()
+        if not fid:
+            continue
+        ftype = str(entry.get("file_type") or "document").strip().lower()
+        if ftype not in ATTACHMENT_TYPE_META:
+            ftype = "document"
+        clean.append(
+            {
+                "file_id": fid,
+                "file_type": ftype,
+                "name": str(entry.get("name") or "").strip()[:120],
+                "caption": str(entry.get("caption") or "").strip(),
+            }
+        )
+    return json.dumps(clean, ensure_ascii=False)
+
+
+def format_attachment_label(att: Mapping[str, Any], index: int | None = None) -> str:
+    ftype = str(att.get("file_type") or "document").strip().lower()
+    icon, default_name = ATTACHMENT_TYPE_META.get(ftype, ("📎", "Файл"))
+    name = str(att.get("name") or "").strip() or default_name
+    prefix = f"{index}. " if index is not None else ""
+    return f"{prefix}{icon} {name}"
+
+
+def split_html_text(text: str, limit: int = 4096) -> list[str]:
+    """Разбивает длинный текст на части <= limit символов по переносам строк (без обрезки)."""
+    if not text:
+        return [""]
+    if len(text) <= limit:
+        return [text]
+    chunks: list[str] = []
+    remaining = text
+    while len(remaining) > limit:
+        cut = remaining.rfind("\n\n", 0, limit)
+        if cut < limit // 3:
+            cut = remaining.rfind("\n", 0, limit)
+        if cut < limit // 3:
+            cut = remaining.rfind(" ", 0, limit)
+        if cut <= 0:
+            cut = limit
+        chunks.append(remaining[:cut].rstrip())
+        remaining = remaining[cut:].lstrip()
+    if remaining:
+        chunks.append(remaining)
+    return chunks
 
 
 def _deliv_btn(
@@ -194,30 +318,97 @@ async def _safe_send_html(
     text: str,
     reply_markup: InlineKeyboardMarkup | None = None,
 ) -> None:
-    try:
-        await bot.send_message(
-            chat_id=chat_id,
-            text=text,
-            parse_mode="HTML",
-            reply_markup=reply_markup,
-            disable_web_page_preview=True,
-        )
-    except TelegramBadRequest as exc:
-        if "CUSTOM_EMOJI" in str(exc).upper():
+    chunks = split_html_text(text, limit=4096)
+    for idx, chunk in enumerate(chunks):
+        kb = reply_markup if idx == len(chunks) - 1 else None
+        try:
             await bot.send_message(
                 chat_id=chat_id,
-                text=text,
+                text=chunk,
                 parse_mode="HTML",
-                reply_markup=strip_custom_emoji_from_markup(reply_markup),
+                reply_markup=kb,
                 disable_web_page_preview=True,
+            )
+        except TelegramBadRequest as exc:
+            if "CUSTOM_EMOJI" in str(exc).upper():
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=chunk,
+                    parse_mode="HTML",
+                    reply_markup=strip_custom_emoji_from_markup(kb),
+                    disable_web_page_preview=True,
+                )
+            else:
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=chunk,
+                    reply_markup=strip_custom_emoji_from_markup(kb),
+                    disable_web_page_preview=True,
+                )
+
+
+async def _send_single_media(
+    bot: Bot,
+    chat_id: int,
+    att: Mapping[str, Any],
+    *,
+    caption: str | None = None,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> None:
+    """Отправляет одно вложение нужного типа с корректным фоллбэком (тем же методом, а не send_document)."""
+    file_id = str(att.get("file_id") or "").strip()
+    file_type = str(att.get("file_type") or "document").strip().lower()
+    if not file_id:
+        return
+
+    cap = caption[:1024] if caption else None
+
+    async def _call(
+        *,
+        use_html: bool,
+        kb: InlineKeyboardMarkup | None,
+    ) -> None:
+        pm = "HTML" if use_html else None
+        if file_type == "photo":
+            await bot.send_photo(
+                chat_id=chat_id, photo=file_id, caption=cap, parse_mode=pm, reply_markup=kb
+            )
+        elif file_type == "video":
+            await bot.send_video(
+                chat_id=chat_id, video=file_id, caption=cap, parse_mode=pm, reply_markup=kb
+            )
+        elif file_type == "audio":
+            await bot.send_audio(
+                chat_id=chat_id, audio=file_id, caption=cap, parse_mode=pm, reply_markup=kb
+            )
+        elif file_type == "voice":
+            await bot.send_voice(
+                chat_id=chat_id, voice=file_id, caption=cap, parse_mode=pm, reply_markup=kb
+            )
+        elif file_type == "animation":
+            await bot.send_animation(
+                chat_id=chat_id, animation=file_id, caption=cap, parse_mode=pm, reply_markup=kb
+            )
+        elif file_type == "video_note":
+            await bot.send_video_note(
+                chat_id=chat_id, video_note=file_id, reply_markup=kb
             )
         else:
-            await bot.send_message(
-                chat_id=chat_id,
-                text=text,
-                reply_markup=strip_custom_emoji_from_markup(reply_markup),
-                disable_web_page_preview=True,
+            await bot.send_document(
+                chat_id=chat_id, document=file_id, caption=cap, parse_mode=pm, reply_markup=kb
             )
+
+    try:
+        await _call(use_html=True, kb=reply_markup)
+    except TelegramBadRequest as exc:
+        clean_kb = strip_custom_emoji_from_markup(reply_markup)
+        if "CUSTOM_EMOJI" in str(exc).upper():
+            try:
+                await _call(use_html=True, kb=clean_kb)
+                return
+            except TelegramBadRequest:
+                pass
+        await _call(use_html=False, kb=clean_kb)
 
 
 async def deliver_item_content(
@@ -242,8 +433,7 @@ async def deliver_item_content(
     """
     title = html.escape(item.get("title", "Материал"))
     body = (item.get("content_text") or "").strip()
-    file_id = (item.get("file_id") or "").strip()
-    file_type = (item.get("file_type") or "").strip()
+    attachments = get_item_attachments(item)
     keys_list = [k.strip() for k in (delivered_keys or []) if k.strip()]
     code_suffix = f" | <code>#{html.escape(order_code)}</code>" if order_code else ""
     mode = mode_of(item)
@@ -385,56 +575,44 @@ async def deliver_item_content(
         delivered_keys=keys_list,
     )
 
-    if not file_id:
-        await _safe_send_html(bot, chat_id, full_text[:4096], reply_markup=markup)
+    if not attachments:
+        await _safe_send_html(bot, chat_id, full_text, reply_markup=markup)
         return
 
-    caption = full_text if len(full_text) <= 1024 else f"{top_title}\n\n📦 <b>{title}</b>{code_suffix}"
-    attach_markup = markup if len(full_text) <= 1024 else None
-
-    try:
-        if file_type == "photo":
-            await bot.send_photo(
-                chat_id=chat_id,
-                photo=file_id,
-                caption=caption,
-                parse_mode="HTML",
-                reply_markup=attach_markup,
-            )
-        elif file_type == "video":
-            await bot.send_video(
-                chat_id=chat_id,
-                video=file_id,
-                caption=caption,
-                parse_mode="HTML",
-                reply_markup=attach_markup,
-            )
-        elif file_type == "audio":
-            await bot.send_audio(
-                chat_id=chat_id,
-                audio=file_id,
-                caption=caption,
-                parse_mode="HTML",
-                reply_markup=attach_markup,
-            )
-        else:
-            await bot.send_document(
-                chat_id=chat_id,
-                document=file_id,
-                caption=caption,
-                parse_mode="HTML",
-                reply_markup=attach_markup,
-            )
-    except TelegramBadRequest:
-        await bot.send_document(
-            chat_id=chat_id,
-            document=file_id,
-            caption=item.get("title", "Материал")[:1024],
-            reply_markup=strip_custom_emoji_from_markup(attach_markup),
+    # Одиночное вложение: если помещается в caption и тип поддерживает подпись — отправляем одним сообщением
+    if len(attachments) == 1:
+        att = attachments[0]
+        att_cap = (att.get("caption") or "").strip()
+        combined_text = (
+            f"{full_text}\n\n{att_cap}" if (att_cap and att_cap not in full_text) else full_text
         )
+        if att["file_type"] != "video_note" and len(combined_text) <= 1024:
+            await _send_single_media(
+                bot, chat_id, att, caption=combined_text, reply_markup=markup
+            )
+            return
 
-    if len(full_text) > 1024:
-        await _safe_send_html(bot, chat_id, full_text[:4096], reply_markup=markup)
+        short_cap = (
+            None
+            if att["file_type"] == "video_note"
+            else (att_cap[:1024] if att_cap else f"{top_title}\n\n📦 <b>{title}</b>{code_suffix}")
+        )
+        await _send_single_media(bot, chat_id, att, caption=short_cap, reply_markup=None)
+        await _safe_send_html(bot, chat_id, full_text, reply_markup=markup)
+        return
+
+    # Несколько вложений: сначала шапка/текст гайда, затем все файлы, а кнопки — под последним файлом
+    await _safe_send_html(bot, chat_id, full_text, reply_markup=None)
+    last_idx = len(attachments) - 1
+    for idx, att in enumerate(attachments):
+        att_cap = (att.get("caption") or "").strip() or None
+        await _send_single_media(
+            bot,
+            chat_id,
+            att,
+            caption=None if att["file_type"] == "video_note" else att_cap,
+            reply_markup=markup if idx == last_idx else None,
+        )
 
 
 async def notify_admins_missing_codes(
