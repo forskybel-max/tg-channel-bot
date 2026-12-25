@@ -1158,6 +1158,8 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         await state.clear()
         await db.attach_receipt_to_order(order["id"], file_id, file_type, note)
 
+        settings = await db.get_all_settings()
+        use_ce = settings.get("use_custom_emoji", "1") == "1"
         await message.answer(
             f"⏳ <b>Чек по заказу <code>#{order['order_code']}</code> отправлен на проверку!</b>\n\n"
             "Как только администратор подтвердит оплату, бот сразу пришлёт вам товар сюда в чат.",
@@ -1165,10 +1167,12 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             reply_markup=InlineKeyboardMarkup(
                 inline_keyboard=[
                     [
-                        InlineKeyboardButton(
-                            text="↩ Главное меню",
+                        make_btn(
+                            text="Главное меню",
+                            emoji_key="back",
+                            fallback_prefix="↩",
+                            use_ce=use_ce,
                             callback_data="nav:home",
-                            style=ButtonStyle.PRIMARY,
                         )
                     ]
                 ]
@@ -1227,23 +1231,29 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         if raw_id.isdigit():
             await db.cancel_order(int(raw_id), call.from_user.id)
         await call.answer("Счёт отменён")
+        settings = await db.get_all_settings()
+        use_ce = settings.get("use_custom_emoji", "1") == "1"
         await render_screen(
             call,
             "❌ <b>Счёт отменён.</b> Вы можете вернуться в каталог или главное меню.",
             InlineKeyboardMarkup(
                 inline_keyboard=[
                     [
-                        InlineKeyboardButton(
-                            text="🛒 В каталог",
+                        make_btn(
+                            text="В каталог",
+                            emoji_key="cart",
+                            fallback_prefix="🛒",
+                            use_ce=use_ce,
                             callback_data="nav:shop",
-                            style=ButtonStyle.PRIMARY,
                         )
                     ],
                     [
-                        InlineKeyboardButton(
-                            text="↩ Главное меню",
+                        make_btn(
+                            text="Главное меню",
+                            emoji_key="back",
+                            fallback_prefix="↩",
+                            use_ce=use_ce,
                             callback_data="nav:home",
-                            style=ButtonStyle.PRIMARY,
                         )
                     ],
                 ]
@@ -1291,10 +1301,12 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         )
         rows.append(
             [
-                InlineKeyboardButton(
-                    text="↩ В профиль",
+                make_btn(
+                    text="В профиль",
+                    emoji_key="back",
+                    fallback_prefix="↩",
+                    use_ce=use_ce,
                     callback_data="nav:profile",
-                    style=ButtonStyle.PRIMARY,
                 )
             ]
         )
@@ -1427,10 +1439,12 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             )
         rows.append(
             [
-                InlineKeyboardButton(
-                    text="↩ Назад",
+                make_btn(
+                    text="Назад",
+                    emoji_key="back",
+                    fallback_prefix="↩",
+                    use_ce=use_ce,
                     callback_data="topup:start",
-                    style=ButtonStyle.PRIMARY,
                 )
             ]
         )

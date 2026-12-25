@@ -288,10 +288,12 @@ def build_profile_kb(use_ce: bool = True, enable_balance: bool = True) -> Inline
                 )
             ],
             [
-                InlineKeyboardButton(
-                    text="↩ Главное меню",
+                _btn(
+                    text="Главное меню",
+                    emoji_key="back",
+                    fallback_prefix="↩",
+                    use_ce=use_ce,
                     callback_data="nav:home",
-                    style=ButtonStyle.PRIMARY,
                 )
             ],
         ]
@@ -342,10 +344,12 @@ def build_bonus_system_kb(ref_link: str, use_ce: bool = True) -> InlineKeyboardM
                 )
             ],
             [
-                InlineKeyboardButton(
-                    text="↩ Главное меню",
+                _btn(
+                    text="Главное меню",
+                    emoji_key="back",
+                    fallback_prefix="↩",
+                    use_ce=use_ce,
                     callback_data="nav:home",
-                    style=ButtonStyle.PRIMARY,
                 )
             ],
         ]
@@ -384,10 +388,12 @@ def build_exchange_kb(
 
     rows.append(
         [
-            InlineKeyboardButton(
-                text="↩ Назад в меню",
+            _btn(
+                text="Назад в меню",
+                emoji_key="back",
+                fallback_prefix="↩",
+                use_ce=use_ce,
                 callback_data="nav:home",
-                style=ButtonStyle.PRIMARY,
             )
         ]
     )
@@ -528,10 +534,12 @@ def build_catalog_kb(
     if in_category:
         rows.append(
             [
-                InlineKeyboardButton(
-                    text="↩ Категории",
+                _btn(
+                    text="Категории",
+                    emoji_key="back",
+                    fallback_prefix="↩",
+                    use_ce=use_ce,
                     callback_data=f"nav:{section}",
-                    style=ButtonStyle.PRIMARY,
                 ),
                 _btn(
                     text="Главное меню",
@@ -545,10 +553,12 @@ def build_catalog_kb(
     else:
         rows.append(
             [
-                InlineKeyboardButton(
-                    text="↩ Главное меню",
+                _btn(
+                    text="Главное меню",
+                    emoji_key="back",
+                    fallback_prefix="↩",
+                    use_ce=use_ce,
                     callback_data="nav:home",
-                    style=ButtonStyle.PRIMARY,
                 )
             ]
         )
@@ -608,10 +618,12 @@ def build_my_items_kb(
         )
     rows.append(
         [
-            InlineKeyboardButton(
-                text="↩ В профиль",
+            _btn(
+                text="В профиль",
+                emoji_key="back",
+                fallback_prefix="↩",
+                use_ce=use_ce,
                 callback_data="nav:profile",
-                style=ButtonStyle.PRIMARY,
             ),
             _btn(
                 text="Главное меню",
@@ -803,10 +815,12 @@ def build_item_card_kb(
 
     rows.append(
         [
-            InlineKeyboardButton(
-                text="↩ К товарам",
+            _btn(
+                text="К товарам",
+                emoji_key="back",
+                fallback_prefix="↩",
+                use_ce=use_ce,
                 callback_data=back_callback,
-                style=ButtonStyle.PRIMARY,
             ),
             _btn(
                 text="Меню",
@@ -964,16 +978,18 @@ def build_checkout_kb(
     )
 
     back_label = (
-        "↩ Изменить количество"
+        "Изменить количество"
         if allows_quantity(item)
-        else "↩ Назад к товару"
+        else "Назад к товару"
     )
     rows.append(
         [
-            InlineKeyboardButton(
+            _btn(
                 text=back_label,
+                emoji_key="back",
+                fallback_prefix="↩",
+                use_ce=use_ce,
                 callback_data=f"item:view:{item_id}",
-                style=ButtonStyle.PRIMARY,
             )
         ]
     )
@@ -1066,10 +1082,12 @@ def build_invoice_kb(
     )
     rows.append(
         [
-            InlineKeyboardButton(
-                text="↩ Назад в меню",
+            _btn(
+                text="Назад в меню",
+                emoji_key="back",
+                fallback_prefix="↩",
+                use_ce=use_ce,
                 callback_data="nav:home",
-                style=ButtonStyle.PRIMARY,
             )
         ]
     )

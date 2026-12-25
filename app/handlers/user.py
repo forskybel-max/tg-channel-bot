@@ -778,10 +778,12 @@ def setup_user_router(config: Config, db: Database) -> Router:
                         )
                     ],
                     [
-                        InlineKeyboardButton(
-                            text="↩ В каталог",
+                        make_btn(
+                            text="В каталог",
+                            emoji_key="back",
+                            fallback_prefix="↩",
+                            use_ce=use_ce,
                             callback_data="nav:shop",
-                            style=ButtonStyle.PRIMARY,
                         ),
                         make_btn(
                             text="Меню",
@@ -986,10 +988,12 @@ def setup_user_router(config: Config, db: Database) -> Router:
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
                 [
-                    InlineKeyboardButton(
-                        text="↩ К бонусной системе",
+                    make_btn(
+                        text="К бонусной системе",
+                        emoji_key="back",
+                        fallback_prefix="↩",
+                        use_ce=use_ce,
                         callback_data="nav:bonuses",
-                        style=ButtonStyle.PRIMARY,
                     )
                 ],
                 [
@@ -1040,10 +1044,12 @@ def setup_user_router(config: Config, db: Database) -> Router:
             reply_markup=InlineKeyboardMarkup(
                 inline_keyboard=[
                     [
-                        InlineKeyboardButton(
-                            text="↩ Главное меню",
+                        make_btn(
+                            text="Главное меню",
+                            emoji_key="back",
+                            fallback_prefix="↩",
+                            use_ce=use_ce,
                             callback_data="nav:home",
-                            style=ButtonStyle.PRIMARY,
                         )
                     ]
                 ]
@@ -1190,10 +1196,12 @@ def setup_user_router(config: Config, db: Database) -> Router:
                 ],
                 build_legal_docs_row(),
                 [
-                    InlineKeyboardButton(
-                        text="↩ Главное меню",
+                    make_btn(
+                        text="Главное меню",
+                        emoji_key="back",
+                        fallback_prefix="↩",
+                        use_ce=use_ce,
                         callback_data="nav:home",
-                        style=ButtonStyle.PRIMARY,
                     )
                 ],
             ]
@@ -1223,10 +1231,12 @@ def setup_user_router(config: Config, db: Database) -> Router:
                     )
                 ],
                 [
-                    InlineKeyboardButton(
-                        text="↩ Главное меню",
+                    make_btn(
+                        text="Главное меню",
+                        emoji_key="back",
+                        fallback_prefix="↩",
+                        use_ce=use_ce,
                         callback_data="nav:home",
-                        style=ButtonStyle.PRIMARY,
                     )
                 ],
             ]
@@ -1271,16 +1281,20 @@ def setup_user_router(config: Config, db: Database) -> Router:
             except Exception as exc:
                 logger.warning("Не удалось доставить тикет админу %s: %s", admin_id, exc)
 
+        settings = await db.get_all_settings()
+        use_ce = settings.get("use_custom_emoji", "1") == "1"
         await message.answer(
             "✅ <b>Сообщение отправлено!</b> Автор ответит вам прямо здесь в боте.",
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(
                 inline_keyboard=[
                     [
-                        InlineKeyboardButton(
-                            text="↩ Главное меню",
+                        make_btn(
+                            text="Главное меню",
+                            emoji_key="back",
+                            fallback_prefix="↩",
+                            use_ce=use_ce,
                             callback_data="nav:home",
-                            style=ButtonStyle.PRIMARY,
                         )
                     ]
                 ]

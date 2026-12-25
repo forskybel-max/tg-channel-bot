@@ -653,7 +653,8 @@ class FavorableRubRateTests(unittest.TestCase):
 
 class VisualStyleAndEmojiTests(unittest.TestCase):
     def test_custom_emoji_map_ids_and_verified_entries(self) -> None:
-        self.assertEqual(CUSTOM_EMOJI_MAP["star"][0], "5435957248314579621")
+        self.assertEqual(CUSTOM_EMOJI_MAP["star"][0], "5438496463044752972")
+        self.assertEqual(CUSTOM_EMOJI_MAP["back"][0], "5807834672356400618")
         self.assertEqual(CUSTOM_EMOJI_MAP["exchange"][0], "5377336227533969892")
         self.assertEqual(CUSTOM_EMOJI_MAP["receipt"][0], "5197269100878907942")
         self.assertEqual(CUSTOM_EMOJI_MAP["gift"][0], "5199749070830197566")
@@ -699,12 +700,15 @@ class VisualStyleAndEmojiTests(unittest.TestCase):
             build_invoice_kb(1, "3.000", "ADDR", pay_url="https://t.me/pay", is_auto_check=True, use_ce=True),
             build_delivery_keyboard(sample_item, copy_payload="KEY-1", is_code_delivery=True, use_ce=True),
         ]
+        back_icon_hits = 0
         for kb in keyboards:
             for row in kb.inline_keyboard:
                 for btn in row:
-                    self.assertNotIn("\u21a9\ufe0f", btn.text, f"Found FE0F return arrow in {btn.text!r}")
-                    if "\u21a9" in btn.text:
+                    self.assertNotIn("\u21a9", btn.text, f"Raw return arrow in use_ce=True button text: {btn.text!r}")
+                    if btn.icon_custom_emoji_id == "5807834672356400618":
+                        back_icon_hits += 1
                         self.assertEqual(btn.style, ButtonStyle.PRIMARY, f"Back button must be PRIMARY: {btn.text!r}")
+        self.assertGreaterEqual(back_icon_hits, 9, "Expected adaptive SF Symbols back arrow on all return buttons")
 
         prof_kb = build_profile_kb(use_ce=True, enable_balance=True)
         topup_btn = prof_kb.inline_keyboard[0][0]

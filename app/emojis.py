@@ -1,11 +1,12 @@
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 # Все custom_emoji_id ВИЗУАЛЬНО ПРОВЕРЕНЫ по превью из Telegram API на тёмном фоне
-# Наборы: TonEmoji, FinanceEmoji, RestrictedEmoji, NewsEmoji, Topics, BirthdayCollection, ADROITPACKE
+# Наборы: TonEmoji, FinanceEmoji, RestrictedEmoji, NewsEmoji, Topics, BirthdayCollection, ADROITPACKE, SFSymbols
 CUSTOM_EMOJI_MAP: dict[str, tuple[str, str]] = {
-    # ЕДИНАЯ ОБЪЁМНАЯ ЗОЛОТАЯ 3D-ЗВЕЗДА (RestrictedEmoji — не встаёт ребром в полоску!)
-    "star": ("5435957248314579621", "⭐️"),
+    # ЕДИНАЯ ЗОЛОТАЯ ЗВЕЗДА ВЕЗДЕ (NewsEmoji — прежний любимый вариант)
+    "star": ("5438496463044752972", "⭐️"),
     # Главное меню и профиль (1-в-1 как в референсах)
+    "back": ("5807834672356400618", "↩"),               # чистая белая векторная стрелка возврата (SFSymbols, adaptive)
     "id_card": ("5445353829304387411", "💳"),          # голубая карточка (FinanceEmoji)
     "money_bag": ("5224257782013769471", "💰"),         # зелёный мешочек с жёлтым бантом (BirthdayCollection)
     "shield": ("5197288647275071607", "🛡"),            # голубой щит с белой галочкой (FinanceEmoji)

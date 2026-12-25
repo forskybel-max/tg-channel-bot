@@ -277,10 +277,12 @@ def build_delivery_keyboard(
 
     rows.append(
         [
-            InlineKeyboardButton(
-                text="↩ Главное меню",
+            _deliv_btn(
+                text="Главное меню",
+                emoji_key="back",
+                fallback="↩",
+                use_ce=use_ce,
                 callback_data="nav:home",
-                style=ButtonStyle.PRIMARY,
             )
         ]
     )
@@ -511,10 +513,12 @@ async def deliver_item_content(
                     use_ce=use_ce,
                     callback_data="nav:my_items",
                 ),
-                InlineKeyboardButton(
-                    text="↩ Главное меню",
+                _deliv_btn(
+                    text="Главное меню",
+                    emoji_key="back",
+                    fallback="↩",
+                    use_ce=use_ce,
                     callback_data="nav:home",
-                    style=ButtonStyle.PRIMARY,
                 ),
             ]
         )
