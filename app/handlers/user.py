@@ -1,5 +1,6 @@
 import html
 import logging
+import re
 import time
 from typing import Any, Awaitable, Callable
 
@@ -259,6 +260,15 @@ class SubscriptionGateMiddleware(BaseMiddleware):
         return await handler(event, data)
 
 
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def html_visible_utf16_len(html_text: str) -> int:
+    """Длина видимого текста в UTF-16 code units после удаления HTML-тегов (лимит Telegram: 1024 для caption, 4096 для text)."""
+    plain = html.unescape(_HTML_TAG_RE.sub("", html_text or ""))
+    return len(plain.encode("utf-16-le")) // 2
+
+
 async def render_screen(
     event: Message | CallbackQuery,
     text: str,
@@ -267,13 +277,15 @@ async def render_screen(
 ) -> Message | None:
     """Плавная отрисовка экрана с автоматическим фоллбэком кастомных эмодзи."""
     photo_id = (photo_id or "").strip()
+    can_fit_caption = bool(photo_id) and html_visible_utf16_len(text) <= 1024
+    safe_text = text if html_visible_utf16_len(text) <= 4096 else html.escape(html.unescape(_HTML_TAG_RE.sub("", text)))[:4096]
 
     async def _send_new(msg_target: Message, markup: InlineKeyboardMarkup) -> Message:
-        if photo_id:
+        if can_fit_caption:
             try:
                 return await msg_target.answer_photo(
                     photo=photo_id,
-                    caption=text[:1024],
+                    caption=text,
                     parse_mode="HTML",
                     reply_markup=markup,
                 )
@@ -282,14 +294,14 @@ async def render_screen(
                     fallback_kb = strip_custom_emoji_from_markup(markup)
                     return await msg_target.answer_photo(
                         photo=photo_id,
-                        caption=text[:1024],
+                        caption=text,
                         parse_mode="HTML",
                         reply_markup=fallback_kb,
                     )
 
         try:
             return await msg_target.answer(
-                text=text[:4096],
+                text=safe_text,
                 parse_mode="HTML",
                 reply_markup=markup,
                 disable_web_page_preview=True,
@@ -298,13 +310,13 @@ async def render_screen(
             fallback_kb = strip_custom_emoji_from_markup(markup)
             if "CUSTOM_EMOJI" in str(exc).upper():
                 return await msg_target.answer(
-                    text=text[:4096],
+                    text=safe_text,
                     parse_mode="HTML",
                     reply_markup=fallback_kb,
                     disable_web_page_preview=True,
                 )
             return await msg_target.answer(
-                text=text[:4096],
+                text=safe_text,
                 reply_markup=fallback_kb,
                 disable_web_page_preview=True,
             )
@@ -319,17 +331,17 @@ async def render_screen(
     has_current_photo = bool(msg.photo)
 
     try:
-        if photo_id and has_current_photo:
+        if can_fit_caption and has_current_photo:
             edited = await msg.edit_media(
                 media=InputMediaPhoto(
-                    media=photo_id, caption=text[:1024], parse_mode="HTML"
+                    media=photo_id, caption=text, parse_mode="HTML"
                 ),
                 reply_markup=reply_markup,
             )
             return edited if isinstance(edited, Message) else msg
-        if not photo_id and not has_current_photo and msg.text is not None:
+        if not can_fit_caption and not has_current_photo and msg.text is not None:
             edited = await msg.edit_text(
-                text=text[:4096],
+                text=safe_text,
                 parse_mode="HTML",
                 reply_markup=reply_markup,
                 disable_web_page_preview=True,
@@ -342,9 +354,17 @@ async def render_screen(
         if "CUSTOM_EMOJI" in err_up:
             fallback_kb = strip_custom_emoji_from_markup(reply_markup)
             try:
-                if not photo_id and not has_current_photo and msg.text is not None:
+                if can_fit_caption and has_current_photo:
+                    edited = await msg.edit_media(
+                        media=InputMediaPhoto(
+                            media=photo_id, caption=text, parse_mode="HTML"
+                        ),
+                        reply_markup=fallback_kb,
+                    )
+                    return edited if isinstance(edited, Message) else msg
+                if not can_fit_caption and not has_current_photo and msg.text is not None:
                     edited = await msg.edit_text(
-                        text=text[:4096],
+                        text=safe_text,
                         parse_mode="HTML",
                         reply_markup=fallback_kb,
                         disable_web_page_preview=True,

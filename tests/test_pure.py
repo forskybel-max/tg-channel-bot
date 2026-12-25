@@ -6,11 +6,12 @@ from unittest.mock import AsyncMock, MagicMock
 from aiogram.enums import ButtonStyle
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.fsm.storage.base import StorageKey
+from aiogram.types import Message
 
-from app.emojis import CUSTOM_EMOJI_MAP, category_icon_for_button, item_icon_key
+from app.emojis import CUSTOM_EMOJI_MAP, category_icon_for_button, ce, item_icon_key
 from app.fsm_storage import PostgresFSMStorage, _storage_key_str
 from app.handlers.admin import build_edit_field_prompt, parse_icon_input, send_with_retry
-from app.handlers.user import format_item_card_text
+from app.handlers.user import format_item_card_text, html_visible_utf16_len, render_screen
 from app.keyboards import (
     build_admin_item_manage_kb,
     build_admin_item_opts_kb,
@@ -579,6 +580,29 @@ class DeliveryAndBroadcastBugfixTests(unittest.IsolatedAsyncioTestCase):
             await send_with_retry(blocked_send, max_retries=3, sleep_fn=fake_sleep),
             "blocked",
         )
+
+    async def test_render_screen_does_not_slice_html_custom_emoji_caption(self) -> None:
+        star_ic = ce("star", True)
+        long_raw_html = (
+            f"{ce('sparkle', True)} <b>Приглашай друзей — получай бонусы</b>\n\n"
+            + "\n".join(f"▪ Строка {i} → <b>10</b> {star_ic}" for i in range(12))
+            + f"\n{ce('link', True)} https://t.me/neuro_admin_store_bot?start=ref_6994033812\n"
+            + f"{star_ic} <b>Твой баланс: 553</b>"
+        )
+        self.assertGreater(len(long_raw_html), 1050)
+        self.assertLess(html_visible_utf16_len(long_raw_html), 500)
+
+        msg = MagicMock(spec=Message)
+        msg.answer_photo = AsyncMock(return_value=msg)
+        msg.answer = AsyncMock(return_value=msg)
+        kb = build_bonus_system_kb("https://t.me/bot?start=ref_1", use_ce=True)
+
+        await render_screen(msg, long_raw_html, kb, photo_id="PHOTO_ID_1")
+        msg.answer_photo.assert_awaited_once()
+        kwargs = msg.answer_photo.call_args.kwargs
+        self.assertEqual(kwargs["photo"], "PHOTO_ID_1")
+        self.assertEqual(kwargs["caption"], long_raw_html)
+        self.assertTrue(kwargs["caption"].endswith("</b>"))
 
 
 class FavorableRubRateTests(unittest.TestCase):
