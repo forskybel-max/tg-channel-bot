@@ -6,11 +6,17 @@ from unittest.mock import AsyncMock, MagicMock
 from aiogram.enums import ButtonStyle
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.fsm.storage.base import StorageKey
-from aiogram.types import Message
+from aiogram.types import Message, PhotoSize
 
 from app.emojis import CUSTOM_EMOJI_MAP, category_icon_for_button, ce, item_icon_key
 from app.fsm_storage import PostgresFSMStorage, _storage_key_str
-from app.handlers.admin import build_edit_field_prompt, parse_icon_input, send_with_retry
+from app.handlers.admin import (
+    build_edit_field_prompt,
+    normalize_banner_photo_id,
+    parse_icon_input,
+    select_compact_photo_size,
+    send_with_retry,
+)
 from app.handlers.user import format_item_card_text, html_visible_utf16_len, render_screen
 from app.keyboards import (
     build_admin_item_manage_kb,
@@ -603,6 +609,51 @@ class DeliveryAndBroadcastBugfixTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kwargs["photo"], "PHOTO_ID_1")
         self.assertEqual(kwargs["caption"], long_raw_html)
         self.assertTrue(kwargs["caption"].endswith("</b>"))
+
+    async def test_normalize_banner_photo_id_keeps_compact_and_optimizes_hd(self) -> None:
+        compact_photos = [
+            PhotoSize(file_id="s1", file_unique_id="u1", width=320, height=180, file_size=12000),
+            PhotoSize(file_id="s2", file_unique_id="u2", width=1024, height=576, file_size=55000),
+        ]
+        msg_compact = MagicMock(spec=Message)
+        msg_compact.photo = compact_photos
+        msg_compact.bot = MagicMock()
+        msg_compact.bot.download = AsyncMock()
+        msg_compact.answer_photo = AsyncMock()
+
+        res_compact = await normalize_banner_photo_id(msg_compact)
+        self.assertEqual(res_compact, "s2")
+        msg_compact.bot.download.assert_not_awaited()
+        msg_compact.answer_photo.assert_not_awaited()
+
+        hd_photos = [
+            PhotoSize(file_id="h1", file_unique_id="uh1", width=320, height=180, file_size=11000),
+            PhotoSize(file_id="h2", file_unique_id="uh2", width=800, height=450, file_size=39000),
+            PhotoSize(file_id="h3", file_unique_id="uh3", width=1280, height=720, file_size=75000),
+            PhotoSize(file_id="h4", file_unique_id="uh4", width=2560, height=1440, file_size=285000),
+        ]
+        self.assertEqual(select_compact_photo_size(hd_photos, max_side=1024).file_id, "h2")
+
+        async def fake_download(file_id: str, destination) -> None:
+            self.assertEqual(file_id, "h2")
+            destination.write(b"\xff\xd8\xff\xe0FAKEJPEG")
+
+        sent_msg = MagicMock()
+        sent_msg.photo = [
+            PhotoSize(file_id="opt_final", file_unique_id="uopt", width=800, height=450, file_size=38000)
+        ]
+        msg_hd = MagicMock(spec=Message)
+        msg_hd.photo = hd_photos
+        msg_hd.bot = MagicMock()
+        msg_hd.bot.download = AsyncMock(side_effect=fake_download)
+        msg_hd.bot.delete_message = AsyncMock()
+        msg_hd.answer_photo = AsyncMock(return_value=sent_msg)
+
+        res_hd = await normalize_banner_photo_id(msg_hd)
+        self.assertEqual(res_hd, "opt_final")
+        msg_hd.bot.download.assert_awaited_once()
+        msg_hd.answer_photo.assert_awaited_once()
+        msg_hd.bot.delete_message.assert_not_awaited()
 
 
 class FavorableRubRateTests(unittest.TestCase):

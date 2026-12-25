@@ -1,5 +1,6 @@
 import asyncio
 import html
+import io
 import json
 import logging
 import secrets
@@ -18,11 +19,13 @@ from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
     CopyTextButton,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
+    PhotoSize,
 )
 
 from app.config import Config
@@ -89,6 +92,55 @@ from app.services.payment_gateways import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def select_compact_photo_size(
+    photos: list[PhotoSize], max_side: int = 1024
+) -> PhotoSize:
+    """Выбирает оптимальный PhotoSize (до 1024px, фоллбэк до 1280px) без тяжёлого 2560px HD-слоя."""
+    within_1024 = [p for p in photos if max(p.width, p.height) <= max_side]
+    if within_1024:
+        return within_1024[-1]
+    within_1280 = [p for p in photos if max(p.width, p.height) <= 1280]
+    if within_1280:
+        return within_1280[-1]
+    return photos[-1]
+
+
+async def normalize_banner_photo_id(message: Message) -> str:
+    """
+    Гарантирует лёгкий мгновенно загружаемый баннер (<=1280px, <=120 КБ без 2560px w-слоя).
+    Если админ загрузил тяжёлое 2K/4K HD-фото, пересохраняет компактный слой как отдельный Photo-объект
+    БЕЗ удаления сообщения, чтобы клиент Telegram не отменял автозагрузку (стрелка ↓).
+    """
+    photos = list(message.photo or [])
+    if not photos:
+        return ""
+    top = photos[-1]
+    if max(top.width, top.height) <= 1280 and (top.file_size or 0) <= 120_000:
+        return top.file_id
+
+    bot = message.bot
+    if bot is None:
+        return top.file_id
+
+    compact = select_compact_photo_size(photos, max_side=1024)
+    try:
+        buf = io.BytesIO()
+        await bot.download(compact.file_id, destination=buf)
+        raw_bytes = buf.getvalue()
+        if raw_bytes:
+            sent = await message.answer_photo(
+                photo=BufferedInputFile(raw_bytes, filename="banner_opt.jpg"),
+                caption="⚡ <i>Баннер оптимизирован для мгновенной загрузки.</i>",
+                parse_mode="HTML",
+                disable_notification=True,
+            )
+            if sent.photo:
+                return sent.photo[-1].file_id
+    except Exception as exc:
+        logger.warning("Не удалось оптимизировать HD-баннер, используем оригинал: %s", exc)
+    return top.file_id
 
 
 class AdminStates(StatesGroup):
@@ -1143,7 +1195,8 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             return
         else:
             await state.clear()
-            await db.update_category_field(cat_id, "banner_photo_id", message.photo[-1].file_id)
+            banner_fid = await normalize_banner_photo_id(message)
+            await db.update_category_field(cat_id, "banner_photo_id", banner_fid)
         await show_category_admin(message, cat_id)
 
     @router.callback_query(F.data.startswith("adm:cat_mv:"))
@@ -1939,7 +1992,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         if raw == "-":
             cover_id = ""
         elif message.photo:
-            cover_id = message.photo[-1].file_id
+            cover_id = await normalize_banner_photo_id(message)
         else:
             await message.answer(
                 "Отправьте картинку (как фото) или <code>-</code>, чтобы пропустить:",
@@ -3218,7 +3271,8 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             await message.answer("Отправьте именно фото или <code>-</code>.", parse_mode="HTML")
             return
         await state.clear()
-        await db.update_item_field(item_id, "cover_photo_id", message.photo[-1].file_id)
+        cover_fid = await normalize_banner_photo_id(message)
+        await db.update_item_field(item_id, "cover_photo_id", cover_fid)
         await show_admin_item_tab(message, bot, item_id, "text")
 
     @router.callback_query(F.data.startswith("adm:item_icon:"))
@@ -3878,7 +3932,8 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             return
         else:
             await state.clear()
-            await db.set_setting(key, message.photo[-1].file_id)
+            banner_fid = await normalize_banner_photo_id(message)
+            await db.set_setting(key, banner_fid)
 
         if key in ("bonus_banner_photo_id", "exchange_photo_id"):
             await show_ref_settings_screen(message)
