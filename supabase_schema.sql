@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS categories (
     title TEXT NOT NULL,
     section TEXT NOT NULL DEFAULT 'guides', -- 'guides' | 'shop'
     icon TEXT NOT NULL DEFAULT '',
+    banner_photo_id TEXT NOT NULL DEFAULT '',
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
     sort_order INTEGER NOT NULL DEFAULT 0,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()

@@ -24,6 +24,7 @@ from app.keyboards import (
     build_checkout_kb,
     build_invoice_kb,
     build_order_review_kb,
+    make_btn,
 )
 from app.product_types import allows_quantity, is_digital, is_stock_based
 from app.services.binance_watcher import (
@@ -339,7 +340,7 @@ def setup_payments_router(config: Config, db: Database) -> Router:
                     ],
                     [
                         InlineKeyboardButton(
-                            text="✖️ Отмена",
+                            text="✖ Отмена",
                             callback_data=f"checkout:{item_id}:{qty}",
                             style=ButtonStyle.DANGER,
                         )
@@ -851,7 +852,7 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             if status.startswith("insufficient:"):
                 _, bal, cost = status.split(":")
                 await call.answer(
-                    f"❌ Недостаточно бонусных звёзд!\nВаш баланс: {bal} ⭐️, нужно: {cost} ⭐️.\nПриглашайте друзей в разделе «Бонусная система»!",
+                    f"❌ Недостаточно бонусов!\nВаш баланс: {bal}, нужно: {cost}.\nПриглашайте друзей в разделе «Бонусная система»!",
                     show_alert=True,
                 )
                 return
@@ -902,7 +903,7 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         else:
             uname = f"@{user.username}" if user.username else "без @username"
             notify_text = (
-                f"🎁 <b>Обмен бонусных звёзд!</b>\n"
+                f"🎁 <b>Обмен бонусов!</b>\n"
                 f"Заказ: <code>#{info['order_code']}</code>\n"
                 f"Товар: <b>{html.escape(item['title'])}</b> (×{qty})\n"
                 f"Списано: <b>{info['total_cost']} {b_word}</b>\n"
@@ -1163,7 +1164,13 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(
                 inline_keyboard=[
-                    [InlineKeyboardButton(text="↩️ Главное меню", callback_data="nav:home")]
+                    [
+                        InlineKeyboardButton(
+                            text="↩ Главное меню",
+                            callback_data="nav:home",
+                            style=ButtonStyle.PRIMARY,
+                        )
+                    ]
                 ]
             ),
         )
@@ -1225,8 +1232,20 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             "❌ <b>Счёт отменён.</b> Вы можете вернуться в каталог или главное меню.",
             InlineKeyboardMarkup(
                 inline_keyboard=[
-                    [InlineKeyboardButton(text="🛒 В каталог", callback_data="nav:shop")],
-                    [InlineKeyboardButton(text="↩️ Главное меню", callback_data="nav:home")],
+                    [
+                        InlineKeyboardButton(
+                            text="🛒 В каталог",
+                            callback_data="nav:shop",
+                            style=ButtonStyle.PRIMARY,
+                        )
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            text="↩ Главное меню",
+                            callback_data="nav:home",
+                            style=ButtonStyle.PRIMARY,
+                        )
+                    ],
                 ]
             ),
         )
@@ -1256,6 +1275,7 @@ def setup_payments_router(config: Config, db: Database) -> Router:
                     InlineKeyboardButton(
                         text=f"{fmt_usd(c)} (~{format_rub(rub_for_usd_cents(c, settings))})",
                         callback_data=f"topup:amt:{c}",
+                        style=ButtonStyle.PRIMARY,
                     )
                     for c in chunk
                 ]
@@ -1265,10 +1285,19 @@ def setup_payments_router(config: Config, db: Database) -> Router:
                 InlineKeyboardButton(
                     text=f"✏️ Другая сумма (до {fmt_usd(max_cents)})",
                     callback_data="topup:custom",
+                    style=ButtonStyle.PRIMARY,
                 )
             ]
         )
-        rows.append([InlineKeyboardButton(text="↩️ В профиль", callback_data="nav:profile")])
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="↩ В профиль",
+                    callback_data="nav:profile",
+                    style=ButtonStyle.PRIMARY,
+                )
+            ]
+        )
 
         await render_screen(
             call,
@@ -1341,15 +1370,33 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         if has_b_keys:
             if settings.get("enable_trc20") == "1" and settings.get("trc20_address", "").strip():
                 binance_row.append(
-                    InlineKeyboardButton(text="🔺 TRC20", callback_data=f"topup:pay:trc20:{usd_cents}")
+                    make_btn(
+                        text="TRC20",
+                        emoji_key="usdt",
+                        fallback_prefix="💵",
+                        use_ce=use_ce,
+                        callback_data=f"topup:pay:trc20:{usd_cents}",
+                    )
                 )
             if settings.get("enable_binance_uid") == "1" and settings.get("binance_uid", "").strip():
                 binance_row.append(
-                    InlineKeyboardButton(text="🟡 Binance UID", callback_data=f"topup:pay:binance_uid:{usd_cents}")
+                    make_btn(
+                        text="Binance UID",
+                        emoji_key="binance",
+                        fallback_prefix="🟡",
+                        use_ce=use_ce,
+                        callback_data=f"topup:pay:binance_uid:{usd_cents}",
+                    )
                 )
             if settings.get("enable_bep20") == "1" and settings.get("bep20_address", "").strip():
                 binance_row.append(
-                    InlineKeyboardButton(text="🟡 BEP20", callback_data=f"topup:pay:bep20:{usd_cents}")
+                    make_btn(
+                        text="BEP20",
+                        emoji_key="usdt",
+                        fallback_prefix="💵",
+                        use_ce=use_ce,
+                        callback_data=f"topup:pay:bep20:{usd_cents}",
+                    )
                 )
         if binance_row:
             rows.append(binance_row)
@@ -1357,8 +1404,11 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         if settings.get("enable_stars", "1") == "1":
             rows.append(
                 [
-                    InlineKeyboardButton(
-                        text=f"⭐️ Telegram Stars ({stars_cost} ⭐️)",
+                    make_btn(
+                        text=f"Telegram Stars ({stars_cost})",
+                        emoji_key="star",
+                        fallback_prefix="⭐️",
+                        use_ce=use_ce,
                         callback_data=f"topup:pay:stars:{usd_cents}",
                     )
                 ]
@@ -1366,13 +1416,24 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         if settings.get("enable_cryptobot") == "1" and settings.get("cryptobot_token", "").strip():
             rows.append(
                 [
-                    InlineKeyboardButton(
-                        text="💎 CryptoBot (USDT / TON)",
+                    make_btn(
+                        text="CryptoBot (USDT / TON)",
+                        emoji_key="ton",
+                        fallback_prefix="💎",
+                        use_ce=use_ce,
                         callback_data=f"topup:pay:cryptobot:{usd_cents}",
                     )
                 ]
             )
-        rows.append([InlineKeyboardButton(text="↩️ Назад", callback_data="topup:start")])
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="↩ Назад",
+                    callback_data="topup:start",
+                    style=ButtonStyle.PRIMARY,
+                )
+            ]
+        )
         await render_screen(
             event,
             f"{ce('money_bag', use_ce)} <b>Пополнение баланса на {fmt_usd(usd_cents)} (~{format_rub(rub_equiv)})</b>\n\nВыберите способ оплаты:",

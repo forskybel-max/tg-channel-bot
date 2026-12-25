@@ -6,7 +6,7 @@ from dotenv import load_dotenv
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
 
-DEFAULT_WELCOME_TEXT = "<b>o/ Добро пожаловать в НейроАдмин!</b>"
+DEFAULT_WELCOME_TEXT = "<b>Добро пожаловать в НейроАдмин!</b>"
 
 PRIVACY_POLICY_URL = "https://telegra.ph/Politika-konfidencialnosti-12-13-50"
 TERMS_OF_SERVICE_URL = "https://telegra.ph/Polzovatelskoe-soglashenie-12-13-26"

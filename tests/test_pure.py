@@ -3,10 +3,11 @@ import json
 import unittest
 from unittest.mock import AsyncMock, MagicMock
 
+from aiogram.enums import ButtonStyle
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.fsm.storage.base import StorageKey
 
-from app.emojis import category_icon_for_button
+from app.emojis import CUSTOM_EMOJI_MAP, category_icon_for_button, item_icon_key
 from app.fsm_storage import PostgresFSMStorage, _storage_key_str
 from app.handlers.admin import build_edit_field_prompt, parse_icon_input, send_with_retry
 from app.handlers.user import format_item_card_text
@@ -16,10 +17,17 @@ from app.keyboards import (
     build_admin_item_prices_kb,
     build_admin_item_text_kb,
     build_admin_pay_settings_kb,
+    build_admin_ref_settings_kb,
+    build_admin_settings_kb,
+    build_bonus_system_kb,
     build_catalog_kb,
     build_checkout_kb,
+    build_exchange_kb,
+    build_invoice_kb,
     build_item_card_kb,
+    build_main_menu_kb,
     build_my_items_kb,
+    build_profile_kb,
     build_wizard_preview_kb,
 )
 from app.product_types import (
@@ -641,6 +649,83 @@ class FavorableRubRateTests(unittest.TestCase):
         self.assertEqual(parse_markup_pct({"rub_rate_markup_pct": "3,5"}), 3.5)
         self.assertEqual(format_markup_pct(3.5), "3.5%")
         self.assertEqual(format_markup_pct(5.0), "5%")
+
+
+class VisualStyleAndEmojiTests(unittest.TestCase):
+    def test_custom_emoji_map_ids_and_verified_entries(self) -> None:
+        self.assertEqual(CUSTOM_EMOJI_MAP["star"][0], "5435957248314579621")
+        self.assertEqual(CUSTOM_EMOJI_MAP["exchange"][0], "5377336227533969892")
+        self.assertEqual(CUSTOM_EMOJI_MAP["receipt"][0], "5197269100878907942")
+        self.assertEqual(CUSTOM_EMOJI_MAP["gift"][0], "5199749070830197566")
+        for key, (cid, fb) in CUSTOM_EMOJI_MAP.items():
+            self.assertTrue(cid.isdigit(), f"{key} custom_emoji_id must be digits: {cid!r}")
+            self.assertGreaterEqual(len(cid), 15, f"{key} custom_emoji_id too short: {cid!r}")
+            self.assertTrue(bool(fb), f"{key} fallback must be non-empty")
+
+    def test_item_icon_key_brand_detection(self) -> None:
+        self.assertEqual(item_icon_key({"is_paid": False, "title": "Google Guide"})[0], "grad_cap")
+        self.assertEqual(item_icon_key({"is_paid": True, "title": "Google AI Pro"})[0], "google")
+        self.assertEqual(item_icon_key({"is_paid": True, "title": "ChatGPT Plus"})[0], "chatgpt")
+        self.assertEqual(item_icon_key({"is_paid": True, "title": "Claude Max"})[0], "sparkle")
+        self.assertEqual(item_icon_key({"is_paid": True, "title": "Perplexity Pro"})[0], "search")
+        self.assertEqual(item_icon_key({"is_paid": True, "title": "Spotify Premium"})[0], "spotify")
+        self.assertEqual(item_icon_key({"is_paid": True, "title": "Duolingo Super"})[0], "duolingo")
+        self.assertEqual(item_icon_key({"is_paid": True, "title": "CapCut Pro"})[0], "clapper")
+        self.assertEqual(item_icon_key({"is_paid": True, "title": "Fortnite Crew"})[0], "gamepad")
+        self.assertEqual(item_icon_key({"is_paid": True, "title": "Прокси EU"})[0], "globe")
+
+    def test_user_keyboards_clean_return_arrow_and_primary_style(self) -> None:
+        sample_item = {
+            "id": 7,
+            "title": "Google AI Pro",
+            "is_paid": True,
+            "stock_mode": "keys",
+            "stock_count": 3,
+            "price_usd_cents": 300,
+            "price_rub": 0,
+            "price_stars": 0,
+            "price_bonus_stars": 10,
+            "bulk_discounts_json": "[]",
+        }
+        keyboards = [
+            build_main_menu_kb(True, False, "https://t.me/test", use_ce=True),
+            build_profile_kb(use_ce=True, enable_balance=True),
+            build_bonus_system_kb("https://t.me/bot?start=ref_1", use_ce=True),
+            build_exchange_kb([sample_item], user_bonus=20, use_ce=True),
+            build_catalog_kb("shop", [{"id": 1, "title": "Google AI", "section": "shop", "icon": "5794295402136081349"}], [sample_item], {**BASE_SETTINGS, "use_custom_emoji": "1"}, in_category=True, show_search=True),
+            build_my_items_kb([sample_item], [], use_ce=True),
+            build_item_card_kb(sample_item, False, {**BASE_SETTINGS, "use_custom_emoji": "1"}, "nav:shop"),
+            build_checkout_kb(sample_item, 1, {**BASE_SETTINGS, "use_custom_emoji": "1", "enable_balance": "1"}, 0, 10),
+            build_invoice_kb(1, "3.000", "ADDR", pay_url="https://t.me/pay", is_auto_check=True, use_ce=True),
+            build_delivery_keyboard(sample_item, copy_payload="KEY-1", is_code_delivery=True, use_ce=True),
+        ]
+        for kb in keyboards:
+            for row in kb.inline_keyboard:
+                for btn in row:
+                    self.assertNotIn("\u21a9\ufe0f", btn.text, f"Found FE0F return arrow in {btn.text!r}")
+                    if "\u21a9" in btn.text:
+                        self.assertEqual(btn.style, ButtonStyle.PRIMARY, f"Back button must be PRIMARY: {btn.text!r}")
+
+        prof_kb = build_profile_kb(use_ce=True, enable_balance=True)
+        topup_btn = prof_kb.inline_keyboard[0][0]
+        self.assertEqual(topup_btn.text, "Пополнить баланс")
+        self.assertEqual(topup_btn.style, ButtonStyle.PRIMARY)
+
+    def test_admin_new_banner_buttons(self) -> None:
+        set_cbs = [b.callback_data for r in build_admin_settings_kb(BASE_SETTINGS).inline_keyboard for b in r if b.callback_data]
+        self.assertIn("adm:set_photo:profile_photo_id", set_cbs)
+        ref_cbs = [b.callback_data for r in build_admin_ref_settings_kb(BASE_SETTINGS).inline_keyboard for b in r if b.callback_data]
+        self.assertIn("adm:set_photo:exchange_photo_id", ref_cbs)
+        self.assertIn("adm:set_photo:bonus_banner_photo_id", ref_cbs)
+
+    def test_bonus_share_uses_bonuses_not_stars(self) -> None:
+        kb = build_bonus_system_kb("https://t.me/bot?start=ref_1", use_ce=True)
+        share_url = kb.inline_keyboard[0][1].url or ""
+        import urllib.parse
+        decoded = urllib.parse.unquote(share_url).lower()
+        self.assertIn("бонусы", decoded)
+        self.assertNotIn("звёзд", decoded)
+        self.assertNotIn("звезд", decoded)
 
 
 if __name__ == "__main__":

@@ -114,6 +114,7 @@ class AdminStates(StatesGroup):
     # Категории
     new_cat_title = State()
     edit_cat_field = State()
+    edit_cat_banner = State()
 
     # Настройки
     edit_setting_text = State()
@@ -926,12 +927,14 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         icon_desc = f"<code>{html.escape(raw_ic)}</code>" if raw_ic else "по умолчанию"
         status_str = "🟢 Показывается" if cat.get("is_active", True) else "🔴 Скрыта"
         toggle_label = "🔴 Скрыть" if cat.get("is_active", True) else "🟢 Показать"
+        banner_state = "установлен ✅" if (cat.get("banner_photo_id") or "").strip() else "нет"
 
         text = (
             f"{icon_preview} <b>Категория: {html.escape(cat['title'])}</b>\n\n"
             f"• <b>Раздел:</b> {'🛒 Каталог' if sec == 'shop' else '📚 Гайды'}\n"
             f"• <b>Статус:</b> {status_str}\n"
             f"• <b>Иконка:</b> {icon_desc}\n"
+            f"• <b>Баннер:</b> {banner_state}\n"
             f"• <b>Порядок:</b> {cat.get('sort_order', 0)}\n"
             f"• <b>Товаров в категории:</b> {total_items}"
         )
@@ -945,6 +948,10 @@ def setup_admin_router(config: Config, db: Database) -> Router:
                     InlineKeyboardButton(
                         text="✨ Иконка",
                         callback_data=f"adm:cat_edit:{cat_id}:icon",
+                    ),
+                    InlineKeyboardButton(
+                        text="🖼 Баннер",
+                        callback_data=f"adm:cat_banner:{cat_id}",
                     ),
                 ],
                 [
@@ -1106,6 +1113,37 @@ def setup_admin_router(config: Config, db: Database) -> Router:
 
         await state.clear()
         await db.update_category_field(cat_id, field, val)
+        await show_category_admin(message, cat_id)
+
+    @router.callback_query(F.data.startswith("adm:cat_banner:"))
+    async def cb_cat_banner(call: CallbackQuery, state: FSMContext) -> None:
+        raw_id = (call.data or "").split(":")[-1]
+        if not raw_id.isdigit():
+            await call.answer()
+            return
+        cat_id = int(raw_id)
+        await call.answer()
+        await state.set_state(AdminStates.edit_cat_banner)
+        await state.update_data(edit_cat_id=cat_id)
+        await render_screen(
+            call,
+            "🖼 <b>Баннер категории</b>\n\nОтправьте картинку (как Фото) для баннера категории, или <code>-</code> чтобы убрать:",
+            build_cancel_kb(f"adm:catv:{cat_id}"),
+        )
+
+    @router.message(AdminStates.edit_cat_banner)
+    async def process_edit_cat_banner(message: Message, state: FSMContext) -> None:
+        data = await state.get_data()
+        cat_id = int(data["edit_cat_id"])
+        if (message.text or "").strip() == "-":
+            await state.clear()
+            await db.update_category_field(cat_id, "banner_photo_id", "")
+        elif not message.photo:
+            await message.answer("Отправьте фото или <code>-</code>.", parse_mode="HTML")
+            return
+        else:
+            await state.clear()
+            await db.update_category_field(cat_id, "banner_photo_id", message.photo[-1].file_id)
         await show_category_admin(message, cat_id)
 
     @router.callback_query(F.data.startswith("adm:cat_mv:"))
@@ -3305,11 +3343,13 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         s = await db.get_all_settings()
         st = await db.get_stats()
         banner_state = "установлен ✅" if s.get("bonus_banner_photo_id") else "нет"
+        ex_banner_state = "установлен ✅" if s.get("exchange_photo_id") else "нет"
         text = (
             "⭐️ <b>Управление реферальной и бонусной системой</b>\n\n"
             f"🤝 Всего приглашено по реф. ссылкам: <b>{st['total_referrals']} чел.</b>\n"
             f"🪙 Бонусов на балансах юзеров: <b>{st['total_bonus_circulation']} ⭐️</b>\n"
-            f"🖼 Баннер раздела «Бонусная система»: <b>{banner_state}</b>"
+            f"🖼 Баннер «Бонусная система»: <b>{banner_state}</b>\n"
+            f"🖼 Баннер «Обмен бонусов»: <b>{ex_banner_state}</b>"
         )
         await render_screen(event, text, build_admin_ref_settings_kb(s))
 
@@ -3603,6 +3643,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         ch_id = html.escape(s.get("channel_id") or "не задан")
         ch_url = html.escape(s.get("channel_url") or "не задана")
         w_photo = "установлен ✅" if s.get("welcome_photo_id") else "нет"
+        p_photo = "установлен ✅" if s.get("profile_photo_id") else "нет"
         c_photo = "установлен ✅" if s.get("catalog_photo_id") else "нет"
         g_photo = "установлен ✅" if s.get("guides_photo_id") else "нет"
         vcode = (s.get("verification_code") or "").strip()
@@ -3611,7 +3652,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             "⚙️ <b>Общие настройки бота</b>\n\n"
             f"• <b>Канал подписки:</b> <code>{ch_id}</code>\n"
             f"• <b>Ссылка на канал:</b> {ch_url}\n"
-            f"• <b>Баннер /start:</b> {w_photo}\n"
+            f"• <b>Баннер /start:</b> {w_photo} | <b>Профиль:</b> {p_photo}\n"
             f"• <b>Баннер Каталога:</b> {c_photo} | <b>Гайдов:</b> {g_photo}\n"
             f"• <b>Код проверки (Platega):</b> {vcode_str}"
         )
@@ -3811,7 +3852,11 @@ def setup_admin_router(config: Config, db: Database) -> Router:
     @router.callback_query(F.data.startswith("adm:set_photo:"))
     async def cb_set_photo(call: CallbackQuery, state: FSMContext) -> None:
         key = (call.data or "").split(":")[-1]
-        cancel_cb = "adm:ref_settings" if key == "bonus_banner_photo_id" else "adm:settings"
+        cancel_cb = (
+            "adm:ref_settings"
+            if key in ("bonus_banner_photo_id", "exchange_photo_id")
+            else "adm:settings"
+        )
         await call.answer()
         await state.set_state(AdminStates.edit_setting_photo)
         await state.update_data(setting_key=key)
@@ -3835,7 +3880,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             await state.clear()
             await db.set_setting(key, message.photo[-1].file_id)
 
-        if key == "bonus_banner_photo_id":
+        if key in ("bonus_banner_photo_id", "exchange_photo_id"):
             await show_ref_settings_screen(message)
         else:
             await show_settings_screen(message)

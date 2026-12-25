@@ -40,14 +40,21 @@ def _btn(
     emoji_key: str = "",
     fallback_prefix: str = "",
     use_ce: bool = True,
+    style: ButtonStyle | None = ButtonStyle.PRIMARY,
     **kwargs: Any,
 ) -> InlineKeyboardButton:
-    """Создает инлайн-кнопку с проверенным анимированным эмодзи (или обычным префиксом)."""
+    """Создает инлайн-кнопку с проверенным анимированным эмодзи (или обычным префиксом) и стилем PRIMARY."""
+    btn_kwargs = dict(kwargs)
+    if style is not None:
+        btn_kwargs["style"] = style
     cid = ce_id(emoji_key, enabled=use_ce) if emoji_key else None
     if cid:
-        return InlineKeyboardButton(text=text, icon_custom_emoji_id=cid, **kwargs)
+        return InlineKeyboardButton(text=text, icon_custom_emoji_id=cid, **btn_kwargs)
     label = f"{fallback_prefix} {text}".strip() if fallback_prefix else text
-    return InlineKeyboardButton(text=label, **kwargs)
+    return InlineKeyboardButton(text=label, **btn_kwargs)
+
+
+make_btn = _btn
 
 
 def format_price_badge(item: dict[str, Any], settings: dict[str, str]) -> str:
@@ -85,10 +92,12 @@ def build_legal_docs_row() -> list[InlineKeyboardButton]:
         InlineKeyboardButton(
             text="📄 Политика",
             url=PRIVACY_POLICY_URL,
+            style=ButtonStyle.PRIMARY,
         ),
         InlineKeyboardButton(
             text="📜 Соглашение",
             url=TERMS_OF_SERVICE_URL,
+            style=ButtonStyle.PRIMARY,
         ),
     ]
 
@@ -238,7 +247,7 @@ def build_profile_kb(use_ce: bool = True, enable_balance: bool = True) -> Inline
                     fallback_prefix="💲",
                     use_ce=use_ce,
                     callback_data="topup:start",
-                    style=ButtonStyle.SUCCESS,
+                    style=ButtonStyle.PRIMARY,
                 )
             ]
         )
@@ -247,8 +256,8 @@ def build_profile_kb(use_ce: bool = True, enable_balance: bool = True) -> Inline
             [
                 _btn(
                     text="Мои покупки и материалы",
-                    emoji_key="gift",
-                    fallback_prefix="🎁",
+                    emoji_key="pink_bags",
+                    fallback_prefix="🛍",
                     use_ce=use_ce,
                     callback_data="nav:my_items",
                 )
@@ -280,7 +289,9 @@ def build_profile_kb(use_ce: bool = True, enable_balance: bool = True) -> Inline
             ],
             [
                 InlineKeyboardButton(
-                    text="↩️ Главное меню", callback_data="nav:home"
+                    text="↩ Главное меню",
+                    callback_data="nav:home",
+                    style=ButtonStyle.PRIMARY,
                 )
             ],
         ]
@@ -289,7 +300,7 @@ def build_profile_kb(use_ce: bool = True, enable_balance: bool = True) -> Inline
 
 
 def build_bonus_system_kb(ref_link: str, use_ce: bool = True) -> InlineKeyboardMarkup:
-    share_text = "Забирай бесплатные гайды по ИИ и бонусные звёзды в боте!"
+    share_text = "Забирай бесплатные гайды по ИИ и бонусы в боте!"
     share_url = (
         f"https://t.me/share/url?url={urllib.parse.quote(ref_link)}"
         f"&text={urllib.parse.quote(share_text)}"
@@ -332,7 +343,9 @@ def build_bonus_system_kb(ref_link: str, use_ce: bool = True) -> InlineKeyboardM
             ],
             [
                 InlineKeyboardButton(
-                    text="↩️ Главное меню", callback_data="nav:home"
+                    text="↩ Главное меню",
+                    callback_data="nav:home",
+                    style=ButtonStyle.PRIMARY,
                 )
             ],
         ]
@@ -370,7 +383,13 @@ def build_exchange_kb(
         )
 
     rows.append(
-        [InlineKeyboardButton(text="↩️ Назад в меню", callback_data="nav:home")]
+        [
+            InlineKeyboardButton(
+                text="↩ Назад в меню",
+                callback_data="nav:home",
+                style=ButtonStyle.PRIMARY,
+            )
+        ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -431,11 +450,13 @@ def build_catalog_kb(
                 text=cat_title[:64],
                 icon_custom_emoji_id=cid,
                 callback_data=cb_data,
+                style=ButtonStyle.PRIMARY,
             )
         else:
             btn = InlineKeyboardButton(
                 text=f"{fb} {cat_title}".strip()[:64],
                 callback_data=cb_data,
+                style=ButtonStyle.PRIMARY,
             )
         rows.append([btn])
 
@@ -454,11 +475,13 @@ def build_catalog_kb(
                 text=btn_text,
                 icon_custom_emoji_id=cid,
                 callback_data=f"item:view:{item['id']}",
+                style=ButtonStyle.PRIMARY,
             )
         else:
             btn = InlineKeyboardButton(
                 text=f"{fb} {btn_text}".strip()[:64],
                 callback_data=f"item:view:{item['id']}",
+                style=ButtonStyle.PRIMARY,
             )
         rows.append([btn])
 
@@ -467,21 +490,24 @@ def build_catalog_kb(
         if page > 0:
             nav_row.append(
                 InlineKeyboardButton(
-                    text="◀️",
+                    text="◀",
                     callback_data=f"{page_cb_prefix}:{page - 1}",
+                    style=ButtonStyle.PRIMARY,
                 )
             )
         nav_row.append(
             InlineKeyboardButton(
                 text=f"{page + 1}/{total_pages}",
                 callback_data="noop",
+                style=ButtonStyle.PRIMARY,
             )
         )
         if page + 1 < total_pages:
             nav_row.append(
                 InlineKeyboardButton(
-                    text="▶️",
+                    text="▶",
                     callback_data=f"{page_cb_prefix}:{page + 1}",
+                    style=ButtonStyle.PRIMARY,
                 )
             )
         rows.append(nav_row)
@@ -489,8 +515,11 @@ def build_catalog_kb(
     if show_search:
         rows.append(
             [
-                InlineKeyboardButton(
-                    text="🔎 Поиск",
+                _btn(
+                    text="Поиск",
+                    emoji_key="search",
+                    fallback_prefix="🔎",
+                    use_ce=use_ce,
                     callback_data="search:start",
                 )
             ]
@@ -500,10 +529,16 @@ def build_catalog_kb(
         rows.append(
             [
                 InlineKeyboardButton(
-                    text="↩️ К категориям", callback_data=f"nav:{section}"
+                    text="↩ Категории",
+                    callback_data=f"nav:{section}",
+                    style=ButtonStyle.PRIMARY,
                 ),
-                InlineKeyboardButton(
-                    text="🏠 Главное меню", callback_data="nav:home"
+                _btn(
+                    text="Главное меню",
+                    emoji_key="home",
+                    fallback_prefix="🏠",
+                    use_ce=use_ce,
+                    callback_data="nav:home",
                 ),
             ]
         )
@@ -511,7 +546,9 @@ def build_catalog_kb(
         rows.append(
             [
                 InlineKeyboardButton(
-                    text="↩️ Главное меню", callback_data="nav:home"
+                    text="↩ Главное меню",
+                    callback_data="nav:home",
+                    style=ButtonStyle.PRIMARY,
                 )
             ]
         )
@@ -534,6 +571,7 @@ def build_my_items_kb(
                 InlineKeyboardButton(
                     text=f"⏳ #{code} • {wo['item_title']} (в обработке)"[:64],
                     callback_data=f"order:view:{wo['id']}",
+                    style=ButtonStyle.PRIMARY,
                 )
             ]
         )
@@ -570,8 +608,18 @@ def build_my_items_kb(
         )
     rows.append(
         [
-            InlineKeyboardButton(text="↩️ В профиль", callback_data="nav:profile"),
-            InlineKeyboardButton(text="🏠 Главное меню", callback_data="nav:home"),
+            InlineKeyboardButton(
+                text="↩ В профиль",
+                callback_data="nav:profile",
+                style=ButtonStyle.PRIMARY,
+            ),
+            _btn(
+                text="Главное меню",
+                emoji_key="home",
+                fallback_prefix="🏠",
+                use_ce=use_ce,
+                callback_data="nav:home",
+            ),
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -614,7 +662,7 @@ def build_item_card_kb(
                     fallback_prefix="✅",
                     use_ce=use_ce,
                     callback_data=f"item:open:{item_id}",
-                    style=ButtonStyle.SUCCESS,
+                    style=ButtonStyle.PRIMARY,
                 )
             ]
         )
@@ -627,7 +675,7 @@ def build_item_card_kb(
                     fallback_prefix="📥",
                     use_ce=use_ce,
                     callback_data=f"item:claim:{item_id}",
-                    style=ButtonStyle.SUCCESS,
+                    style=ButtonStyle.PRIMARY,
                 )
             ]
         )
@@ -662,7 +710,7 @@ def build_item_card_kb(
                             fallback_prefix="🛒",
                             use_ce=use_ce,
                             callback_data=f"checkout:{item_id}:1",
-                            style=ButtonStyle.SUCCESS,
+                            style=ButtonStyle.PRIMARY,
                         )
                     ]
                 )
@@ -684,6 +732,7 @@ def build_item_card_kb(
                                 InlineKeyboardButton(
                                     text=f"{q} шт.",
                                     callback_data=f"checkout:{item_id}:{q}",
+                                    style=ButtonStyle.PRIMARY,
                                 )
                                 for q in presets
                             ]
@@ -710,7 +759,7 @@ def build_item_card_kb(
                         fallback_prefix="⭐️",
                         use_ce=use_ce,
                         callback_data=f"pay:bonus:{item_id}:1",
-                        style=ButtonStyle.SUCCESS,
+                        style=ButtonStyle.PRIMARY,
                     )
                 ]
             )
@@ -726,7 +775,7 @@ def build_item_card_kb(
                         fallback_prefix="⭐️",
                         use_ce=use_ce,
                         callback_data=f"pay:bonus:{item_id}:1",
-                        style=ButtonStyle.SUCCESS,
+                        style=ButtonStyle.PRIMARY,
                     )
                 ]
             )
@@ -754,8 +803,18 @@ def build_item_card_kb(
 
     rows.append(
         [
-            InlineKeyboardButton(text="↩️ К товарам", callback_data=back_callback),
-            InlineKeyboardButton(text="🏠 Меню", callback_data="nav:home"),
+            InlineKeyboardButton(
+                text="↩ К товарам",
+                callback_data=back_callback,
+                style=ButtonStyle.PRIMARY,
+            ),
+            _btn(
+                text="Меню",
+                emoji_key="home",
+                fallback_prefix="🏠",
+                use_ce=use_ce,
+                callback_data="nav:home",
+            ),
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -785,8 +844,8 @@ def build_checkout_kb(
             crypto_direct_row.append(
                 _btn(
                     text="TRC20",
-                    emoji_key="diamond",
-                    fallback_prefix="🔺",
+                    emoji_key="usdt",
+                    fallback_prefix="💵",
                     use_ce=use_ce,
                     callback_data=f"pay:direct:trc20:{item_id}:{quantity}",
                 )
@@ -795,7 +854,7 @@ def build_checkout_kb(
             crypto_direct_row.append(
                 _btn(
                     text="UID",
-                    emoji_key="coin",
+                    emoji_key="binance",
                     fallback_prefix="🟡",
                     use_ce=use_ce,
                     callback_data=f"pay:direct:binance_uid:{item_id}:{quantity}",
@@ -805,8 +864,8 @@ def build_checkout_kb(
             crypto_direct_row.append(
                 _btn(
                     text="BEP20",
-                    emoji_key="diamond",
-                    fallback_prefix="🟡",
+                    emoji_key="usdt",
+                    fallback_prefix="💵",
                     use_ce=use_ce,
                     callback_data=f"pay:direct:bep20:{item_id}:{quantity}",
                 )
@@ -834,7 +893,7 @@ def build_checkout_kb(
         auto_row.append(
             _btn(
                 text="CryptoBot",
-                emoji_key="diamond",
+                emoji_key="ton",
                 fallback_prefix="💎",
                 use_ce=use_ce,
                 callback_data=f"pay:cryptobot:{item_id}:{quantity}",
@@ -905,11 +964,19 @@ def build_checkout_kb(
     )
 
     back_label = (
-        "↩️ Изменить количество"
+        "↩ Изменить количество"
         if allows_quantity(item)
-        else "↩️ Назад к товару"
+        else "↩ Назад к товару"
     )
-    rows.append([InlineKeyboardButton(text=back_label, callback_data=f"item:view:{item_id}")])
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=back_label,
+                callback_data=f"item:view:{item_id}",
+                style=ButtonStyle.PRIMARY,
+            )
+        ]
+    )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -930,7 +997,7 @@ def build_invoice_kb(
             [
                 _btn(
                     text="Перейти к оплате",
-                    emoji_key="diamond",
+                    emoji_key="ton",
                     fallback_prefix="💎",
                     use_ce=use_ce,
                     url=pay_url,
@@ -945,6 +1012,7 @@ def build_invoice_kb(
             InlineKeyboardButton(
                 text="Скопировать сумму",
                 copy_text=CopyTextButton(text=amount_copy[:256]),
+                style=ButtonStyle.PRIMARY,
             )
         )
     if address_copy:
@@ -952,6 +1020,7 @@ def build_invoice_kb(
             InlineKeyboardButton(
                 text=address_label,
                 copy_text=CopyTextButton(text=address_copy[:256]),
+                style=ButtonStyle.PRIMARY,
             )
         )
     if copy_row:
@@ -996,7 +1065,13 @@ def build_invoice_kb(
         ]
     )
     rows.append(
-        [InlineKeyboardButton(text="↩️ Назад в меню", callback_data="nav:home")]
+        [
+            InlineKeyboardButton(
+                text="↩ Назад в меню",
+                callback_data="nav:home",
+                style=ButtonStyle.PRIMARY,
+            )
+        ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -1006,7 +1081,7 @@ def build_cancel_kb(cancel_callback: str = "nav:home") -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="✖️ Отмена",
+                    text="✖ Отмена",
                     callback_data=cancel_callback,
                     style=ButtonStyle.DANGER,
                 )
@@ -1328,8 +1403,18 @@ def build_admin_settings_kb(settings: dict[str, str]) -> InlineKeyboardMarkup:
                     callback_data="adm:set_edit:welcome_text",
                 ),
                 InlineKeyboardButton(
+                    text="ℹ️ Текст «О проекте»",
+                    callback_data="adm:set_edit:info_text",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
                     text="🖼 Баннер /start",
                     callback_data="adm:set_photo:welcome_photo_id",
+                ),
+                InlineKeyboardButton(
+                    text="🖼 Баннер Профиля",
+                    callback_data="adm:set_photo:profile_photo_id",
                 ),
             ],
             [
@@ -1343,10 +1428,6 @@ def build_admin_settings_kb(settings: dict[str, str]) -> InlineKeyboardMarkup:
                 ),
             ],
             [
-                InlineKeyboardButton(
-                    text="ℹ️ Текст «О проекте»",
-                    callback_data="adm:set_edit:info_text",
-                ),
                 InlineKeyboardButton(
                     text=f"🏷 Код: {settings.get('verification_code', '').strip() or 'выкл'}"[:30],
                     callback_data="adm:set_edit:verification_code",
@@ -1402,9 +1483,13 @@ def build_admin_ref_settings_kb(settings: dict[str, str]) -> InlineKeyboardMarku
             ],
             [
                 InlineKeyboardButton(
-                    text="🖼 Баннер раздела «Бонусная система»",
+                    text="🖼 Баннер «Бонусы»",
                     callback_data="adm:set_photo:bonus_banner_photo_id",
-                )
+                ),
+                InlineKeyboardButton(
+                    text="🖼 Баннер «Обмен»",
+                    callback_data="adm:set_photo:exchange_photo_id",
+                ),
             ],
             [
                 InlineKeyboardButton(

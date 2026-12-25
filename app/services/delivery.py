@@ -143,12 +143,16 @@ def _deliv_btn(
     emoji_key: str = "",
     fallback: str = "",
     use_ce: bool = True,
+    style: ButtonStyle | None = ButtonStyle.PRIMARY,
     **kwargs: Any,
 ) -> InlineKeyboardButton:
+    btn_kwargs = dict(kwargs)
+    if style is not None:
+        btn_kwargs["style"] = style
     cid = ce_id(emoji_key, enabled=use_ce) if emoji_key else None
     if cid:
-        return InlineKeyboardButton(text=text, icon_custom_emoji_id=cid, **kwargs)
-    return InlineKeyboardButton(text=f"{fallback} {text}".strip(), **kwargs)
+        return InlineKeyboardButton(text=text, icon_custom_emoji_id=cid, **btn_kwargs)
+    return InlineKeyboardButton(text=f"{fallback} {text}".strip(), **btn_kwargs)
 
 
 def build_delivery_keyboard(
@@ -188,10 +192,13 @@ def build_delivery_keyboard(
     if mode == "links" and len(keys_list) == 1 and keys_list[0].startswith(("http://", "https://")):
         rows.append(
             [
-                InlineKeyboardButton(
-                    text="🔗 Открыть ссылку",
+                _deliv_btn(
+                    text="Открыть ссылку",
+                    emoji_key="link",
+                    fallback="🔗",
+                    use_ce=use_ce,
                     url=keys_list[0],
-                    style=ButtonStyle.SUCCESS,
+                    style=ButtonStyle.PRIMARY,
                 )
             ]
         )
@@ -202,10 +209,13 @@ def build_delivery_keyboard(
     if (mode == "accounts" or is_account_delivery) and is_code_delivery and has_2fa_key:
         rows.append(
             [
-                InlineKeyboardButton(
-                    text="🔐 Получить 2FA-код (2fa.fun)",
+                _deliv_btn(
+                    text="Получить 2FA-код (2fa.fun)",
+                    emoji_key="lock",
+                    fallback="🔐",
+                    use_ce=use_ce,
                     url=TWOFA_SITE_URL,
-                    style=ButtonStyle.SUCCESS,
+                    style=ButtonStyle.PRIMARY,
                 )
             ]
         )
@@ -214,10 +224,13 @@ def build_delivery_keyboard(
     if activation_url and activation_url.startswith(("http://", "https://")):
         rows.append(
             [
-                InlineKeyboardButton(
-                    text="🌐 Активировать на сайте",
+                _deliv_btn(
+                    text="Активировать на сайте",
+                    emoji_key="globe",
+                    fallback="🌐",
+                    use_ce=use_ce,
                     url=activation_url,
-                    style=ButtonStyle.SUCCESS,
+                    style=ButtonStyle.PRIMARY,
                 )
             ]
         )
@@ -226,8 +239,11 @@ def build_delivery_keyboard(
     if guide_url and guide_url.startswith(("http://", "https://")):
         rows.append(
             [
-                InlineKeyboardButton(
-                    text="📖 Гайд по активации",
+                _deliv_btn(
+                    text="Гайд по активации",
+                    emoji_key="book",
+                    fallback="📖",
+                    use_ce=use_ce,
                     url=guide_url,
                     style=ButtonStyle.PRIMARY,
                 )
@@ -262,8 +278,9 @@ def build_delivery_keyboard(
     rows.append(
         [
             InlineKeyboardButton(
-                text="↩️ Главное меню",
+                text="↩ Главное меню",
                 callback_data="nav:home",
+                style=ButtonStyle.PRIMARY,
             )
         ]
     )
@@ -487,8 +504,18 @@ async def deliver_item_content(
         )
         rows_w.append(
             [
-                InlineKeyboardButton(text="🎁 Мои покупки", callback_data="nav:my_items"),
-                InlineKeyboardButton(text="↩️ Главное меню", callback_data="nav:home"),
+                _deliv_btn(
+                    text="Мои покупки",
+                    emoji_key="pink_bags",
+                    fallback="🛍",
+                    use_ce=use_ce,
+                    callback_data="nav:my_items",
+                ),
+                InlineKeyboardButton(
+                    text="↩ Главное меню",
+                    callback_data="nav:home",
+                    style=ButtonStyle.PRIMARY,
+                ),
             ]
         )
         await _safe_send_html(

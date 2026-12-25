@@ -45,6 +45,7 @@ ALLOWED_ITEM_FIELDS = {
 ALLOWED_CATEGORY_FIELDS = {
     "title",
     "icon",
+    "banner_photo_id",
     "sort_order",
     "is_active",
 }
@@ -136,6 +137,7 @@ class Database:
                     title TEXT NOT NULL,
                     section TEXT NOT NULL DEFAULT 'guides',
                     icon TEXT NOT NULL DEFAULT '',
+                    banner_photo_id TEXT NOT NULL DEFAULT '',
                     is_active BOOLEAN NOT NULL DEFAULT TRUE,
                     sort_order INTEGER NOT NULL DEFAULT 0,
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -143,6 +145,7 @@ class Database:
 
                 ALTER TABLE categories
                     ADD COLUMN IF NOT EXISTS icon TEXT NOT NULL DEFAULT '',
+                    ADD COLUMN IF NOT EXISTS banner_photo_id TEXT NOT NULL DEFAULT '',
                     ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
 
                 CREATE TABLE IF NOT EXISTS items (
@@ -299,6 +302,8 @@ class Database:
                 "welcome_photo_id": "",
                 "catalog_photo_id": "",
                 "guides_photo_id": "",
+                "profile_photo_id": "",
+                "exchange_photo_id": "",
                 "info_text": DEFAULT_INFO_TEXT,
                 "require_sub": "1" if default_channel_id else "0",
                 "channel_id": default_channel_id,
@@ -349,6 +354,31 @@ class Database:
                     "INSERT INTO bot_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING",
                     k,
                     v,
+                )
+
+            category_icon_upgrades = [
+                ("google ai", ["", "💎", "5796314805564346672"], "5794295402136081349"),
+                ("chatgpt", ["", "🤖"], "5796185041717433060"),
+                ("claude", ["", "🧡"], "5472164874886846699"),
+                ("perplexity", ["", "🔎"], "5309965701241379366"),
+                ("capcut", ["", "🎬"], "5375464961822695044"),
+                ("spotify", ["", "🎵"], "5796304385973686816"),
+                ("fortnite", ["", "🎮"], "5467583879948803288"),
+                ("прокси", ["", "🌐"], "5224450179368767019"),
+                ("разное", ["", "🧩"], "5213306719215577669"),
+            ]
+            for cat_title_l, legacy_icons, new_icon in category_icon_upgrades:
+                await conn.execute(
+                    """
+                    UPDATE categories
+                    SET icon = $3
+                    WHERE section = 'shop'
+                      AND lower(title) = $1
+                      AND icon = ANY($2::text[])
+                    """,
+                    cat_title_l,
+                    legacy_icons,
+                    new_icon,
                 )
 
             migr_links = await conn.fetchval(
@@ -1128,15 +1158,15 @@ class Database:
     async def seed_ai_categories(self) -> int:
         """Создаёт недостающие категории магазина в разделе 'shop'. Возвращает число созданных."""
         preset = [
-            ("Google AI", "5796314805564346672"),
-            ("ChatGPT", "🤖"),
-            ("Claude", "🧡"),
-            ("Perplexity", "🔎"),
-            ("CapCut", "🎬"),
-            ("Spotify", "🎵"),
-            ("Fortnite", "🎮"),
-            ("Прокси", "🌐"),
-            ("Разное", "🧩"),
+            ("Google AI", "5794295402136081349"),
+            ("ChatGPT", "5796185041717433060"),
+            ("Claude", "5472164874886846699"),
+            ("Perplexity", "5309965701241379366"),
+            ("CapCut", "5375464961822695044"),
+            ("Spotify", "5796304385973686816"),
+            ("Fortnite", "5467583879948803288"),
+            ("Прокси", "5224450179368767019"),
+            ("Разное", "5213306719215577669"),
         ]
         pool = self._require_pool()
         async with pool.acquire() as conn:

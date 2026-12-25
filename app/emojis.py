@@ -1,26 +1,26 @@
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-# Все custom_emoji_id ВИЗУАЛЬНО ПРОВЕРЕНЫ по превью из Telegram API
-# Наборы: NewsEmoji, FinanceEmoji, BirthdayCollection, Topics, RestrictedEmoji
+# Все custom_emoji_id ВИЗУАЛЬНО ПРОВЕРЕНЫ по превью из Telegram API на тёмном фоне
+# Наборы: TonEmoji, FinanceEmoji, RestrictedEmoji, NewsEmoji, Topics, BirthdayCollection, ADROITPACKE
 CUSTOM_EMOJI_MAP: dict[str, tuple[str, str]] = {
-    # ЕДИНАЯ ЗОЛОТАЯ ЗВЕЗДА ВЕЗДЕ (NewsEmoji) — без розовых и падающих звёзд!
-    "star": ("5438496463044752972", "⭐️"),
-    # Главное меню и профиль (1-в-1 как в SubStore)
+    # ЕДИНАЯ ОБЪЁМНАЯ ЗОЛОТАЯ 3D-ЗВЕЗДА (RestrictedEmoji — не встаёт ребром в полоску!)
+    "star": ("5435957248314579621", "⭐️"),
+    # Главное меню и профиль (1-в-1 как в референсах)
     "id_card": ("5445353829304387411", "💳"),          # голубая карточка (FinanceEmoji)
     "money_bag": ("5224257782013769471", "💰"),         # зелёный мешочек с жёлтым бантом (BirthdayCollection)
     "shield": ("5197288647275071607", "🛡"),            # голубой щит с белой галочкой (FinanceEmoji)
     "arrow_down": ("5406745015365943482", "⬇️"),        # синяя стрелка вниз (NewsEmoji)
     "grad_cap": ("5357419403325481346", "🎓"),          # шапка выпускника (Topics)
     "cart": ("5312361253610475399", "🛒"),              # тележка каталога (FinanceEmoji)
-    "exchange": ("5471899089425667918", "💱"),          # обмен $ <-> TON (RestrictedEmoji)
+    "exchange": ("5377336227533969892", "💱"),          # две золотые монеты с зелёными стрелками (TonEmoji — 1-в-1 со скр. 1)
     "exchange_fx": ("5402186569006210455", "💱"),       # обмен валют $ <-> ¥ (NewsEmoji)
-    # Рефералы и уведомления (исправлена ракета и зелёная галочка!)
+    # Рефералы и уведомления
     "rocket": ("5445284980978621387", "🚀"),            # классическая анимированная ракета (RestrictedEmoji)
     "check_box": ("5427009714745517609", "✅"),         # яркая зелёная галочка в квадрате (RestrictedEmoji)
     "check": ("5206607081334906820", "✔️"),             # зелёная галочка (NewsEmoji)
     "cross": ("5210952531676504517", "❌"),             # красный крестик (NewsEmoji)
     "coin": ("5264713049637409446", "🪙"),              # рука с золотой монетой (FinanceEmoji)
-    # Продажи, расчёт заказа, счета, пополнение (Скрины 6, 7, 8, 9)
+    # Продажи, расчёт заказа, счета, пополнение
     "dollar": ("5197434882321567830", "💲"),            # зелёный знак $ (FinanceEmoji)
     "gear": ("5341715473882955310", "⚙️"),              # шестерёнка (NewsEmoji)
     "green_dot": ("5416081784641168838", "🟢"),         # зелёная точка (NewsEmoji)
@@ -33,20 +33,21 @@ CUSTOM_EMOJI_MAP: dict[str, tuple[str, str]] = {
     "speaker": ("5388632425314140043", "🔊"),           # динамик пополнения (NewsEmoji)
     "folder": ("5357315181649076022", "📁"),            # папка (Topics)
     "tag": ("5240228673738527951", "🏷"),               # бирка скидки (FinanceEmoji)
-    "receipt": ("5444856076954520455", "🧾"),           # чек истории (FinanceEmoji)
+    "receipt": ("5197269100878907942", "🧾"),           # планшет-документ истории и заказов (FinanceEmoji — виден с 1-го кадра)
     "loop": ("5264727218734524899", "🔄"),              # обновить / проверить оплату (RestrictedEmoji)
-    # Прочие разделы и карточки
-    "gift": ("5449800250032143374", "🎁"),              # красно-золотой подарок (BirthdayCollection)
-    "pink_bags": ("5451937962629544243", "🛍"),         # пакеты покупок (BirthdayCollection)
-    "sparkle": ("5451636889717062286", "✨"),           # искры (BirthdayCollection)
+    # Прочие разделы, награды и карточки
+    "gift": ("5199749070830197566", "🎁"),              # классический красно-золотой 3D-подарок (RestrictedEmoji)
+    "pink_bags": ("5373052667671093676", "🛍"),         # чистые 3D-пакеты покупок (RestrictedEmoji)
+    "sparkle": ("5472164874886846699", "✨"),           # золотые 3D-искры (RestrictedEmoji)
+    "trophy": ("5188344996356448758", "🏆"),            # золотой 3D-кубок наград (TonEmoji)
     "party": ("5193018401810822951", "🎉"),             # хлопушка (BirthdayCollection)
     "diamond": ("5427168083074628963", "💎"),           # бриллиант (NewsEmoji)
     "chat": ("5443038326535759644", "💬"),              # голубые облачка чата (NewsEmoji)
     "link": ("5271604874419647061", "🔗"),              # ссылка (NewsEmoji)
     "outbox": ("5445355530111437729", "📤"),            # поделиться (FinanceEmoji)
     "inbox": ("5443127283898405358", "📥"),             # скачать / забрать (FinanceEmoji)
-    "laptop": ("5193177581888755275", "💻"),            # ноутбук (FinanceEmoji)
-    "shush": ("5431609822288033666", "🤫"),             # тссс (NewsEmoji)
+    "laptop": ("5472164874886846699", "✨"),            # алиас на чистые искры (убран серый ноутбук)
+    "shush": ("5188344996356448758", "🏆"),             # алиас на золотой кубок (убран штамп TOP SECRET)
     "info": ("5334544901428229844", "ℹ️"),              # инфо (NewsEmoji)
     "lock": ("5296369303661067030", "🔒"),              # замок (NewsEmoji)
     "free": ("5406756500108501710", "🆓"),              # бесплатно (NewsEmoji)
@@ -54,10 +55,22 @@ CUSTOM_EMOJI_MAP: dict[str, tuple[str, str]] = {
     "home": ("5416041192905265756", "🏠"),              # домик (NewsEmoji)
     "books": ("5350481781306958339", "📚"),             # книги (Topics)
     "book": ("5226512880362332956", "📖"),              # книга (RestrictedEmoji)
-    "users": ("5372926953978341366", "👥"),             # друзья (RestrictedEmoji)
+    "users": ("5332724926216428039", "👥"),             # яркая зелёно-голубая реферальная сеть (FinanceEmoji)
     "user": ("5373012449597335010", "👤"),              # юзер (RestrictedEmoji)
     "plus": ("5397916757333654639", "➕"),              # плюс (NewsEmoji)
-    "google": ("5796314805564346672", "💎"),            # Google One / Google AI (из SubStore)
+    "search": ("5309965701241379366", "🔎"),            # лупа поиска / Perplexity (Topics)
+    "globe": ("5224450179368767019", "🌐"),             # глобус / Прокси (FinanceEmoji)
+    "puzzle": ("5213306719215577669", "🧩"),            # золотой пазл / Разное (TonEmoji)
+    "gamepad": ("5467583879948803288", "🎮"),           # геймпад / Fortnite (RestrictedEmoji)
+    "clapper": ("5375464961822695044", "🎬"),           # кинохлопушка / CapCut (RestrictedEmoji)
+    # Брендовые и платёжные иконки (ADROITPACKE / FinanceEmoji)
+    "google": ("5794295402136081349", "💎"),            # Google G (ADROITPACKE — 1-в-1 со скр. 2 и 7)
+    "chatgpt": ("5796185041717433060", "🤖"),           # OpenAI / ChatGPT (ADROITPACKE)
+    "spotify": ("5796304385973686816", "🎵"),           # Spotify (ADROITPACKE — 1-в-1 со скр. 2 и 7)
+    "duolingo": ("5796371348808799072", "🦉"),          # Duolingo (ADROITPACKE — 1-в-1 со скр. 2 и 8)
+    "binance": ("5798751138647905130", "🟡"),           # Binance (ADROITPACKE)
+    "usdt": ("5201692367437974073", "💵"),              # Tether USDT (FinanceEmoji)
+    "ton": ("5377620962390857342", "💎"),               # TON / CryptoBot (FinanceEmoji)
 }
 
 
@@ -68,6 +81,22 @@ def item_icon_key(item: dict) -> tuple[str, str]:
     title_l = str(item.get("title") or "").lower()
     if "google" in title_l or "gemini" in title_l:
         return "google", "💎"
+    if "gpt" in title_l or "openai" in title_l or "sora" in title_l:
+        return "chatgpt", "🤖"
+    if "claude" in title_l or "anthropic" in title_l:
+        return "sparkle", "✨"
+    if "perplexity" in title_l:
+        return "search", "🔎"
+    if "spotify" in title_l:
+        return "spotify", "🎵"
+    if "duolingo" in title_l:
+        return "duolingo", "🦉"
+    if "capcut" in title_l:
+        return "clapper", "🎬"
+    if "fortnite" in title_l or "vbuck" in title_l or "в-бакс" in title_l:
+        return "gamepad", "🎮"
+    if "proxy" in title_l or "прокси" in title_l:
+        return "globe", "🌐"
     return "diamond", "💎"
 
 

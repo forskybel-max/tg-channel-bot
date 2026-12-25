@@ -45,6 +45,7 @@ from app.keyboards import (
     build_profile_kb,
     build_sub_gate_kb,
     format_price_badge,
+    make_btn,
 )
 from app.product_types import is_stock_based, mode_of
 from app.services.delivery import deliver_item_content
@@ -63,7 +64,7 @@ logger = logging.getLogger(__name__)
 SUB_GATE_TEXT = (
     '<tg-emoji emoji-id="5296369303661067030">🔒</tg-emoji> '
     "<b>Доступ к боту открыт только для подписчиков канала!</b>\n\n"
-    "Чтобы открывать бесплатные гайды, пользоваться каталогом и получать бонусные звёзды, "
+    "Чтобы открывать бесплатные гайды, пользоваться каталогом и получать бонусы, "
     'подпишитесь на наш канал и нажмите кнопку проверки ниже <tg-emoji emoji-id="5406745015365943482">⬇️</tg-emoji>'
 )
 
@@ -114,15 +115,13 @@ async def notify_referrer_if_needed(bot: Bot, db: Database, user_id: int) -> Non
         friend_label = f"<b>{fname}</b>"
 
     bonus = reward["bonus"]
-    star_word = (
-        "бонусная звезда начислена"
-        if bonus == 1
-        else f"{plural_ru(bonus, ('бонусная звезда начислена', 'бонусные звезды начислены', 'бонусных звёзд начислено'))}"
+    b_word = plural_ru(
+        bonus, ("бонус начислен", "бонуса начислено", "бонусов начислено")
     )
     msg_text = (
         f"{ce('rocket', use_ce)} <b>Приглашение успешно!</b>\n\n"
         f"{ce('check_box', use_ce)} Твой друг {friend_label} присоединился к боту\n\n"
-        f"{ce('star', use_ce)} <b>+{bonus} {star_word}</b>"
+        f"{ce('star', use_ce)} <b>+{bonus} {b_word}</b>"
     )
     try:
         await bot.send_message(
@@ -490,8 +489,12 @@ def setup_user_router(config: Config, db: Database) -> Router:
         channel_url = settings.get("channel_url", "").strip()
         welcome_text = (
             settings.get("welcome_text", "").strip()
-            or "<b>o/ Добро пожаловать в НейроАдмин!</b>"
+            or "<b>Добро пожаловать в НейроАдмин!</b>"
         )
+        if "o/ " in welcome_text:
+            welcome_text = welcome_text.replace("o/ ", "", 1)
+        if not welcome_text.startswith("<tg-emoji"):
+            welcome_text = f"{ce('sparkle', use_ce)} {welcome_text}"
         welcome_photo = settings.get("welcome_photo_id", "").strip()
 
         if settings.get("show_profile_in_home", "1") == "1":
@@ -736,7 +739,8 @@ def setup_user_router(config: Config, db: Database) -> Router:
             total_pages=total_pages,
             page_cb_prefix=f"cat:{section}:{cat_id}",
         )
-        await render_screen(call, text, kb)
+        cat_banner = str(category.get("banner_photo_id") or "").strip()
+        await render_screen(call, text, kb, photo_id=cat_banner)
 
     @router.callback_query(F.data == "search:start")
     async def cb_search_start(call: CallbackQuery, state: FSMContext) -> None:
@@ -759,14 +763,33 @@ def setup_user_router(config: Config, db: Database) -> Router:
             return
         await state.clear()
         settings = await db.get_all_settings()
+        use_ce = settings.get("use_custom_emoji", "1") == "1"
         items = await db.search_catalog_items(query, limit=20)
         if not items:
             kb = InlineKeyboardMarkup(
                 inline_keyboard=[
-                    [InlineKeyboardButton(text="🔎 Искать снова", callback_data="search:start")],
                     [
-                        InlineKeyboardButton(text="↩️ В каталог", callback_data="nav:shop"),
-                        InlineKeyboardButton(text="🏠 Меню", callback_data="nav:home"),
+                        make_btn(
+                            text="Искать снова",
+                            emoji_key="search",
+                            fallback_prefix="🔎",
+                            use_ce=use_ce,
+                            callback_data="search:start",
+                        )
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            text="↩ В каталог",
+                            callback_data="nav:shop",
+                            style=ButtonStyle.PRIMARY,
+                        ),
+                        make_btn(
+                            text="Меню",
+                            emoji_key="home",
+                            fallback_prefix="🏠",
+                            use_ce=use_ce,
+                            callback_data="nav:home",
+                        ),
                     ],
                 ]
             )
@@ -814,9 +837,10 @@ def setup_user_router(config: Config, db: Database) -> Router:
             f"{ce('money_bag', use_ce)} <b>Баланс:</b> {format_usd_with_rub(bal_cents, settings)}\n"
             f"{ce('star', use_ce)} <b>Бонусы:</b> {bonus_stars}\n"
             f"{ce('users', use_ce)} <b>Приглашено друзей:</b> {refs_cnt}\n"
-            f"{ce('gift', use_ce)} <b>Покупок / материалов:</b> {orders_cnt} / {len(owned)}\n\n"
+            f"{ce('receipt', use_ce)} <b>Покупок / материалов:</b> {orders_cnt} / {len(owned)}\n\n"
             f"{ce('link', use_ce)} <b>Твоя ссылка:</b>\n{ref_link}"
         )
+        profile_banner = settings.get("profile_photo_id", "").strip()
         await render_screen(
             call,
             text,
@@ -824,6 +848,7 @@ def setup_user_router(config: Config, db: Database) -> Router:
                 use_ce=use_ce,
                 enable_balance=(settings.get("enable_balance", "1") == "1"),
             ),
+            photo_id=profile_banner,
         )
 
     @router.callback_query(F.data == "nav:bonuses")
@@ -848,7 +873,7 @@ def setup_user_router(config: Config, db: Database) -> Router:
 
         star_ic = ce("star", use_ce)
         text = (
-            f"<b>Приглашай друзей — получай звёзды</b> {ce('laptop', use_ce)}\n\n"
+            f"{ce('sparkle', use_ce)} <b>Приглашай друзей — получай бонусы</b>\n\n"
             f"{ce('pink_bags', use_ce)} <b>Покупай сам</b>\n"
             f"▪ Первая покупка → <b>{s_first}</b> {star_ic}\n"
             f"▪ Каждая следующая → <b>{s_rep}</b> {star_ic}\n\n"
@@ -856,7 +881,7 @@ def setup_user_router(config: Config, db: Database) -> Router:
             f"▪ Новый друг по ссылке → <b>{r_join}</b> {star_ic}\n"
             f"▪ Его первая покупка → <b>{r_first}</b> {star_ic}\n"
             f"▪ Его следующие покупки → <b>по {r_rep}</b> {star_ic} <b>тебе и другу</b>\n\n"
-            f"<i>Количество звёзд зависит от активности</i>\n\n"
+            f"<i>Количество бонусов зависит от активности</i>\n\n"
             f"{ce('link', use_ce)} <b>Твоя ссылка:</b>\n"
             f"{ref_link}\n"
             f"{'─' * 22}\n"
@@ -903,8 +928,8 @@ def setup_user_router(config: Config, db: Database) -> Router:
         bar_str, pct = _build_progress_bar(bonus_stars, target_cost)
 
         text = (
-            f"<b>Твои звёзды — твои награды</b> {ce('shush', use_ce)}\n\n"
-            "<i>Копи звёзды за покупки и приглашения друзей, а здесь обменивай их на доступы и закрытые материалы.</i>\n\n"
+            f"{ce('trophy', use_ce)} <b>Твои бонусы — твои награды</b>\n\n"
+            "<i>Копи бонусы за покупки и приглашения друзей, а здесь обменивай их на доступы и закрытые материалы.</i>\n\n"
             f"{quote_block}\n\n"
             "<b>Заглядывай чаще:</b> будем добавлять новые награды и обновлять предложения\n"
             f"{'─' * 22}\n"
@@ -912,10 +937,12 @@ def setup_user_router(config: Config, db: Database) -> Router:
             f"<code>{bar_str}</code> {pct}%"
         )
 
+        exchange_banner = settings.get("exchange_photo_id", "").strip()
         await render_screen(
             call,
             text,
             build_exchange_kb(items=items, user_bonus=bonus_stars, use_ce=use_ce),
+            photo_id=exchange_banner,
         )
 
     @router.callback_query(F.data == "nav:bonus_history")
@@ -960,12 +987,18 @@ def setup_user_router(config: Config, db: Database) -> Router:
             inline_keyboard=[
                 [
                     InlineKeyboardButton(
-                        text="↩️ К бонусной системе", callback_data="nav:bonuses"
+                        text="↩ К бонусной системе",
+                        callback_data="nav:bonuses",
+                        style=ButtonStyle.PRIMARY,
                     )
                 ],
                 [
-                    InlineKeyboardButton(
-                        text="🏠 Главное меню", callback_data="nav:home"
+                    make_btn(
+                        text="Главное меню",
+                        emoji_key="home",
+                        fallback_prefix="🏠",
+                        use_ce=use_ce,
+                        callback_data="nav:home",
                     )
                 ],
             ]
@@ -1006,7 +1039,13 @@ def setup_user_router(config: Config, db: Database) -> Router:
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(
                 inline_keyboard=[
-                    [InlineKeyboardButton(text="↩️ Главное меню", callback_data="nav:home")]
+                    [
+                        InlineKeyboardButton(
+                            text="↩ Главное меню",
+                            callback_data="nav:home",
+                            style=ButtonStyle.PRIMARY,
+                        )
+                    ]
                 ]
             ),
         )
@@ -1128,6 +1167,7 @@ def setup_user_router(config: Config, db: Database) -> Router:
     async def cb_info(call: CallbackQuery) -> None:
         await call.answer()
         settings = await db.get_all_settings()
+        use_ce = settings.get("use_custom_emoji", "1") == "1"
         max_tx_rub = get_max_tx_rub(settings)
         info_text = settings.get("info_text", "ℹ️ Информация скоро появится.")
         extra = (
@@ -1139,9 +1179,23 @@ def setup_user_router(config: Config, db: Database) -> Router:
             extra += f"\n\n<code>{html.escape(vcode)}</code>"
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
-                [InlineKeyboardButton(text="💬 Поддержка", url=SUPPORT_URL)],
+                [
+                    make_btn(
+                        text="Поддержка",
+                        emoji_key="chat",
+                        fallback_prefix="💬",
+                        use_ce=use_ce,
+                        url=SUPPORT_URL,
+                    )
+                ],
                 build_legal_docs_row(),
-                [InlineKeyboardButton(text="↩️ Главное меню", callback_data="nav:home")],
+                [
+                    InlineKeyboardButton(
+                        text="↩ Главное меню",
+                        callback_data="nav:home",
+                        style=ButtonStyle.PRIMARY,
+                    )
+                ],
             ]
         )
         await render_screen(call, info_text + extra, kb)
@@ -1159,13 +1213,22 @@ def setup_user_router(config: Config, db: Database) -> Router:
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
                 [
-                    InlineKeyboardButton(
-                        text=f"💬 Написать {SUPPORT_USERNAME}",
+                    make_btn(
+                        text=f"Написать {SUPPORT_USERNAME}",
+                        emoji_key="chat",
+                        fallback_prefix="💬",
+                        use_ce=use_ce,
                         url=SUPPORT_URL,
                         style=ButtonStyle.PRIMARY,
                     )
                 ],
-                [InlineKeyboardButton(text="↩️ Главное меню", callback_data="nav:home")],
+                [
+                    InlineKeyboardButton(
+                        text="↩ Главное меню",
+                        callback_data="nav:home",
+                        style=ButtonStyle.PRIMARY,
+                    )
+                ],
             ]
         )
         await render_screen(call, text, kb)
@@ -1213,7 +1276,13 @@ def setup_user_router(config: Config, db: Database) -> Router:
             parse_mode="HTML",
             reply_markup=InlineKeyboardMarkup(
                 inline_keyboard=[
-                    [InlineKeyboardButton(text="↩️ Главное меню", callback_data="nav:home")]
+                    [
+                        InlineKeyboardButton(
+                            text="↩ Главное меню",
+                            callback_data="nav:home",
+                            style=ButtonStyle.PRIMARY,
+                        )
+                    ]
                 ]
             ),
         )
