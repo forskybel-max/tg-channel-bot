@@ -12,10 +12,11 @@
   * Project Name: `tg-channel-bot`
   * Project Ref / ID: `lbbaaazvopewqxkmwapf` (`us-west-1`)
   * Подключение через IPv4 Supavisor Pooler (`aws-0-us-west-1.pooler.supabase.com:6543`, роль `bot_backend`, `statement_cache_size=0`, включен RLS на всех таблицах).
-* **Хостинг (Render Free Tier, Docker, Oregon):**
-  * Dashboard: `https://dashboard.render.com/web/srv-dbnl34gu01pc73d2e3lg`
-  * Service ID: `srv-dbnl34gu01pc73d2e3lg`
-  * Public Healthcheck URL: `https://tg-channel-bot-wnj4.onrender.com/health`
+* **Хостинг (Render Free Tier, Docker, Frankfurt):**
+  * Dashboard: `https://dashboard.render.com/web/srv-dcidetrncjis73aroisg`
+  * Service ID: `srv-dcidetrncjis73aroisg`
+  * Public Healthcheck URL: `https://tg-channel-bot-eu-u5rh.onrender.com/health`
+  * Platega Webhook URL: `https://tg-channel-bot-eu-u5rh.onrender.com/webhook/platega`
 
 ---
 

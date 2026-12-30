@@ -715,7 +715,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         cb_url = (
             f"{external_url}/webhook/platega"
             if external_url
-            else "https://tg-channel-bot-wnj4.onrender.com/webhook/platega"
+            else "https://tg-channel-bot-eu-u5rh.onrender.com/webhook/platega"
         )
 
         text = (
