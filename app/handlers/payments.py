@@ -595,7 +595,7 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             text = (
                 f"{ce('pig', use_ce)} <b>Пополнение баланса</b> <code>#{order_code}</code>\n"
                 f"{'─' * 22}\n\n"
-                f"{ce('id_card', use_ce)} <b>Способ: Platega (СБП / Карта / Крипта)</b>\n"
+                f"{ce('platega', use_ce)} <b>Способ: Platega (СБП / Карта / Крипта)</b>\n"
                 f"— К оплате: <code>{format_rub(rub_amount)}</code> (зачислится <b>{fmt_usd(usd_cents)}</b>)\n\n"
                 f"<blockquote>{ce('warn', use_ce)} Нажмите «Перейти к оплате» и выберите удобный способ на странице оплаты. "
                 f"Зачисление автоматическое сразу после подтверждения!</blockquote>"
@@ -605,7 +605,7 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             text = (
                 f"{ce('pig', use_ce)} <b>Оплата заказа</b> <code>#{order_code}</code>\n"
                 f"{'─' * 22}\n\n"
-                f"{ce('id_card', use_ce)} <b>Способ: Platega (СБП / Карта / Крипта)</b>\n"
+                f"{ce('platega', use_ce)} <b>Способ: Platega (СБП / Карта / Крипта)</b>\n"
                 f"— К оплате: <code>{format_rub(rub_amount)}</code>\n"
                 f"— Товар: <b>{item_title_esc}</b> (×{qty})\n\n"
                 f"<blockquote>{ce('warn', use_ce)} Нажмите «Перейти к оплате» и выберите удобный способ (СБП, карта РФ или крипта). "
@@ -619,6 +619,8 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             pay_url=pay_url,
             is_auto_check=True,
             use_ce=use_ce,
+            pay_emoji_key="platega",
+            pay_fallback="💳",
         )
         sent_msg = await render_screen(call, text, kb)
         if sent_msg:
@@ -1415,8 +1417,8 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             rows.append(
                 [
                     make_btn(
-                        text=f"СБП / Карта / Крипта ({format_rub(rub_equiv)})",
-                        emoji_key="id_card",
+                        text=f"Platega · СБП / Карта / Крипта ({format_rub(rub_equiv)})",
+                        emoji_key="platega",
                         fallback_prefix="💳",
                         use_ce=use_ce,
                         callback_data=f"topup:pay:platega:{usd_cents}",

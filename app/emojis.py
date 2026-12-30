@@ -72,6 +72,7 @@ CUSTOM_EMOJI_MAP: dict[str, tuple[str, str]] = {
     "binance": ("5798751138647905130", "🟡"),           # Binance (ADROITPACKE)
     "usdt": ("5201692367437974073", "💵"),              # Tether USDT (FinanceEmoji)
     "ton": ("5377620962390857342", "💎"),               # TON / CryptoBot (FinanceEmoji)
+    "platega": ("5303530109360174452", "💳"),           # Platega официальный логотип (plategaio)
 }
 
 

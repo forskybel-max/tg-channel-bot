@@ -857,8 +857,8 @@ def build_checkout_kb(
         rows.append(
             [
                 _btn(
-                    text=f"СБП / Карта / Крипта ({format_rub(pricing['total_rub'])})",
-                    emoji_key="id_card",
+                    text=f"Platega · СБП / Карта / Крипта ({format_rub(pricing['total_rub'])})",
+                    emoji_key="platega",
                     fallback_prefix="💳",
                     use_ce=use_ce,
                     callback_data=f"pay:platega:{item_id}:{quantity}",
@@ -1005,6 +1005,8 @@ def build_invoice_kb(
     pay_url: str = "",
     is_auto_check: bool = False,
     use_ce: bool = True,
+    pay_emoji_key: str = "ton",
+    pay_fallback: str = "💎",
 ) -> InlineKeyboardMarkup:
     """Клавиатура экрана «🐖 Оплата заказа #XXXX» (Скрины 7 и 9)."""
     rows: list[list[InlineKeyboardButton]] = []
@@ -1014,8 +1016,8 @@ def build_invoice_kb(
             [
                 _btn(
                     text="Перейти к оплате",
-                    emoji_key="ton",
-                    fallback_prefix="💎",
+                    emoji_key=pay_emoji_key,
+                    fallback_prefix=pay_fallback,
                     use_ce=use_ce,
                     url=pay_url,
                     style=ButtonStyle.PRIMARY,

@@ -893,10 +893,14 @@ class PlategaIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "enable_manual_pay": "1",
             "payment_requisites": "+79990000000",
         }
-        kb = build_checkout_kb(item, 1, settings, 0, 0)
+        kb = build_checkout_kb(item, 1, {**settings, "use_custom_emoji": "1"}, 0, 0)
         cbs = [b.callback_data for r in kb.inline_keyboard for b in r if b.callback_data]
         self.assertIn("pay:platega:7:1", cbs)
         self.assertNotIn("pay:direct:manual:7:1", cbs)
+        pl_btn = kb.inline_keyboard[0][0]
+        self.assertIn("Platega", pl_btn.text)
+        self.assertEqual(pl_btn.icon_custom_emoji_id, "5303530109360174452")
+        self.assertEqual(CUSTOM_EMOJI_MAP["platega"][0], "5303530109360174452")
 
         adm_kb = build_admin_pay_settings_kb(settings)
         adm_cbs = [b.callback_data for r in adm_kb.inline_keyboard for b in r if b.callback_data]
