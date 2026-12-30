@@ -363,7 +363,7 @@ class Database:
                 ("spotify", ["", "🎵"], "5796304385973686816"),
                 ("fortnite", ["", "🎮"], "5467583879948803288"),
                 ("прокси", ["", "🌐"], "5224450179368767019"),
-                ("скиллы", ["", "⚡️", "⚡"], "5431449001532594346"),
+                ("скиллы", ["", "⚡️", "⚡", "5431449001532594346"], "5280871893426022975"),
                 ("разное", ["", "🧩"], "5213306719215577669"),
             ]
             for cat_title_l, legacy_icons, new_icon in category_icon_upgrades:
@@ -1165,7 +1165,7 @@ class Database:
             ("Spotify", "5796304385973686816"),
             ("Fortnite", "5467583879948803288"),
             ("Прокси", "5224450179368767019"),
-            ("Скиллы", "5431449001532594346"),
+            ("Скиллы", "5280871893426022975"),
             ("Разное", "5213306719215577669"),
         ]
         pool = self._require_pool()
@@ -1565,8 +1565,10 @@ class Database:
         rows = await pool.fetch(
             """
             SELECT i.*,
+                   c.title AS category_title,
                    (SELECT COUNT(*) FROM item_stock s WHERE s.item_id = i.id AND s.is_sold = FALSE) AS stock_count
             FROM items i
+            LEFT JOIN categories c ON c.id = i.category_id
             WHERE i.is_active = TRUE AND i.price_bonus_stars > 0
             ORDER BY i.price_bonus_stars ASC, i.sort_order ASC, i.id DESC
             """
@@ -1710,9 +1712,13 @@ class Database:
         pool = self._require_pool()
         rows = await pool.fetch(
             """
-            SELECT i.*, ui.access_type, ui.created_at AS granted_at
+            SELECT i.*,
+                   c.title AS category_title,
+                   ui.access_type,
+                   ui.created_at AS granted_at
             FROM user_items ui
             JOIN items i ON i.id = ui.item_id
+            LEFT JOIN categories c ON c.id = i.category_id
             WHERE ui.user_id = $1
             ORDER BY ui.created_at DESC
             """,

@@ -357,6 +357,20 @@ def build_bonus_system_kb(ref_link: str, use_ce: bool = True) -> InlineKeyboardM
     )
 
 
+def format_item_context_label(item: dict[str, Any]) -> str:
+    """Добавляет понятный префикс типа/категории (например, «[Скилл] ...») в общих списках."""
+    title = str(item.get("title") or "").strip()
+    cat_title = str(item.get("category_title") or "").strip()
+    title_l = title.lower()
+    if cat_title.lower() == "скиллы":
+        if "скилл" not in title_l and "skill" not in title_l:
+            return f"[Скилл] {title}"
+    elif is_digital(item) and cat_title:
+        if cat_title.lower() not in title_l:
+            return f"[{cat_title}] {title}"
+    return title
+
+
 def build_exchange_kb(
     items: list[dict[str, Any]], user_bonus: int, use_ce: bool = True
 ) -> InlineKeyboardMarkup:
@@ -375,10 +389,11 @@ def build_exchange_kb(
     for item in items:
         cost = int(item.get("price_bonus_stars") or 0)
         b_word = plural_ru(cost, ("бонус", "бонуса", "бонусов"))
+        label = format_item_context_label(item)
         rows.append(
             [
                 _btn(
-                    text=f"{item['title']} • {cost} {b_word}"[:64],
+                    text=f"{label} • {cost} {b_word}"[:64],
                     emoji_key="star",
                     fallback_prefix="⭐️",
                     use_ce=use_ce,
@@ -606,17 +621,35 @@ def build_my_items_kb(
         if is_stock_based(item):
             continue
         is_dig = is_digital(item)
-        rows.append(
-            [
-                _btn(
-                    text=item["title"][:64],
-                    emoji_key="diamond" if is_dig else "grad_cap",
-                    fallback_prefix="📦" if is_dig else "🎓",
-                    use_ce=use_ce,
+        label = format_item_context_label(item)[:64]
+        if is_dig:
+            ic_id, ic_fb = item_icon_for_button(item, use_ce=use_ce)
+            if ic_id:
+                btn = InlineKeyboardButton(
+                    text=label,
+                    icon_custom_emoji_id=ic_id,
                     callback_data=f"item:open:{item['id']}",
+                    style=ButtonStyle.PRIMARY,
                 )
-            ]
-        )
+            else:
+                btn = InlineKeyboardButton(
+                    text=f"{ic_fb} {label}"[:64],
+                    callback_data=f"item:open:{item['id']}",
+                    style=ButtonStyle.PRIMARY,
+                )
+            rows.append([btn])
+        else:
+            rows.append(
+                [
+                    _btn(
+                        text=label,
+                        emoji_key="grad_cap",
+                        fallback_prefix="🎓",
+                        use_ce=use_ce,
+                        callback_data=f"item:open:{item['id']}",
+                    )
+                ]
+            )
     rows.append(
         [
             _btn(

@@ -45,6 +45,7 @@ from app.keyboards import (
     build_my_items_kb,
     build_profile_kb,
     build_sub_gate_kb,
+    format_item_context_label,
     format_price_badge,
     make_btn,
 )
@@ -935,7 +936,7 @@ def setup_user_router(config: Config, db: Database) -> Router:
                 c = int(it.get("price_bonus_stars") or 0)
                 costs.append(c)
                 reward_lines.append(
-                    f"▪ <b>{c}</b> {star_ic} — <i>{html.escape(it['title'])}</i>"
+                    f"▪ <b>{c}</b> {star_ic} — <i>{html.escape(format_item_context_label(it))}</i>"
                 )
             quote_block = "<blockquote>" + "\n".join(reward_lines) + "</blockquote>"
             higher_costs = [c for c in costs if c > bonus_stars]

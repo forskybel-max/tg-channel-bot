@@ -757,13 +757,32 @@ class VisualStyleAndEmojiTests(unittest.TestCase):
         self.assertEqual(item_icon_key({"is_paid": True, "title": "CapCut Pro"})[0], "clapper")
         self.assertEqual(item_icon_key({"is_paid": True, "title": "Fortnite Crew"})[0], "gamepad")
         self.assertEqual(item_icon_key({"is_paid": True, "title": "Прокси EU"})[0], "globe")
-        self.assertEqual(item_icon_key({"is_paid": True, "title": "Viral Reels Motion Pro"})[0], "phone")
-        self.assertEqual(item_icon_key({"is_paid": True, "title": "Blender 3D Shorts Pro"})[0], "film")
-        self.assertEqual(item_icon_key({"is_paid": True, "title": "Vox Documentary Pro"})[0], "newspaper")
-        self.assertEqual(item_icon_key({"is_paid": True, "title": "Soft Montage Pro"})[0], "wand")
-        self.assertEqual(item_icon_key({"is_paid": True, "title": "Parallax Story Studio"})[0], "frame")
-        self.assertEqual(item_icon_key({"is_paid": True, "title": "Cartoon 3D Pro"})[0], "masks")
-        self.assertEqual(item_icon_key({"is_paid": True, "title": "Voxel Toon Shorts Pro"})[0], "brick")
+        self.assertEqual(item_icon_key({"is_paid": True, "title": "Viral Reels Motion Pro"})[0], "skill_file")
+        self.assertEqual(item_icon_key({"is_paid": True, "title": "Blender 3D Shorts Pro"})[0], "skill_file")
+        self.assertEqual(item_icon_key({"is_paid": True, "title": "Vox Documentary Pro"})[0], "skill_file")
+        self.assertEqual(item_icon_key({"is_paid": True, "title": "Soft Montage Pro"})[0], "skill_file")
+        self.assertEqual(item_icon_key({"is_paid": True, "title": "Parallax Story Studio"})[0], "skill_file")
+        self.assertEqual(item_icon_key({"is_paid": True, "title": "Cartoon 3D Pro"})[0], "skill_file")
+        self.assertEqual(item_icon_key({"is_paid": True, "title": "Voxel Toon Shorts Pro"})[0], "skill_file")
+
+    def test_skill_context_label_in_my_items_and_exchange(self) -> None:
+        skill_item = {
+            "id": 29,
+            "title": "Cartoon 3D Pro",
+            "category_title": "Скиллы",
+            "stock_mode": "digital",
+            "is_paid": True,
+            "price_bonus_stars": 2,
+            "icon_emoji_id": "5281032409238776435",
+        }
+        my_kb = build_my_items_kb([skill_item], [], use_ce=True)
+        btn = my_kb.inline_keyboard[0][0]
+        self.assertEqual(btn.text, "[Скилл] Cartoon 3D Pro")
+        self.assertEqual(btn.icon_custom_emoji_id, "5281032409238776435")
+
+        ex_kb = build_exchange_kb([skill_item], user_bonus=5, use_ce=True)
+        ex_btn = ex_kb.inline_keyboard[1][0]
+        self.assertIn("[Скилл] Cartoon 3D Pro", ex_btn.text)
 
     def test_user_keyboards_clean_return_arrow_and_primary_style(self) -> None:
         sample_item = {
