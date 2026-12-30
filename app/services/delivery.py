@@ -534,7 +534,7 @@ async def deliver_item_content(
         top_title = f"{ce('check_box', use_ce)} <b>Ваш заказ готов!</b>"
     elif payment_kind == "bonus":
         top_title = f"{ce('check_box', use_ce)} <b>Обмен успешно выполнен!</b>"
-    elif payment_kind in ("stars", "cryptobot", "balance", "manual", "trc20", "bep20", "binance_uid"):
+    elif payment_kind in ("stars", "cryptobot", "platega", "balance", "manual", "trc20", "bep20", "binance_uid"):
         top_title = f"{ce('check_box', use_ce)} <b>Заказ успешно оплачен!</b>"
     else:
         top_title = f"{ce('gift', use_ce)} <b>Ваш материал готов!</b>"

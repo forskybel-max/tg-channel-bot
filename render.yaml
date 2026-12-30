@@ -15,3 +15,7 @@ services:
         sync: false
       - key: CHANNEL_URL
         sync: false
+      - key: PLATEGA_MERCHANT_ID
+        sync: false
+      - key: PLATEGA_API_SECRET
+        sync: false

@@ -3,6 +3,7 @@ import html
 import io
 import json
 import logging
+import os
 import secrets
 import time
 from collections.abc import Awaitable, Callable
@@ -81,6 +82,7 @@ from app.services.payment_gateways import (
     BinanceClient,
     BinanceGeoBlockError,
     CryptoBotClient,
+    PlategaClient,
     calculate_order_pricing,
     format_rub,
     format_usd_with_rub,
@@ -89,6 +91,11 @@ from app.services.payment_gateways import (
     get_rub_per_usd,
     parse_bulk_discounts,
     rub_for_usd_cents,
+)
+from app.services.platega_service import (
+    format_platega_balances,
+    get_platega_credentials,
+    get_platega_min_rub,
 )
 
 logger = logging.getLogger(__name__)
@@ -672,6 +679,10 @@ def setup_admin_router(config: Config, db: Database) -> Router:
 
     async def show_pay_settings_screen(event: Message | CallbackQuery) -> None:
         s = await db.get_all_settings()
+        pl_mid, pl_sec, _ = get_platega_credentials(s, config)
+        pl_mid_s = f"✅ задан (<code>{html.escape(pl_mid[:8])}…</code>)" if pl_mid else "❌ нет"
+        pl_sec_s = "✅ задан" if pl_sec else "❌ нет"
+        pl_state = "🟢 включена" if (s.get("enable_platega") == "1" and pl_mid and pl_sec) else "🔴 выключена"
         b_key = "✅ задан" if s.get("binance_api_key") else "❌ нет"
         b_sec = "✅ задан" if s.get("binance_api_secret") else "❌ нет"
         b_prx = "✅ задан" if s.get("binance_proxy") else "нет (напрямую)"
@@ -700,21 +711,59 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         else:
             rate_line = f"₽ <b>Курс USD→RUB:</b> <b>{eff_rub} ₽ / $1</b> (ручной)"
 
+        external_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+        cb_url = (
+            f"{external_url}/webhook/platega"
+            if external_url
+            else "https://tg-channel-bot-wnj4.onrender.com/webhook/platega"
+        )
+
         text = (
             "💳 <b>Автоматические платёжные системы</b>\n\n"
             f"{rate_line}\n"
             f"🛡 <b>Лимит одной транзакции:</b> {format_rub(get_max_tx_rub(s))}\n\n"
+            f"🏦 <b>Platega (СБП / Карта / Крипта):</b> {pl_state}\n"
+            f"• Merchant ID: {pl_mid_s} | API Key: {pl_sec_s}\n"
+            f"• Мин. сумма: <b>{format_rub(get_platega_min_rub(s))}</b>\n"
+            f"• Callback URL: <code>{html.escape(cb_url)}</code>\n\n"
             f"🟡 <b>Binance Auto-Pay (без проверки чеков!):</b>\n"
             f"• API Key: {b_key} | Secret: {b_sec}\n"
             f"• Прокси: {b_prx}\n"
             f"• Binance UID: {uid_s}\n"
             f"• USDT BEP-20: {bep_s}\n"
             f"• USDT TRC-20: {trc_s}\n\n"
-            f"💎 <b>CryptoBot API:</b> {cb_status}\n\n"
-            f"<i>💡 Создайте в Binance → Управление API ключ с <b>ЕДИНСТВЕННОЙ</b> галочкой "
-            f"<b>Enable Reading (Только чтение)</b>, вставьте Key + Secret, укажите свой UID/адреса и нажмите «🧪 Проверить подключение Binance»!</i>"
+            f"💎 <b>CryptoBot API:</b> {cb_status}"
         )
-        await render_screen(event, text, build_admin_pay_settings_kb(s))
+        await render_screen(event, text, build_admin_pay_settings_kb(s, config=config))
+
+    @router.callback_query(F.data == "adm:platega_test")
+    async def cb_platega_test(call: CallbackQuery) -> None:
+        s = await db.get_all_settings()
+        mid, sec, base_url = get_platega_credentials(s, config)
+        if not mid or not sec:
+            await call.answer(
+                "Сначала укажите Platega Merchant ID и Platega API Key!",
+                show_alert=True,
+            )
+            return
+
+        await call.answer("Проверяю подключение к Platega API...")
+        client = PlategaClient(merchant_id=mid, api_secret=sec, base_url=base_url)
+        try:
+            balances = await client.get_balances()
+            bal_str = format_platega_balances(balances)
+            if call.message:
+                await call.message.answer(
+                    f"✅ <b>Platega API подключен и работает!</b>\n"
+                    f"• Балансы кассы: <b>{html.escape(bal_str)}</b>",
+                    parse_mode="HTML",
+                )
+        except Exception as exc:
+            if call.message:
+                await call.message.answer(
+                    f"❌ <b>Ошибка подключения Platega:</b>\n<code>{html.escape(str(exc))}</code>",
+                    parse_mode="HTML",
+                )
 
     @router.callback_query(F.data == "adm:binance_test")
     async def cb_binance_test(call: CallbackQuery) -> None:
@@ -3737,6 +3786,9 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             "self_repeat_buy_bonus",
         }
         pay_keys = {
+            "platega_merchant_id",
+            "platega_api_secret",
+            "platega_min_rub",
             "binance_api_key",
             "binance_api_secret",
             "binance_proxy",
@@ -3744,7 +3796,6 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             "trc20_address",
             "bep20_address",
             "binance_uid",
-            "payment_requisites",
             "stars_per_usd",
             "rub_per_usd",
             "rub_rate_markup_pct",
@@ -3764,6 +3815,17 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         hints = {
             "channel_id": "📢 Отправьте <code>@username</code> канала, ID <code>-100...</code> или перешлите пост из канала:",
             "channel_url": "🔗 Отправьте ссылку на канал (<code>https://t.me/...</code>):",
+            "platega_merchant_id": (
+                "🆔 <b>Platega Merchant ID (X-MerchantId)</b>\n\n"
+                "Отправьте UUID мерчанта из ЛК Platega → Настройки проекта (или <code>-</code>, чтобы очистить).\n"
+                "<i>Убедитесь, что нет лишних пробелов. Сообщение удалится из чата после сохранения.</i>"
+            ),
+            "platega_api_secret": (
+                "🔑 <b>Platega API Key (X-Secret)</b>\n\n"
+                "Отправьте секретный API-ключ из ЛК Platega → Настройки проекта (или <code>-</code>, чтобы очистить).\n"
+                "<i>Сообщение автоматически удалится из чата после сохранения.</i>"
+            ),
+            "platega_min_rub": "₽ Минимальная сумма оплаты через Platega в рублях (например: <code>10</code>):",
             "binance_api_key": (
                 "🔑 <b>Binance API Key (только Read-Only!)</b>\n\n"
                 "Отправьте ваш API Key из Binance → Управление API (или <code>-</code>, чтобы очистить).\n"
@@ -3783,7 +3845,6 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             "trc20_address": "🔺 Отправьте ваш кошелёк <b>USDT TRC-20</b> (или <code>-</code>):",
             "bep20_address": "🟡 Отправьте ваш кошелёк <b>USDT BEP-20</b> (или <code>-</code>):",
             "binance_uid": "🟡 Отправьте ваш <b>Binance UID</b> (или <code>-</code>):",
-            "payment_requisites": "🏦 Отправьте реквизиты <b>СБП / карты</b> (или <code>-</code>):",
             "stars_per_usd": "⭐️ Сколько Telegram Stars брать за $1 (например: <code>77</code>):",
             "rub_per_usd": (
                 "₽ <b>Ручной курс рубля к $1</b>\n\n"
@@ -3827,7 +3888,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             "self_repeat_buy_bonus",
             "stars_per_usd",
             "rub_per_usd",
-            "rub_rate_markup_pct",
+            "platega_min_rub",
             "max_tx_rub",
         }
         if key in int_keys:
@@ -3837,6 +3898,9 @@ def setup_admin_router(config: Config, db: Database) -> Router:
                 return
             if key == "max_tx_rub" and int(raw_num) < 100:
                 await message.answer("Лимит транзакции должен быть не менее 100 ₽.")
+                return
+            if key == "platega_min_rub" and int(raw_num) < 1:
+                await message.answer("Минимальная сумма должна быть не менее 1 ₽.")
                 return
             if key == "rub_per_usd" and int(raw_num) < 1:
                 await message.answer("Курс должен быть не менее 1 ₽.")
@@ -3857,7 +3921,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             val = str(message.forward_from_chat.id)
             if message.forward_from_chat.username and not await db.get_setting("channel_url"):
                 await db.set_setting("channel_url", f"https://t.me/{message.forward_from_chat.username}")
-        elif key in ("welcome_text", "info_text", "payment_instructions"):
+        elif key in ("welcome_text", "info_text"):
             raw = _extract_html(message)
             val = "" if raw == "-" else raw
         else:
@@ -3865,7 +3929,13 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             val = "" if raw == "-" else raw
 
         # Удаляем сообщение с секретными ключами из истории чата Telegram
-        if key in ("binance_api_key", "binance_api_secret", "cryptobot_token"):
+        if key in (
+            "platega_merchant_id",
+            "platega_api_secret",
+            "binance_api_key",
+            "binance_api_secret",
+            "cryptobot_token",
+        ):
             try:
                 await message.delete()
             except Exception:
@@ -3888,6 +3958,22 @@ def setup_admin_router(config: Config, db: Database) -> Router:
 
         await state.clear()
         await db.set_setting(key, val)
+        if key in ("platega_merchant_id", "platega_api_secret") and val:
+            cur_s = await db.get_all_settings()
+            mid, sec, base_url = get_platega_credentials(cur_s, config)
+            if mid and sec:
+                try:
+                    bals = await PlategaClient(mid, sec, base_url=base_url).get_balances()
+                    await db.set_setting("enable_platega", "1")
+                    await message.answer(
+                        f"✅ <b>Platega подключена!</b> Балансы: <b>{html.escape(format_platega_balances(bals))}</b>",
+                        parse_mode="HTML",
+                    )
+                except Exception as exc:
+                    await message.answer(
+                        f"⚠️ Ключ сохранён, но тест Platega вернул ошибку: <code>{html.escape(str(exc))}</code>",
+                        parse_mode="HTML",
+                    )
         if key == "rub_per_usd":
             await db.set_setting("auto_rub_rate", "0")
         elif key == "rub_rate_markup_pct":
@@ -4324,6 +4410,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             "cancelled": "🚫",
         }
         method_labels = {
+            "platega": "Platega",
             "stars": "Stars",
             "cryptobot": "CryptoBot",
             "binance_uid": "Binance UID",
@@ -4331,7 +4418,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             "trc20": "TRC20",
             "balance": "Баланс",
             "bonus": "Бонусы",
-            "manual": "СБП/Карта",
+            "manual": "СБП/Карта (архив)",
         }
 
         lines = [

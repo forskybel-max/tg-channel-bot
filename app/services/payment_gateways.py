@@ -4,13 +4,14 @@ import json
 import logging
 import math
 import time
+from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import urlencode
 
 import aiohttp
 
-from app.config import DEFAULT_MAX_TX_RUB
+from app.config import DEFAULT_MAX_TX_RUB, DEFAULT_PLATEGA_API_URL
 from app.emojis import fmt_usd
 from app.services.exchange_rate import (
     compute_favorable_rub_rate,
@@ -403,3 +404,165 @@ class CryptoBotClient:
         if not items:
             return "unknown"
         return str(items[0].get("status", "unknown"))
+
+
+def verify_platega_webhook_headers(
+    headers: Mapping[str, str],
+    expected_merchant_id: str,
+    expected_api_secret: str,
+) -> bool:
+    """Сверяет заголовки X-MerchantId и X-Secret вебхука Platega (без учёта регистра имён)."""
+    exp_mid = (expected_merchant_id or "").strip()
+    exp_sec = (expected_api_secret or "").strip()
+    if not exp_mid or not exp_sec:
+        return False
+
+    lower_map = {str(k).lower(): str(v).strip() for k, v in headers.items()}
+    got_mid = lower_map.get("x-merchantid", "")
+    got_sec = lower_map.get("x-secret", "")
+    if not got_mid or not got_sec:
+        return False
+
+    return hmac.compare_digest(got_mid, exp_mid) and hmac.compare_digest(
+        got_sec, exp_sec
+    )
+
+
+class PlategaClient:
+    """Асинхронный клиент Platega API (универсальная пейформа v2, статус транзакции, балансы)."""
+
+    def __init__(
+        self,
+        merchant_id: str,
+        api_secret: str,
+        base_url: str = DEFAULT_PLATEGA_API_URL,
+    ):
+        self.merchant_id = merchant_id.strip()
+        self.api_secret = api_secret.strip()
+        self.base_url = (base_url or DEFAULT_PLATEGA_API_URL).strip().rstrip("/")
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "X-MerchantId": self.merchant_id,
+            "X-Secret": self.api_secret,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+    ) -> Any:
+        url = f"{self.base_url}{path}"
+        timeout = aiohttp.ClientTimeout(total=20)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            kwargs: dict[str, Any] = {"headers": self._headers()}
+            if payload is not None:
+                kwargs["json"] = payload
+            async with session.request(method.upper(), url, **kwargs) as resp:
+                text = await resp.text()
+                data: Any = None
+                if text:
+                    try:
+                        data = json.loads(text)
+                    except Exception:
+                        data = None
+                if resp.status == 401:
+                    raise RuntimeError(
+                        "Platega HTTP 401: Неверная пара X-MerchantId / X-Secret"
+                    )
+                if resp.status >= 400:
+                    detail = ""
+                    if isinstance(data, dict):
+                        detail = str(
+                            data.get("message")
+                            or data.get("error")
+                            or data.get("title")
+                            or data.get("detail")
+                            or text[:300]
+                        )
+                    else:
+                        detail = text[:300]
+                    raise RuntimeError(f"Platega API HTTP {resp.status}: {detail}")
+                return data if data is not None else {}
+
+    async def get_balances(self) -> list[dict[str, Any]]:
+        """GET /balance/all — проверка авторизации и получение текущих балансов мерчанта."""
+        res = await self._request("GET", "/balance/all")
+        if isinstance(res, list):
+            return [r for r in res if isinstance(r, dict)]
+        if isinstance(res, dict) and isinstance(res.get("balances"), list):
+            return [r for r in res["balances"] if isinstance(r, dict)]
+        return []
+
+    def build_universal_payload(
+        self,
+        *,
+        amount_rub: int | float,
+        description: str,
+        payload: str,
+        user_id: int,
+        return_url: str = "",
+        failed_url: str = "",
+        currency: str = "RUB",
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "paymentDetails": {
+                "amount": amount_rub,
+                "currency": currency,
+            },
+            "description": (description or "Оплата заказа")[:255],
+            "payload": (payload or "")[:255],
+            "metadata": {
+                "user_email": f"{int(user_id)}@telegram.org",
+            },
+        }
+        if return_url:
+            body["return"] = return_url
+        if failed_url:
+            body["failedUrl"] = failed_url
+        return body
+
+    async def create_universal_transaction(
+        self,
+        *,
+        amount_rub: int | float,
+        description: str,
+        payload: str,
+        user_id: int,
+        return_url: str = "",
+        failed_url: str = "",
+        currency: str = "RUB",
+    ) -> dict[str, Any]:
+        """POST /v2/transaction/process — универсальная пейформа с выбором способа оплаты."""
+        body = self.build_universal_payload(
+            amount_rub=amount_rub,
+            description=description,
+            payload=payload,
+            user_id=user_id,
+            return_url=return_url,
+            failed_url=failed_url,
+            currency=currency,
+        )
+        res = await self._request("POST", "/v2/transaction/process", payload=body)
+        if not isinstance(res, dict):
+            raise RuntimeError(f"Platega unexpected response: {res!r}")
+        tx_id = str(res.get("transactionId") or res.get("id") or "").strip()
+        pay_url = str(res.get("url") or res.get("redirect") or "").strip()
+        if not tx_id or not pay_url:
+            raise RuntimeError(f"Platega не вернула transactionId/url: {res}")
+        return {
+            "transaction_id": tx_id,
+            "pay_url": pay_url,
+            "status": str(res.get("status") or "PENDING").upper(),
+            "expires_in": str(res.get("expiresIn") or ""),
+            "raw": res,
+        }
+
+    async def get_transaction(self, transaction_id: str) -> dict[str, Any]:
+        """GET /transaction/{transactionId} — актуальный статус и детали платежа."""
+        tid = transaction_id.strip()
+        res = await self._request("GET", f"/transaction/{tid}")
+        return res if isinstance(res, dict) else {}

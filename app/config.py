@@ -17,6 +17,7 @@ SUPPORT_USERNAME = "@neuroadminhelp"
 SUPPORT_URL = "https://t.me/neuroadminhelp"
 DEFAULT_MAX_TX_RUB = 10000
 DEFAULT_VERIFICATION_CODE = "Platega test"
+DEFAULT_PLATEGA_API_URL = "https://app.platega.io"
 
 DEFAULT_INFO_TEXT = (
     "ℹ️ <b>О проекте и навигация</b>\n\n"
@@ -33,6 +34,9 @@ class Config:
     database_url: str
     default_channel_id: str = ""
     default_channel_url: str = ""
+    platega_merchant_id: str = ""
+    platega_api_secret: str = ""
+    platega_api_url: str = DEFAULT_PLATEGA_API_URL
 
 
 def _parse_admin_ids(raw: str) -> list[int]:
@@ -79,4 +83,7 @@ def load_config() -> Config:
         database_url=database_url,
         default_channel_id=os.getenv("CHANNEL_ID", "@neuro_admin_official").strip() or "@neuro_admin_official",
         default_channel_url=os.getenv("CHANNEL_URL", "https://t.me/neuro_admin_official").strip() or "https://t.me/neuro_admin_official",
+        platega_merchant_id=os.getenv("PLATEGA_MERCHANT_ID", "").strip(),
+        platega_api_secret=os.getenv("PLATEGA_API_SECRET", "").strip(),
+        platega_api_url=os.getenv("PLATEGA_API_URL", DEFAULT_PLATEGA_API_URL).strip().rstrip("/") or DEFAULT_PLATEGA_API_URL,
     )

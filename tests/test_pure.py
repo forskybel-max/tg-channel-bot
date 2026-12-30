@@ -1,7 +1,7 @@
 import asyncio
 import json
 import unittest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiogram.enums import ButtonStyle
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
@@ -60,11 +60,19 @@ from app.services.exchange_rate import (
     format_markup_pct,
     parse_markup_pct,
 )
+from app.config import Config
 from app.services.payment_gateways import (
+    PlategaClient,
     calculate_order_pricing,
     format_usd_with_rub,
     get_rub_per_usd,
     rub_for_usd_cents,
+    verify_platega_webhook_headers,
+)
+from app.services.platega_service import (
+    extract_order_id_from_payload,
+    format_platega_balances,
+    handle_platega_webhook,
 )
 
 BASE_SETTINGS = {
@@ -805,6 +813,253 @@ class VisualStyleAndEmojiTests(unittest.TestCase):
         self.assertIn("бонусы", decoded)
         self.assertNotIn("звёзд", decoded)
         self.assertNotIn("звезд", decoded)
+
+
+class PlategaIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    def test_universal_payload_includes_telegram_email(self) -> None:
+        client = PlategaClient(
+            merchant_id=" 8b116fc9-3af3-4575-aa68-8318e37a9660 ",
+            api_secret=" secret_key_123 ",
+        )
+        body = client.build_universal_payload(
+            amount_rub=350,
+            description="Заказ #AB12: ChatGPT Plus",
+            payload="order:42:AB12",
+            user_id=5512345678,
+            return_url="https://t.me/neuro_admin_store_bot",
+            failed_url="https://t.me/neuro_admin_store_bot",
+        )
+        self.assertEqual(body["paymentDetails"], {"amount": 350, "currency": "RUB"})
+        self.assertEqual(body["metadata"], {"user_email": "5512345678@telegram.org"})
+        self.assertEqual(body["payload"], "order:42:AB12")
+        self.assertEqual(body["return"], "https://t.me/neuro_admin_store_bot")
+        self.assertEqual(body["failedUrl"], "https://t.me/neuro_admin_store_bot")
+
+    def test_webhook_header_verification(self) -> None:
+        self.assertTrue(
+            verify_platega_webhook_headers(
+                {"x-merchantid": "mid-1", "X-Secret": "sec-1"},
+                "mid-1",
+                "sec-1",
+            )
+        )
+        self.assertFalse(
+            verify_platega_webhook_headers(
+                {"x-merchantid": "mid-1", "x-secret": "wrong"},
+                "mid-1",
+                "sec-1",
+            )
+        )
+        self.assertFalse(
+            verify_platega_webhook_headers(
+                {"x-merchantid": "mid-1", "x-secret": "sec-1"},
+                "",
+                "sec-1",
+            )
+        )
+
+    def test_payload_parser_and_balance_formatter(self) -> None:
+        self.assertEqual(extract_order_id_from_payload("order:77:XY12"), 77)
+        self.assertEqual(extract_order_id_from_payload("topup:88:ZZ99"), 88)
+        self.assertIsNone(extract_order_id_from_payload("unknown"))
+        bal_text = format_platega_balances(
+            [
+                {"currency": "RUB", "available": 150.5},
+                {"currency": "USDT", "available": 12.25, "frozenBalance": 5.0},
+            ]
+        )
+        self.assertIn("150.50 RUB", bal_text)
+        self.assertIn("12.25 USDT", bal_text)
+        self.assertIn("в холде: 5.00", bal_text)
+
+    def test_checkout_and_admin_kb_show_platega_and_no_manual_sbp(self) -> None:
+        item = {
+            "id": 7,
+            "title": "Google AI Pro",
+            "is_paid": True,
+            "stock_mode": "keys",
+            "stock_count": 3,
+            "price_usd_cents": 300,
+            "price_rub": 0,
+            "price_stars": 0,
+            "price_bonus_stars": 0,
+            "bulk_discounts_json": "[]",
+        }
+        settings = {
+            **BASE_SETTINGS,
+            "enable_platega": "1",
+            "platega_merchant_id": "mid-1",
+            "platega_api_secret": "sec-1",
+            "enable_manual_pay": "1",
+            "payment_requisites": "+79990000000",
+        }
+        kb = build_checkout_kb(item, 1, settings, 0, 0)
+        cbs = [b.callback_data for r in kb.inline_keyboard for b in r if b.callback_data]
+        self.assertIn("pay:platega:7:1", cbs)
+        self.assertNotIn("pay:direct:manual:7:1", cbs)
+
+        adm_kb = build_admin_pay_settings_kb(settings)
+        adm_cbs = [b.callback_data for r in adm_kb.inline_keyboard for b in r if b.callback_data]
+        self.assertIn("adm:platega_test", adm_cbs)
+        self.assertIn("adm:pay_toggle:enable_platega", adm_cbs)
+        self.assertIn("adm:set_edit:platega_merchant_id", adm_cbs)
+        self.assertIn("adm:set_edit:platega_api_secret", adm_cbs)
+        self.assertNotIn("adm:pay_toggle:enable_manual_pay", adm_cbs)
+        self.assertNotIn("adm:set_edit:payment_requisites", adm_cbs)
+
+    def _make_req(self, body: bytes, headers: dict[str, str] | None = None) -> MagicMock:
+        req = MagicMock()
+        req.read = AsyncMock(return_value=body)
+        req.headers = headers or {}
+        return req
+
+    async def test_webhook_probe_returns_200(self) -> None:
+        bot = MagicMock()
+        db = MagicMock()
+        cfg = Config(bot_token="t", admin_ids=[1], database_url="postgres://x")
+        for probe in (b"", b"{}"):
+            resp = await handle_platega_webhook(self._make_req(probe), bot, db, cfg)
+            self.assertEqual(resp.status, 200)
+
+    async def test_webhook_rejects_bad_headers(self) -> None:
+        bot = MagicMock()
+        db = MagicMock()
+        db.get_all_settings = AsyncMock(
+            return_value={"platega_merchant_id": "mid-1", "platega_api_secret": "sec-1"}
+        )
+        cfg = Config(bot_token="t", admin_ids=[1], database_url="postgres://x")
+        body = json.dumps({"id": "tx-1", "status": "CONFIRMED"}).encode()
+        resp = await handle_platega_webhook(
+            self._make_req(body, {"X-MerchantId": "mid-1", "X-Secret": "bad"}),
+            bot,
+            db,
+            cfg,
+        )
+        self.assertEqual(resp.status, 401)
+
+    async def test_webhook_confirmed_verifies_and_is_idempotent(self) -> None:
+        bot = MagicMock()
+        bot.send_message = AsyncMock()
+        bot.delete_message = AsyncMock()
+        db = MagicMock()
+        db.get_all_settings = AsyncMock(
+            return_value={
+                **BASE_SETTINGS,
+                "platega_merchant_id": "mid-1",
+                "platega_api_secret": "sec-1",
+            }
+        )
+        pending_order = {
+            "id": 42,
+            "order_code": "AB12",
+            "order_type": "item",
+            "user_id": 555,
+            "item_id": 7,
+            "item_title": "Test Item",
+            "quantity": 1,
+            "payment_method": "platega",
+            "amount": 285,
+            "currency": "RUB",
+            "status": "pending",
+            "invoice_chat_id": 555,
+            "invoice_message_id": 99,
+        }
+        db.get_order_by_external_invoice_id = AsyncMock(return_value=pending_order)
+        completed_order = {**pending_order, "status": "paid", "delivery_status": "delivered"}
+        # 1st call completes, 2nd call returns None (duplicate)
+        db.complete_order_with_tx = AsyncMock(
+            side_effect=[(completed_order, ["KEY-1"]), (None, [])]
+        )
+        db.get_item = AsyncMock(
+            return_value={
+                "id": 7,
+                "title": "Test Item",
+                "is_paid": True,
+                "stock_mode": "keys",
+                "content_text": "",
+                "attachments_json": "[]",
+            }
+        )
+        db.get_user = AsyncMock(return_value={"username": "buyer", "full_name": "Buyer"})
+        db.process_purchase_bonuses = AsyncMock(return_value=None)
+        cfg = Config(bot_token="t", admin_ids=[999], database_url="postgres://x")
+
+        body = json.dumps(
+            {
+                "id": "tx-uuid-1",
+                "status": "CONFIRMED",
+                "amount": 285,
+                "currency": "RUB",
+                "paymentMethod": 2,
+                "payload": "order:42:AB12",
+            }
+        ).encode()
+        headers = {"X-MerchantId": "mid-1", "X-Secret": "sec-1"}
+
+        with patch.object(
+            PlategaClient,
+            "get_transaction",
+            new=AsyncMock(
+                return_value={
+                    "id": "tx-uuid-1",
+                    "status": "CONFIRMED",
+                    "paymentDetails": {"amount": 285, "currency": "RUB"},
+                    "paymentMethod": "SBPQR",
+                }
+            ),
+        ):
+            r1 = await handle_platega_webhook(self._make_req(body, headers), bot, db, cfg)
+            self.assertEqual(r1.status, 200)
+            self.assertEqual(db.complete_order_with_tx.await_count, 1)
+            bot.delete_message.assert_awaited_once_with(chat_id=555, message_id=99)
+
+            # Duplicate webhook call — complete_order_with_tx returns None, no double send!
+            sent_before = bot.send_message.await_count
+            r2 = await handle_platega_webhook(self._make_req(body, headers), bot, db, cfg)
+            self.assertEqual(r2.status, 200)
+            self.assertEqual(bot.send_message.await_count, sent_before)
+
+    async def test_webhook_canceled_and_disputed(self) -> None:
+        bot = MagicMock()
+        bot.send_message = AsyncMock()
+        db = MagicMock()
+        db.get_all_settings = AsyncMock(
+            return_value={"platega_merchant_id": "mid-1", "platega_api_secret": "sec-1"}
+        )
+        db.get_order_by_external_invoice_id = AsyncMock(
+            return_value={
+                "id": 50,
+                "order_code": "CD34",
+                "user_id": 777,
+                "username": "u777",
+                "status": "pending",
+            }
+        )
+        db.mark_order_status_if_pending = AsyncMock(return_value=True)
+        cfg = Config(bot_token="t", admin_ids=[999], database_url="postgres://x")
+        headers = {"X-MerchantId": "mid-1", "X-Secret": "sec-1"}
+
+        r_cancel = await handle_platega_webhook(
+            self._make_req(json.dumps({"id": "tx-2", "status": "CANCELED"}).encode(), headers),
+            bot,
+            db,
+            cfg,
+        )
+        self.assertEqual(r_cancel.status, 200)
+        db.mark_order_status_if_pending.assert_awaited_once_with(50, "cancelled")
+
+        r_disp = await handle_platega_webhook(
+            self._make_req(
+                json.dumps({"id": "tx-2", "status": "DISPUTED", "amount": 500, "currency": "RUB"}).encode(),
+                headers,
+            ),
+            bot,
+            db,
+            cfg,
+        )
+        self.assertEqual(r_disp.status, 200)
+        bot.send_message.assert_awaited_once()
+        self.assertIn("DISPUTED", bot.send_message.await_args.args[1])
 
 
 if __name__ == "__main__":

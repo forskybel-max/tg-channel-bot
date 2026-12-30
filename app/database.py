@@ -327,12 +327,10 @@ class Database:
                 "binance_api_secret": "",
                 "binance_proxy": "",
                 "binance_invoice_ttl_min": "30",
-                "enable_manual_pay": "0",
-                "payment_requisites": "",
-                "payment_instructions": (
-                    "Переведите точную сумму по реквизитам выше, затем нажмите "
-                    "<b>«✅ Я оплатил»</b> и отправьте скриншот чека."
-                ),
+                "enable_platega": "0",
+                "platega_merchant_id": "",
+                "platega_api_secret": "",
+                "platega_min_rub": "10",
                 "stars_per_usd": "77",
                 "rub_per_usd": "95",
                 "auto_rub_rate": "1",
@@ -361,7 +359,7 @@ class Database:
                 ("chatgpt", ["", "🤖"], "5796185041717433060"),
                 ("claude", ["", "🧡"], "5472164874886846699"),
                 ("perplexity", ["", "🔎"], "5309965701241379366"),
-                ("capcut", ["", "🎬"], "5375464961822695044"),
+                ("capcut", ["", "🎬", "5375464961822695044"], "5299027188337653178"),
                 ("spotify", ["", "🎵"], "5796304385973686816"),
                 ("fortnite", ["", "🎮"], "5467583879948803288"),
                 ("прокси", ["", "🌐"], "5224450179368767019"),
@@ -1162,7 +1160,7 @@ class Database:
             ("ChatGPT", "5796185041717433060"),
             ("Claude", "5472164874886846699"),
             ("Perplexity", "5309965701241379366"),
-            ("CapCut", "5375464961822695044"),
+            ("CapCut", "5299027188337653178"),
             ("Spotify", "5796304385973686816"),
             ("Fortnite", "5467583879948803288"),
             ("Прокси", "5224450179368767019"),
@@ -1829,6 +1827,79 @@ class Database:
             chat_id,
             message_id,
         )
+
+    async def set_order_external_invoice(
+        self, order_id: int, external_invoice_id: str
+    ) -> None:
+        pool = self._require_pool()
+        await pool.execute(
+            "UPDATE orders SET external_invoice_id = $2, updated_at = NOW() WHERE id = $1",
+            order_id,
+            external_invoice_id.strip(),
+        )
+
+    async def get_order_by_external_invoice_id(
+        self, external_invoice_id: str
+    ) -> dict[str, Any] | None:
+        ext_id = external_invoice_id.strip()
+        if not ext_id:
+            return None
+        pool = self._require_pool()
+        row = await pool.fetchrow(
+            """
+            SELECT o.*, COALESCE(i.title, 'Пополнение баланса') AS item_title,
+                   COALESCE(u.username, '') AS username,
+                   COALESCE(u.full_name, '') AS full_name
+            FROM orders o
+            LEFT JOIN items i ON i.id = o.item_id
+            LEFT JOIN users u ON u.user_id = o.user_id
+            WHERE o.external_invoice_id IN ($1, $2)
+            ORDER BY o.id DESC
+            LIMIT 1
+            """,
+            ext_id,
+            f"platega:{ext_id}",
+        )
+        return dict(row) if row else None
+
+    async def get_active_platega_orders(self) -> list[dict[str, Any]]:
+        """Помечает просроченные счета как expired и возвращает активные pending-заказы Platega."""
+        pool = self._require_pool()
+        await pool.execute(
+            """
+            UPDATE orders
+            SET status = 'expired', updated_at = NOW()
+            WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at <= NOW()
+            """
+        )
+        rows = await pool.fetch(
+            """
+            SELECT o.*, COALESCE(i.title, 'Пополнение баланса') AS item_title
+            FROM orders o
+            LEFT JOIN items i ON i.id = o.item_id
+            WHERE o.status = 'pending'
+              AND o.payment_method = 'platega'
+              AND o.external_invoice_id != ''
+            ORDER BY o.created_at ASC
+            """
+        )
+        return [dict(r) for r in rows]
+
+    async def mark_order_status_if_pending(
+        self, order_id: int, new_status: str
+    ) -> bool:
+        pool = self._require_pool()
+        val = await pool.fetchval(
+            """
+            UPDATE orders
+            SET status = $2, updated_at = NOW()
+            WHERE id = $1 AND status = 'pending'
+            RETURNING id
+            """,
+            order_id,
+            new_status,
+        )
+        return val is not None
 
     async def get_active_binance_orders(self) -> list[dict[str, Any]]:
         """Помечает просроченные счета как expired и возвращает активные Binance-заказы."""

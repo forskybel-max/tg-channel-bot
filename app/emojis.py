@@ -63,7 +63,7 @@ CUSTOM_EMOJI_MAP: dict[str, tuple[str, str]] = {
     "globe": ("5224450179368767019", "🌐"),             # глобус / Прокси (FinanceEmoji)
     "puzzle": ("5213306719215577669", "🧩"),            # золотой пазл / Разное (TonEmoji)
     "gamepad": ("5467583879948803288", "🎮"),           # геймпад / Fortnite (RestrictedEmoji)
-    "clapper": ("5375464961822695044", "🎬"),           # кинохлопушка / CapCut (RestrictedEmoji)
+    "clapper": ("5299027188337653178", "🎬"),           # CapCut бренд-иконка (neuro_brands_by_neuro_admin_store_bot)
     # Брендовые и платёжные иконки (ADROITPACKE / FinanceEmoji)
     "google": ("5794295402136081349", "💎"),            # Google G (ADROITPACKE — 1-в-1 со скр. 2 и 7)
     "chatgpt": ("5796185041717433060", "🤖"),           # OpenAI / ChatGPT (ADROITPACKE)

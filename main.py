@@ -16,6 +16,7 @@ from app.handlers.payments import setup_payments_router
 from app.handlers.user import setup_user_router
 from app.services.binance_watcher import binance_watcher_task
 from app.services.exchange_rate import refresh_rub_rate_in_db, rub_rate_watcher_task
+from app.services.platega_service import handle_platega_webhook, platega_watcher_task
 
 
 def setup_logging() -> None:
@@ -28,19 +29,32 @@ def setup_logging() -> None:
     logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
 
 
-async def start_healthcheck_server(port: int) -> web.AppRunner:
-    """HTTP Healthcheck для облачного деплоя (Render / Koyeb / Railway)."""
+async def start_healthcheck_server(
+    port: int,
+    *,
+    bot: Bot | None = None,
+    db: Database | None = None,
+    config=None,
+) -> web.AppRunner:
+    """HTTP-сервер для облачного деплоя (healthcheck + webhook Platega)."""
     async def handle_health(_request: web.Request) -> web.Response:
         return web.json_response({"status": "ok", "service": "tg_channel_bot"})
 
     app = web.Application()
     app.router.add_get("/", handle_health)
     app.router.add_get("/health", handle_health)
+    if bot is not None and db is not None and config is not None:
+        async def platega_cb(request: web.Request) -> web.Response:
+            return await handle_platega_webhook(request, bot, db, config)
+
+        app.router.add_post("/webhook/platega", platega_cb)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, host="0.0.0.0", port=port)
     await site.start()
-    logging.getLogger("main").info("Healthcheck HTTP-сервер запущен на порту %d", port)
+    logging.getLogger("main").info(
+        "HTTP-сервер (health + /webhook/platega) запущен на порту %d", port
+    )
     return runner
 
 
@@ -120,7 +134,9 @@ async def main() -> None:
     health_runner: web.AppRunner | None = None
     port_env = os.getenv("PORT", "").strip()
     if port_env.isdigit():
-        health_runner = await start_healthcheck_server(int(port_env))
+        health_runner = await start_healthcheck_server(
+            int(port_env), bot=bot, db=db, config=config
+        )
 
     await configure_bot_commands(bot, config.admin_ids)
     await refresh_bot_profile_counter(bot, db)
@@ -130,6 +146,7 @@ async def main() -> None:
         logger.warning("Первичное обновление курса USD->RUB не удалось: %s", exc)
     ping_task = asyncio.create_task(keep_alive_task(bot, db))
     binance_task = asyncio.create_task(binance_watcher_task(bot, db, config))
+    platega_task = asyncio.create_task(platega_watcher_task(bot, db, config))
     rub_rate_task = asyncio.create_task(rub_rate_watcher_task(db))
 
     me = await bot.get_me()
@@ -144,6 +161,7 @@ async def main() -> None:
         logger.info("Остановка бота...")
         ping_task.cancel()
         binance_task.cancel()
+        platega_task.cancel()
         rub_rate_task.cancel()
         if health_runner:
             await health_runner.cleanup()

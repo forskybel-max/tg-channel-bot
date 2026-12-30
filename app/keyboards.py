@@ -8,7 +8,7 @@ from aiogram.types import (
     InlineKeyboardMarkup,
 )
 
-from app.config import PRIVACY_POLICY_URL, SUPPORT_URL, TERMS_OF_SERVICE_URL
+from app.config import Config, PRIVACY_POLICY_URL, SUPPORT_URL, TERMS_OF_SERVICE_URL
 from app.emojis import (
     category_icon_for_button,
     ce_id,
@@ -33,6 +33,7 @@ from app.services.payment_gateways import (
     get_rub_per_usd,
     max_qty_within_rub_limit,
 )
+from app.services.platega_service import get_platega_min_rub, is_platega_enabled
 
 
 def _btn(
@@ -840,12 +841,30 @@ def build_checkout_kb(
     settings: dict[str, str],
     user_balance_cents: int,
     user_bonus_stars: int,
+    config: Config | None = None,
 ) -> InlineKeyboardMarkup:
     """Сетка выбора способа оплаты в экране «⚙️ Расчёт заказа» (Скрины 7 и 8)."""
     use_ce = settings.get("use_custom_emoji", "1") == "1"
     item_id = item["id"]
     pricing = calculate_order_pricing(item, quantity, settings)
     rows: list[list[InlineKeyboardButton]] = []
+
+    # 0. Platega (универсальная пейформа: СБП / Карта / Крипта)
+    if (
+        is_platega_enabled(settings, config)
+        and pricing["total_rub"] >= get_platega_min_rub(settings)
+    ):
+        rows.append(
+            [
+                _btn(
+                    text=f"СБП / Карта / Крипта ({format_rub(pricing['total_rub'])})",
+                    emoji_key="id_card",
+                    fallback_prefix="💳",
+                    use_ce=use_ce,
+                    callback_data=f"pay:platega:{item_id}:{quantity}",
+                )
+            ]
+        )
 
     # 1. Авто-оплаты Binance (TRC20 | UID | BEP20 — как на скринах 7 и 8, без проверки чеков!)
     crypto_direct_row: list[InlineKeyboardButton] = []
@@ -916,25 +935,7 @@ def build_checkout_kb(
     if auto_row:
         rows.append(auto_row)
 
-    # 3. СБП / Карта (ручные реквизиты)
-    if (
-        settings.get("enable_manual_pay") == "1"
-        and settings.get("payment_requisites", "").strip()
-        and pricing["total_rub"] > 0
-    ):
-        rows.append(
-            [
-                _btn(
-                    text=f"СБП / Карта ({pricing['total_rub']} ₽)",
-                    emoji_key="id_card",
-                    fallback_prefix="💳",
-                    use_ce=use_ce,
-                    callback_data=f"pay:direct:manual:{item_id}:{quantity}",
-                )
-            ]
-        )
-
-    # 4. Внутренний баланс
+    # 3. Внутренний баланс
     if settings.get("enable_balance", "1") == "1" and pricing["total_usd_cents"] > 0:
         bal_str = format_usd_with_rub(user_balance_cents, settings)
         rows.append(
@@ -1051,19 +1052,6 @@ def build_invoice_kb(
                     fallback_prefix="🔄",
                     use_ce=use_ce,
                     callback_data=f"pay:check:{order_id}",
-                )
-            ]
-        )
-    else:
-        rows.append(
-            [
-                _btn(
-                    text="Я оплатил (отправить чек)",
-                    emoji_key="check_box",
-                    fallback_prefix="✅",
-                    use_ce=use_ce,
-                    callback_data=f"pay:receipt:{order_id}",
-                    style=ButtonStyle.SUCCESS,
                 )
             ]
         )
@@ -1220,20 +1208,52 @@ def build_admin_main_kb(
     )
 
 
-def build_admin_pay_settings_kb(settings: dict[str, str]) -> InlineKeyboardMarkup:
+def build_admin_pay_settings_kb(
+    settings: dict[str, str],
+    config: Config | None = None,
+) -> InlineKeyboardMarkup:
+    pl_on = "🟢" if settings.get("enable_platega") == "1" else "🔴"
     st_on = "🟢" if settings.get("enable_stars", "1") == "1" else "🔴"
     cb_on = "🟢" if settings.get("enable_cryptobot") == "1" else "🔴"
     bal_on = "🟢" if settings.get("enable_balance", "1") == "1" else "🔴"
     trc_on = "🟢" if settings.get("enable_trc20") == "1" else "🔴"
     bep_on = "🟢" if settings.get("enable_bep20") == "1" else "🔴"
     uid_on = "🟢" if settings.get("enable_binance_uid") == "1" else "🔴"
-    man_on = "🟢" if settings.get("enable_manual_pay") == "1" else "🔴"
     auto_rub_on = "🟢" if settings.get("auto_rub_rate", "1") == "1" else "🔴"
     cur_rub_rate = get_rub_per_usd(settings)
     markup_str = format_markup_pct(parse_markup_pct(settings))
+    pl_min = get_platega_min_rub(settings)
 
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🧪 Проверить подключение Platega",
+                    callback_data="adm:platega_test",
+                    style=ButtonStyle.SUCCESS,
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"{pl_on} Platega (СБП / Карта / Крипта)",
+                    callback_data="adm:pay_toggle:enable_platega",
+                    style=ButtonStyle.PRIMARY,
+                ),
+                InlineKeyboardButton(
+                    text=f"₽ Мин.: {pl_min} ₽",
+                    callback_data="adm:set_edit:platega_min_rub",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🆔 Platega Merchant ID",
+                    callback_data="adm:set_edit:platega_merchant_id",
+                ),
+                InlineKeyboardButton(
+                    text="🔑 Platega API Key",
+                    callback_data="adm:set_edit:platega_api_secret",
+                ),
+            ],
             [
                 InlineKeyboardButton(
                     text="🧪 Проверить подключение Binance",
@@ -1307,16 +1327,6 @@ def build_admin_pay_settings_kb(settings: dict[str, str]) -> InlineKeyboardMarku
                 InlineKeyboardButton(
                     text="🔑 Токен CryptoBot",
                     callback_data="adm:set_edit:cryptobot_token",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    text=f"{man_on} СБП / Карта (ручной)",
-                    callback_data="adm:pay_toggle:enable_manual_pay",
-                ),
-                InlineKeyboardButton(
-                    text="🏦 Реквизиты СБП",
-                    callback_data="adm:set_edit:payment_requisites",
                 ),
             ],
             [

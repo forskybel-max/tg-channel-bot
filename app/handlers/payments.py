@@ -23,7 +23,6 @@ from app.keyboards import (
     build_cancel_kb,
     build_checkout_kb,
     build_invoice_kb,
-    build_order_review_kb,
     make_btn,
 )
 from app.product_types import allows_quantity, is_digital, is_stock_based
@@ -34,6 +33,7 @@ from app.services.binance_watcher import (
 from app.services.delivery import deliver_item_content, notify_admins_missing_codes
 from app.services.payment_gateways import (
     CryptoBotClient,
+    PlategaClient,
     calculate_order_pricing,
     format_milli_usdt,
     format_rub,
@@ -43,13 +43,18 @@ from app.services.payment_gateways import (
     max_qty_within_rub_limit,
     rub_for_usd_cents,
 )
+from app.services.platega_service import (
+    check_and_finalize_platega_order,
+    get_platega_credentials,
+    get_platega_min_rub,
+    is_platega_enabled,
+)
 
 logger = logging.getLogger(__name__)
 
 
 class PaymentStates(StatesGroup):
     waiting_custom_qty = State()
-    waiting_receipt = State()
     waiting_topup_amount = State()
 
 
@@ -194,6 +199,7 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             settings=settings,
             user_balance_cents=bal_cents,
             user_bonus_stars=bonus_stars,
+            config=config,
         )
         await render_screen(event, text, kb)
 
@@ -476,6 +482,179 @@ def setup_payments_router(config: Config, db: Database) -> Router:
                     pass
 
     # ==========================================
+    # 1.5. PLATEGA (АВТООПЛАТА СБП / КАРТА / КРИПТА)
+    # ==========================================
+
+    cached_bot_username: dict[str, str] = {"value": ""}
+
+    async def _get_bot_return_url(bot: Bot) -> str:
+        uname = cached_bot_username["value"]
+        if not uname:
+            try:
+                me = await bot.get_me()
+                uname = (me.username or "").strip()
+                cached_bot_username["value"] = uname
+            except Exception:
+                uname = ""
+        return f"https://t.me/{uname}" if uname else ""
+
+    async def _create_and_show_platega_invoice(
+        call: CallbackQuery,
+        bot: Bot,
+        *,
+        rub_amount: int,
+        usd_cents: int,
+        item: dict | None,
+        qty: int,
+        order_type: str,
+        settings: dict[str, str],
+    ) -> None:
+        use_ce = settings.get("use_custom_emoji", "1") == "1"
+        if not is_platega_enabled(settings, config):
+            await call.answer("Оплата через Platega временно недоступна", show_alert=True)
+            return
+
+        min_rub = get_platega_min_rub(settings)
+        max_tx_rub = get_max_tx_rub(settings)
+        if rub_amount < min_rub:
+            await call.answer(
+                f"Минимальная сумма оплаты через Platega — {format_rub(min_rub)}",
+                show_alert=True,
+            )
+            return
+        if rub_amount > max_tx_rub:
+            await call.answer(
+                f"Сумма превышает лимит одной транзакции ({format_rub(max_tx_rub)})!",
+                show_alert=True,
+            )
+            return
+
+        merchant_id, api_secret, base_url = get_platega_credentials(settings, config)
+        await call.answer("Создаю счёт в Platega...")
+
+        if order_type == "topup":
+            order_id, order_code = await db.create_order(
+                user_id=call.from_user.id,
+                item_id=None,
+                payment_method="platega",
+                amount=usd_cents,
+                currency="USD_CENTS",
+                status="pending",
+                quantity=1,
+                order_type="topup",
+                expected_amount_milli=int(rub_amount) * 1000,
+                ttl_minutes=30,
+            )
+            desc = f"Пополнение баланса #{order_code} ({fmt_usd(usd_cents)})"
+            payload_str = f"topup:{order_id}:{order_code}"
+        else:
+            item_id = int(item["id"]) if item else None
+            order_id, order_code = await db.create_order(
+                user_id=call.from_user.id,
+                item_id=item_id,
+                payment_method="platega",
+                amount=int(rub_amount),
+                currency="RUB",
+                status="pending",
+                quantity=qty,
+                order_type="item",
+                ttl_minutes=30,
+            )
+            item_title = (item.get("title") if item else "Товар") or "Товар"
+            desc = f"Заказ #{order_code}: {item_title} (×{qty})"
+            payload_str = f"order:{order_id}:{order_code}"
+
+        return_url = await _get_bot_return_url(bot)
+        client = PlategaClient(
+            merchant_id=merchant_id,
+            api_secret=api_secret,
+            base_url=base_url,
+        )
+        try:
+            tx = await client.create_universal_transaction(
+                amount_rub=int(rub_amount),
+                description=desc,
+                payload=payload_str,
+                user_id=call.from_user.id,
+                return_url=return_url,
+                failed_url=return_url,
+                currency="RUB",
+            )
+            await db.set_order_external_invoice(order_id, tx["transaction_id"])
+            pay_url = tx["pay_url"]
+        except Exception as exc:
+            logger.exception("Platega create_universal_transaction error: %s", exc)
+            await db.cancel_order(order_id, call.from_user.id)
+            if call.message:
+                await call.message.answer(
+                    "⚠️ Не удалось создать платёж в Platega. Попробуйте ещё раз или выберите другой способ оплаты."
+                )
+            return
+
+        if order_type == "topup":
+            text = (
+                f"{ce('pig', use_ce)} <b>Пополнение баланса</b> <code>#{order_code}</code>\n"
+                f"{'─' * 22}\n\n"
+                f"{ce('id_card', use_ce)} <b>Способ: Platega (СБП / Карта / Крипта)</b>\n"
+                f"— К оплате: <code>{format_rub(rub_amount)}</code> (зачислится <b>{fmt_usd(usd_cents)}</b>)\n\n"
+                f"<blockquote>{ce('warn', use_ce)} Нажмите «Перейти к оплате» и выберите удобный способ на странице оплаты. "
+                f"Зачисление автоматическое сразу после подтверждения!</blockquote>"
+            )
+        else:
+            item_title_esc = html.escape((item.get("title") if item else "") or "Товар")
+            text = (
+                f"{ce('pig', use_ce)} <b>Оплата заказа</b> <code>#{order_code}</code>\n"
+                f"{'─' * 22}\n\n"
+                f"{ce('id_card', use_ce)} <b>Способ: Platega (СБП / Карта / Крипта)</b>\n"
+                f"— К оплате: <code>{format_rub(rub_amount)}</code>\n"
+                f"— Товар: <b>{item_title_esc}</b> (×{qty})\n\n"
+                f"<blockquote>{ce('warn', use_ce)} Нажмите «Перейти к оплате» и выберите удобный способ (СБП, карта РФ или крипта). "
+                f"Выдача товара автоматическая сразу после оплаты!</blockquote>"
+            )
+
+        kb = build_invoice_kb(
+            order_id=order_id,
+            amount_copy="",
+            address_copy="",
+            pay_url=pay_url,
+            is_auto_check=True,
+            use_ce=use_ce,
+        )
+        sent_msg = await render_screen(call, text, kb)
+        if sent_msg:
+            await db.set_order_invoice_message(
+                order_id, sent_msg.chat.id, sent_msg.message_id
+            )
+
+    @router.callback_query(F.data.startswith("pay:platega:"))
+    async def cb_pay_platega(call: CallbackQuery, bot: Bot) -> None:
+        parts = (call.data or "").split(":")
+        if len(parts) < 4 or not (parts[2].isdigit() and parts[3].isdigit()):
+            await call.answer()
+            return
+
+        item_id, qty = int(parts[2]), int(parts[3])
+        item = await db.get_item(item_id)
+        if not item or not item.get("is_active"):
+            await call.answer("Товар недоступен", show_alert=True)
+            return
+        if not allows_quantity(item):
+            qty = 1
+
+        settings = await db.get_all_settings()
+        pricing = calculate_order_pricing(item, qty, settings)
+        await _create_and_show_platega_invoice(
+            call,
+            bot,
+            rub_amount=pricing["total_rub"],
+            usd_cents=pricing["total_usd_cents"],
+            item=item,
+            qty=qty,
+            order_type="item",
+            settings=settings,
+        )
+
+    # ==========================================
     # 2. CRYPTOBOT (АВТООПЛАТА USDT / TON / BTC)
     # ==========================================
 
@@ -584,6 +763,27 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             return
         if order["status"] != "pending":
             await call.answer("Этот счёт отменён или истёк (30 мин). Создайте новый!", show_alert=True)
+            return
+
+        # Автопроверка для Platega
+        if order.get("payment_method") == "platega":
+            done, st = await check_and_finalize_platega_order(bot, db, config, order_id)
+            if done:
+                await call.answer("✅ Оплата получена! Заказ выполнен.")
+                return
+            if st == "canceled":
+                await call.answer("❌ Платёж отменён или истёк. Создайте новый счёт.", show_alert=True)
+                return
+            if st == "no_keys":
+                await call.answer("⚠️ Ключи Platega ещё не настроены администратором.", show_alert=True)
+                return
+            if st == "api_error":
+                await call.answer("⚠️ Ошибка связи с Platega, попробуйте через пару секунд.", show_alert=True)
+                return
+            await call.answer(
+                "⏳ Оплата пока не подтверждена. Если вы уже оплатили — подождите 10–20 секунд, выдача придёт автоматически!",
+                show_alert=True,
+            )
             return
 
         # Автопроверка для Binance (UID / BEP-20 / TRC-20)
@@ -1059,170 +1259,7 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             )
             return
 
-        # Запасной СБП / Карта (только если включён вручную)
-        if method != "manual":
-            await call.answer("Способ оплаты не поддерживается", show_alert=True)
-            return
-
-        address = settings.get("payment_requisites", "").strip()
-        if not address:
-            await call.answer("Реквизиты ещё не указаны", show_alert=True)
-            return
-
-        amount_int = pricing["total_rub"]
-        await call.answer()
-        order_id, order_code = await db.create_order(
-            user_id=call.from_user.id,
-            item_id=item_id,
-            payment_method="manual",
-            amount=amount_int,
-            currency="RUB",
-            status="pending",
-            quantity=qty,
-        )
-
-        text = (
-            f"{ce('pig', use_ce)} <b>Оплата заказа</b> <code>#{order_code}</code>\n"
-            f"{'─' * 22}\n\n"
-            f"{ce('id_card', use_ce)} <b>Способ: СБП / Карта</b>\n"
-            f"— К оплате: <code>{amount_int} ₽</code>\n\n"
-            f"{ce('coin', use_ce)} <b>Реквизиты для перевода:</b>\n"
-            f"<code>{html.escape(address)}</code>\n\n"
-            f"<blockquote>{ce('warn', use_ce)} Переведите точную сумму и нажмите «Я оплатил (отправить чек)».</blockquote>"
-        )
-        kb = build_invoice_kb(
-            order_id=order_id,
-            amount_copy=str(amount_int),
-            address_copy=address,
-            address_label="Скопировать реквизиты",
-            is_auto_check=False,
-            use_ce=use_ce,
-        )
-        await render_screen(call, text, kb)
-
-    @router.callback_query(F.data.startswith("pay:receipt:"))
-    async def cb_pay_receipt(call: CallbackQuery, state: FSMContext) -> None:
-        raw_id = (call.data or "").split(":")[-1]
-        if not raw_id.isdigit():
-            await call.answer()
-            return
-        order_id = int(raw_id)
-        order = await db.get_order(order_id)
-        if not order or order["user_id"] != call.from_user.id or order["status"] != "pending":
-            await call.answer("Счёт не найден или уже закрыт", show_alert=True)
-            return
-
-        await call.answer()
-        await state.set_state(PaymentStates.waiting_receipt)
-        await state.update_data(receipt_order_id=order_id)
-        await render_screen(
-            call,
-            f"🧾 <b>Подтверждение оплаты счёта #{order['order_code']}</b>\n\n"
-            f"Отправьте сюда <b>скриншот / PDF-чек</b> перевода или хэш транзакции (TxID):",
-            build_cancel_kb(f"pay:cancel:{order_id}"),
-        )
-
-    @router.message(PaymentStates.waiting_receipt)
-    async def process_manual_receipt(
-        message: Message, state: FSMContext, bot: Bot
-    ) -> None:
-        data = await state.get_data()
-        order_id = data.get("receipt_order_id")
-        user = message.from_user
-        if not order_id or not user:
-            await state.clear()
-            return
-
-        order = await db.get_order(int(order_id))
-        if not order or order["status"] != "pending":
-            await state.clear()
-            await message.answer("Этот счёт уже неактивен.")
-            return
-
-        file_id = ""
-        file_type = ""
-        note = (message.caption or message.text or "").strip()
-
-        if message.photo:
-            file_id = message.photo[-1].file_id
-            file_type = "photo"
-        elif message.document:
-            file_id = message.document.file_id
-            file_type = "document"
-        elif note:
-            file_type = "text"
-        else:
-            await message.answer("Отправьте скриншот чека (фото/файл) или текст с деталями перевода.")
-            return
-
-        await state.clear()
-        await db.attach_receipt_to_order(order["id"], file_id, file_type, note)
-
-        settings = await db.get_all_settings()
-        use_ce = settings.get("use_custom_emoji", "1") == "1"
-        await message.answer(
-            f"⏳ <b>Чек по заказу <code>#{order['order_code']}</code> отправлен на проверку!</b>\n\n"
-            "Как только администратор подтвердит оплату, бот сразу пришлёт вам товар сюда в чат.",
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [
-                        make_btn(
-                            text="Главное меню",
-                            emoji_key="back",
-                            fallback_prefix="↩",
-                            use_ce=use_ce,
-                            callback_data="nav:home",
-                        )
-                    ]
-                ]
-            ),
-        )
-
-        amt_str = (
-            fmt_usd(int(order["amount"]))
-            if order["currency"] == "USD_CENTS"
-            else f"{order['amount']} {order['currency']}"
-        )
-        uname = f"@{user.username}" if user.username else "без @username"
-        admin_caption = (
-            f"🧾 <b>Новая оплата на проверку #{order['order_code']}</b>\n"
-            f"Способ: <b>{order['payment_method'].upper()}</b>\n"
-            f"Товар: <b>{html.escape(order['item_title'])}</b> (×{order.get('quantity', 1)})\n"
-            f"Сумма: <b>{amt_str}</b>\n"
-            f"Покупатель: <b>{html.escape(user.full_name)}</b> ({uname}, <code>{user.id}</code>)"
-        )
-        if note:
-            admin_caption += f"\nКомментарий: <i>{html.escape(note[:400])}</i>"
-
-        review_kb = build_order_review_kb(order_id=order["id"], user_id=user.id)
-        for admin_id in config.admin_ids:
-            try:
-                if file_type == "photo" and file_id:
-                    await bot.send_photo(
-                        chat_id=admin_id,
-                        photo=file_id,
-                        caption=admin_caption[:1024],
-                        parse_mode="HTML",
-                        reply_markup=review_kb,
-                    )
-                elif file_type == "document" and file_id:
-                    await bot.send_document(
-                        chat_id=admin_id,
-                        document=file_id,
-                        caption=admin_caption[:1024],
-                        parse_mode="HTML",
-                        reply_markup=review_kb,
-                    )
-                else:
-                    await bot.send_message(
-                        chat_id=admin_id,
-                        text=admin_caption,
-                        parse_mode="HTML",
-                        reply_markup=review_kb,
-                    )
-            except Exception as exc:
-                logger.warning("Ошибка отправки заявки #%s админу %s: %s", order["id"], admin_id, exc)
+        await call.answer("Способ оплаты больше не поддерживается", show_alert=True)
 
     @router.callback_query(F.data.startswith("pay:cancel:"))
     async def cb_pay_cancel(call: CallbackQuery, state: FSMContext) -> None:
@@ -1374,6 +1411,18 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         stars_cost = max(1, round((usd_cents / 100.0) * stars_rate))
 
         rows: list[list[InlineKeyboardButton]] = []
+        if is_platega_enabled(settings, config) and rub_equiv >= get_platega_min_rub(settings):
+            rows.append(
+                [
+                    make_btn(
+                        text=f"СБП / Карта / Крипта ({format_rub(rub_equiv)})",
+                        emoji_key="id_card",
+                        fallback_prefix="💳",
+                        use_ce=use_ce,
+                        callback_data=f"topup:pay:platega:{usd_cents}",
+                    )
+                ]
+            )
         binance_row: list[InlineKeyboardButton] = []
         has_b_keys = bool(
             settings.get("binance_api_key", "").strip()
@@ -1477,6 +1526,20 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             await call.answer(
                 f"Сумма пополнения превышает лимит одной транзакции ({format_rub(max_tx_rub)})!",
                 show_alert=True,
+            )
+            return
+
+        if method == "platega":
+            rub_equiv = rub_for_usd_cents(usd_cents, settings)
+            await _create_and_show_platega_invoice(
+                call,
+                bot,
+                rub_amount=rub_equiv,
+                usd_cents=usd_cents,
+                item=None,
+                qty=1,
+                order_type="topup",
+                settings=settings,
             )
             return
 
