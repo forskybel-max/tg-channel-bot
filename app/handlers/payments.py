@@ -482,7 +482,7 @@ def setup_payments_router(config: Config, db: Database) -> Router:
                     pass
 
     # ==========================================
-    # 1.5. PLATEGA (АВТООПЛАТА СБП / КАРТА / КРИПТА)
+    # 1.5. PLATEGA (АВТООПЛАТА СБП / КРИПТА)
     # ==========================================
 
     cached_bot_username: dict[str, str] = {"value": ""}
@@ -595,9 +595,9 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             text = (
                 f"{ce('pig', use_ce)} <b>Пополнение баланса</b> <code>#{order_code}</code>\n"
                 f"{'─' * 22}\n\n"
-                f"{ce('platega', use_ce)} <b>Способ: Platega (СБП / Карта / Крипта)</b>\n"
+                f"{ce('platega', use_ce)} <b>Способ: Platega (СБП / Крипта)</b>\n"
                 f"— К оплате: <code>{format_rub(rub_amount)}</code> (зачислится <b>{fmt_usd(usd_cents)}</b>)\n\n"
-                f"<blockquote>{ce('warn', use_ce)} Нажмите «Перейти к оплате» и выберите удобный способ на странице оплаты. "
+                f"<blockquote>{ce('warn', use_ce)} Нажмите «Перейти к оплате» и выберите удобный способ (СБП или крипту). "
                 f"Зачисление автоматическое сразу после подтверждения!</blockquote>"
             )
         else:
@@ -605,10 +605,10 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             text = (
                 f"{ce('pig', use_ce)} <b>Оплата заказа</b> <code>#{order_code}</code>\n"
                 f"{'─' * 22}\n\n"
-                f"{ce('platega', use_ce)} <b>Способ: Platega (СБП / Карта / Крипта)</b>\n"
+                f"{ce('platega', use_ce)} <b>Способ: Platega (СБП / Крипта)</b>\n"
                 f"— К оплате: <code>{format_rub(rub_amount)}</code>\n"
                 f"— Товар: <b>{item_title_esc}</b> (×{qty})\n\n"
-                f"<blockquote>{ce('warn', use_ce)} Нажмите «Перейти к оплате» и выберите удобный способ (СБП, карта РФ или крипта). "
+                f"<blockquote>{ce('warn', use_ce)} Нажмите «Перейти к оплате» и выберите удобный способ (СБП или крипту). "
                 f"Выдача товара автоматическая сразу после оплаты!</blockquote>"
             )
 
@@ -1417,7 +1417,7 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             rows.append(
                 [
                     make_btn(
-                        text=f"Platega · СБП / Карта / Крипта ({format_rub(rub_equiv)})",
+                        text=f"Platega · СБП / Крипта ({format_rub(rub_equiv)})",
                         emoji_key="platega",
                         fallback_prefix="💳",
                         use_ce=use_ce,

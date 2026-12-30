@@ -722,7 +722,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             "💳 <b>Автоматические платёжные системы</b>\n\n"
             f"{rate_line}\n"
             f"🛡 <b>Лимит одной транзакции:</b> {format_rub(get_max_tx_rub(s))}\n\n"
-            f"🏦 <b>Platega (СБП / Карта / Крипта):</b> {pl_state}\n"
+            f"🏦 <b>Platega (СБП / Крипта):</b> {pl_state}\n"
             f"• Merchant ID: {pl_mid_s} | API Key: {pl_sec_s}\n"
             f"• Мин. сумма: <b>{format_rub(get_platega_min_rub(s))}</b>\n"
             f"• Callback URL: <code>{html.escape(cb_url)}</code>\n\n"

@@ -849,7 +849,7 @@ def build_checkout_kb(
     pricing = calculate_order_pricing(item, quantity, settings)
     rows: list[list[InlineKeyboardButton]] = []
 
-    # 0. Platega (универсальная пейформа: СБП / Карта / Крипта)
+    # 0. Platega (универсальная пейформа: СБП / Крипта)
     if (
         is_platega_enabled(settings, config)
         and pricing["total_rub"] >= get_platega_min_rub(settings)
@@ -857,7 +857,7 @@ def build_checkout_kb(
         rows.append(
             [
                 _btn(
-                    text=f"Platega · СБП / Карта / Крипта ({format_rub(pricing['total_rub'])})",
+                    text=f"Platega · СБП / Крипта ({format_rub(pricing['total_rub'])})",
                     emoji_key="platega",
                     fallback_prefix="💳",
                     use_ce=use_ce,
@@ -1237,7 +1237,7 @@ def build_admin_pay_settings_kb(
             ],
             [
                 InlineKeyboardButton(
-                    text=f"{pl_on} Platega (СБП / Карта / Крипта)",
+                    text=f"{pl_on} Platega (СБП / Крипта)",
                     callback_data="adm:pay_toggle:enable_platega",
                     style=ButtonStyle.PRIMARY,
                 ),
