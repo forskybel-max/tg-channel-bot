@@ -363,6 +363,7 @@ class Database:
                 ("spotify", ["", "🎵"], "5796304385973686816"),
                 ("fortnite", ["", "🎮"], "5467583879948803288"),
                 ("прокси", ["", "🌐"], "5224450179368767019"),
+                ("скиллы", ["", "⚡️", "⚡"], "5431449001532594346"),
                 ("разное", ["", "🧩"], "5213306719215577669"),
             ]
             for cat_title_l, legacy_icons, new_icon in category_icon_upgrades:
@@ -1164,6 +1165,7 @@ class Database:
             ("Spotify", "5796304385973686816"),
             ("Fortnite", "5467583879948803288"),
             ("Прокси", "5224450179368767019"),
+            ("Скиллы", "5431449001532594346"),
             ("Разное", "5213306719215577669"),
         ]
         pool = self._require_pool()
@@ -1208,6 +1210,21 @@ class Database:
             (("spotify",), "spotify"),
             (("fortnite", "в-бакс", "vbuck"), "fortnite"),
             (("proxy", "прокси"), "прокси"),
+            (
+                (
+                    "skill",
+                    "скилл",
+                    "reels",
+                    "blender",
+                    "voxel",
+                    "parallax",
+                    "montage",
+                    "cartoon",
+                    "documentary",
+                    "vox",
+                ),
+                "скиллы",
+            ),
         ]
         pool = self._require_pool()
         async with pool.acquire() as conn:

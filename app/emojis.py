@@ -73,6 +73,20 @@ CUSTOM_EMOJI_MAP: dict[str, tuple[str, str]] = {
     "usdt": ("5201692367437974073", "💵"),              # Tether USDT (FinanceEmoji)
     "ton": ("5377620962390857342", "💎"),               # TON / CryptoBot (FinanceEmoji)
     "platega": ("5303530109360174452", "💳"),           # Platega официальный логотип (plategaio)
+    # Скиллы и контент-продакшн (RestrictedEmoji)
+    "bolt": ("5431449001532594346", "⚡️"),              # молния / категория «Скиллы» (RestrictedEmoji)
+    "phone": ("5407025283456835913", "📱"),             # смартфон / Viral Reels (RestrictedEmoji)
+    "film": ("5375464961822695044", "🎬"),              # хлопушка / Blender 3D Shorts (RestrictedEmoji)
+    "newspaper": ("5433982607035474385", "📰"),         # газета / Vox Documentary (RestrictedEmoji)
+    "wand": ("5260426225599405269", "🪄"),              # волшебная палочка / Soft Montage (RestrictedEmoji)
+    "frame": ("5375074927252621134", "🖼"),             # картина / Parallax Story (RestrictedEmoji)
+    "masks": ("5359441070201513074", "🎭"),             # маски / Cartoon 3D (RestrictedEmoji)
+    "brick": ("5436275698664759373", "🧱"),             # блок / Voxel Toon (RestrictedEmoji)
+    "palette": ("5431456208487716895", "🎨"),           # палитра стилей (RestrictedEmoji)
+    "mic": ("5382013970905309819", "🎙"),               # студийный микрофон озвучки (RestrictedEmoji)
+    "bulb": ("5472146462362048818", "💡"),              # идея / промпты (RestrictedEmoji)
+    "target": ("5350460637182993292", "🎯"),            # цель / форматы (RestrictedEmoji)
+    "pc": ("5431376038628171216", "💻"),                # ноутбук / ИИ-агенты (RestrictedEmoji)
 }
 
 
@@ -99,6 +113,22 @@ def item_icon_key(item: dict) -> tuple[str, str]:
         return "gamepad", "🎮"
     if "proxy" in title_l or "прокси" in title_l:
         return "globe", "🌐"
+    if "reels" in title_l:
+        return "phone", "📱"
+    if "blender" in title_l:
+        return "film", "🎬"
+    if "voxel" in title_l:
+        return "brick", "🧱"
+    if "vox" in title_l or "documentary" in title_l:
+        return "newspaper", "📰"
+    if "montage" in title_l:
+        return "wand", "🪄"
+    if "parallax" in title_l:
+        return "frame", "🖼"
+    if "cartoon" in title_l:
+        return "masks", "🎭"
+    if "skill" in title_l or "скилл" in title_l:
+        return "bolt", "⚡️"
     return "diamond", "💎"
 
 

@@ -757,6 +757,13 @@ class VisualStyleAndEmojiTests(unittest.TestCase):
         self.assertEqual(item_icon_key({"is_paid": True, "title": "CapCut Pro"})[0], "clapper")
         self.assertEqual(item_icon_key({"is_paid": True, "title": "Fortnite Crew"})[0], "gamepad")
         self.assertEqual(item_icon_key({"is_paid": True, "title": "Прокси EU"})[0], "globe")
+        self.assertEqual(item_icon_key({"is_paid": True, "title": "Viral Reels Motion Pro"})[0], "phone")
+        self.assertEqual(item_icon_key({"is_paid": True, "title": "Blender 3D Shorts Pro"})[0], "film")
+        self.assertEqual(item_icon_key({"is_paid": True, "title": "Vox Documentary Pro"})[0], "newspaper")
+        self.assertEqual(item_icon_key({"is_paid": True, "title": "Soft Montage Pro"})[0], "wand")
+        self.assertEqual(item_icon_key({"is_paid": True, "title": "Parallax Story Studio"})[0], "frame")
+        self.assertEqual(item_icon_key({"is_paid": True, "title": "Cartoon 3D Pro"})[0], "masks")
+        self.assertEqual(item_icon_key({"is_paid": True, "title": "Voxel Toon Shorts Pro"})[0], "brick")
 
     def test_user_keyboards_clean_return_arrow_and_primary_style(self) -> None:
         sample_item = {
