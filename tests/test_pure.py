@@ -82,6 +82,13 @@ from app.services.platega_service import (
     format_platega_balances,
     handle_platega_webhook,
 )
+from app.services.share_card import (
+    SHARE_CARD_CAPTION,
+    build_share_card_webapp_url,
+    handle_share_card_webapp,
+    sign_share_card_uid,
+    verify_share_card_uid,
+)
 
 BASE_SETTINGS = {
     "use_custom_emoji": "0",
@@ -886,6 +893,19 @@ class VisualStyleAndEmojiTests(unittest.TestCase):
         chosen = kb_inl.inline_keyboard[1][0].switch_inline_query_chosen_chat
         self.assertIsNotNone(chosen)
         self.assertEqual(chosen.query, "ny")
+
+        w_url = build_share_card_webapp_url("https://tg-channel-bot-eu-u5rh.onrender.com", "TOKEN123", 42)
+        kb_wa = build_bonus_system_kb("https://t.me/bot?start=ny_ref_42", use_ce=True, inline_enabled=True, share_webapp_url=w_url)
+        self.assertIsNotNone(kb_wa.inline_keyboard[1][0].web_app)
+        self.assertEqual(kb_wa.inline_keyboard[1][0].web_app.url, w_url)
+        sig = sign_share_card_uid("TOKEN123", 42)
+        self.assertTrue(verify_share_card_uid("TOKEN123", 42, sig))
+        self.assertFalse(verify_share_card_uid("TOKEN123", 43, sig))
+        self.assertFalse(verify_share_card_uid("TOKEN123", 42, "bad"))
+
+        self.assertNotIn("⬇️", SHARE_CARD_CAPTION)
+        self.assertNotIn("▪", SHARE_CARD_CAPTION)
+        self.assertNotIn("<blockquote>", SHARE_CARD_CAPTION)
 
         main_kb = build_main_menu_kb(True, False, "https://t.me/test", use_ce=True)
         ny_btns = [b for r in main_kb.inline_keyboard for b in r if b.callback_data == "nav:exchange"]

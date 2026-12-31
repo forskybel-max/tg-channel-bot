@@ -18,6 +18,7 @@ SUPPORT_URL = "https://t.me/neuroadminhelp"
 DEFAULT_MAX_TX_RUB = 10000
 DEFAULT_VERIFICATION_CODE = ""
 DEFAULT_PLATEGA_API_URL = "https://app.platega.io"
+DEFAULT_PUBLIC_WEB_URL = "https://tg-channel-bot-eu-u5rh.onrender.com"
 
 DEFAULT_INFO_TEXT = (
     "ℹ️ <b>О проекте и навигация</b>\n\n"
@@ -37,6 +38,7 @@ class Config:
     platega_merchant_id: str = ""
     platega_api_secret: str = ""
     platega_api_url: str = DEFAULT_PLATEGA_API_URL
+    public_web_url: str = DEFAULT_PUBLIC_WEB_URL
 
 
 def _parse_admin_ids(raw: str) -> list[int]:
@@ -86,4 +88,5 @@ def load_config() -> Config:
         platega_merchant_id=os.getenv("PLATEGA_MERCHANT_ID", "").strip(),
         platega_api_secret=os.getenv("PLATEGA_API_SECRET", "").strip(),
         platega_api_url=os.getenv("PLATEGA_API_URL", DEFAULT_PLATEGA_API_URL).strip().rstrip("/") or DEFAULT_PLATEGA_API_URL,
+        public_web_url=os.getenv("RENDER_EXTERNAL_URL", DEFAULT_PUBLIC_WEB_URL).strip().rstrip("/") or DEFAULT_PUBLIC_WEB_URL,
     )

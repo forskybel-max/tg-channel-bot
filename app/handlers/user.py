@@ -17,6 +17,7 @@ from aiogram.types import (
     InlineQuery,
     InlineQueryResultArticle,
     InlineQueryResultCachedPhoto,
+    InlineQueryResultsButton,
     InputMediaPhoto,
     InputTextMessageContent,
     Message,
@@ -57,6 +58,11 @@ from app.keyboards import (
 )
 from app.product_types import is_stock_based, mode_of
 from app.services.delivery import deliver_item_content
+from app.services.share_card import (
+    SHARE_CARD_CAPTION,
+    build_card_reply_markup,
+    build_share_card_webapp_url,
+)
 from app.services.payment_gateways import (
     calculate_order_pricing,
     format_rub,
@@ -932,18 +938,20 @@ def setup_user_router(config: Config, db: Database) -> Router:
         star_ic = ce("star", use_ce)
         b_word = plural_ru(bonus_stars, ("бонус", "бонуса", "бонусов"))
         text = (
-            f"{ce('gift', use_ce)} <b>Приглашай друзей — забирай подписки!</b>\n\n"
+            f"{ce('gift', use_ce)} <b>Пригласить друзей</b>\n\n"
             "За каждого друга, который впервые перейдёт по твоей ссылке и подпишется на канал, "
-            f"ты сразу получишь <b>+{r_join}</b> {star_ic}.\n\n"
-            f"{ce('sparkle', use_ce)} <b>Дополнительные бонусы за покупки:</b>\n"
-            f"▪ Твоя 1-я покупка → <b>+{s_first}</b> {star_ic} (далее <b>+{s_rep}</b> {star_ic})\n"
-            f"▪ 1-я покупка друга → <b>+{r_first}</b> {star_ic} (далее <b>+{r_rep}</b> {star_ic})\n\n"
-            "<i>Никакого рандома: накопил бонусы — сразу обменял на ChatGPT Plus, Google AI (Gemini) или Pro-скиллы!</i>\n\n"
+            f"ты получишь <b>+{r_join}</b> {star_ic}.\n\n"
+            f"{ce('sparkle', use_ce)} <b>Бонусы за покупки в каталоге:</b>\n"
+            f"<b>›</b> Твоя 1-я покупка — <b>+{s_first}</b> {star_ic} (далее <b>+{s_rep}</b> {star_ic})\n"
+            f"<b>›</b> 1-я покупка друга — <b>+{r_first}</b> {star_ic} (далее <b>+{r_rep}</b> {star_ic})\n\n"
             f"{ce('link', use_ce)} <b>Твоя ссылка:</b>\n"
             f"{ref_link}\n"
             f"{'─' * 22}\n"
             f"{ce('users', use_ce)} <b>Подтверждено друзей: {refs_cnt}</b>\n"
             f"{star_ic} <b>Твой баланс: {bonus_stars} {b_word}</b>"
+        )
+        share_webapp_url = build_share_card_webapp_url(
+            config.public_web_url, config.bot_token, uid
         )
         await render_screen(
             call,
@@ -952,6 +960,7 @@ def setup_user_router(config: Config, db: Database) -> Router:
                 ref_link=ref_link,
                 use_ce=use_ce,
                 inline_enabled=inline_enabled,
+                share_webapp_url=share_webapp_url,
             ),
             photo_id=banner_id,
         )
@@ -967,27 +976,27 @@ def setup_user_router(config: Config, db: Database) -> Router:
 
         star_ic = ce("star", use_ce)
         if items:
-            reward_lines = [f"{ce('gift', use_ce)} <b>ГЛАВНЫЕ ПОДАРКИ РАЗДАЧИ:</b>"]
+            reward_lines = [f"{ce('gift', use_ce)} <b>ПОДАРКИ РАЗДАЧИ:</b>"]
             all_costs: list[int] = [int(it.get("price_bonus_stars") or 0) for it in items]
             for it in sub_items[:6]:
                 c = int(it.get("price_bonus_stars") or 0)
                 reward_lines.append(
-                    f"▪ <b>{c}</b> {star_ic} — <b>{html.escape(str(it.get('title') or ''))}</b>"
+                    f"<b>›</b> <b>{c}</b> {star_ic} — <b>{html.escape(str(it.get('title') or ''))}</b>"
                 )
             if skill_items:
                 sk_costs = [int(it.get("price_bonus_stars") or 0) for it in skill_items]
                 min_sk, max_sk = min(sk_costs), max(sk_costs)
                 range_str = f"{min_sk}–{max_sk}" if min_sk != max_sk else str(min_sk)
                 reward_lines.append(
-                    f"▪ <b>{range_str}</b> {star_ic} — <i>Закрытые ИИ-скиллы ({len(skill_items)} шт. в папке ниже)</i>"
+                    f"<b>›</b> <b>{range_str}</b> {star_ic} — <i>ИИ-скиллы ({len(skill_items)} шт. в папке ниже)</i>"
                 )
             quote_block = "<blockquote>" + "\n".join(reward_lines) + "</blockquote>"
             higher_costs = [c for c in all_costs if c > bonus_stars]
             target_cost = min(higher_costs) if higher_costs else max(all_costs)
         else:
             quote_block = (
-                f"<blockquote>{ce('gift', use_ce)} <b>ГЛАВНЫЕ ПОДАРКИ РАЗДАЧИ:</b>\n"
-                f"▪ <i>Скоро здесь появятся награды за бонусы!</i></blockquote>"
+                f"<blockquote>{ce('gift', use_ce)} <b>ПОДАРКИ РАЗДАЧИ:</b>\n"
+                f"<b>›</b> <i>Скоро здесь появятся награды за бонусы!</i></blockquote>"
             )
             target_cost = 100
 
@@ -995,9 +1004,9 @@ def setup_user_router(config: Config, db: Database) -> Router:
 
         text = (
             f"{ce('gift', use_ce)} <b>Новогодняя раздача подарков</b>\n\n"
-            "Без рандома и ожидания итогов: приглашай друзей, копи бонусы и сразу меняй их на ИИ-подписки и скиллы!\n\n"
+            "Приглашай друзей, копи бонусы и сразу меняй их на ИИ-подписки и скиллы — без рандома и ожидания итогов!\n\n"
             f"{quote_block}\n\n"
-            f"{ce('users', use_ce)} <b>Как копить:</b> <b>+{r_join}</b> {star_ic} за каждого друга по ссылке и кэшбэк за покупки\n"
+            f"{ce('users', use_ce)} <b>Как копить:</b> по <b>+{r_join}</b> {star_ic} за друга и кэшбэк за покупки\n"
             f"{'─' * 22}\n"
             f"{star_ic} <b>Твой баланс: {bonus_stars} / {target_cost} бонусов</b>\n"
             f"<code>{bar_str}</code> {pct}%"
@@ -1436,30 +1445,11 @@ def setup_user_router(config: Config, db: Database) -> Router:
             or settings.get("bonus_banner_photo_id", "").strip()
         )
 
-        card_caption = (
-            "🎅 <b>Новогодняя раздача ИИ-подписок!</b>\n\n"
-            "🎁 <b>НейроАдмин</b> раздаёт подписки <b>ChatGPT Plus</b>, "
-            "<b>Google AI (Gemini на 12 мес.)</b> и закрытые <b>Pro-скиллы</b> абсолютно бесплатно!\n\n"
-            "<blockquote>▪ Без рандома и ожидания итогов\n"
-            "▪ Накопил бонусы за друзей — сразу забрал подарок\n"
-            "▪ Бесплатные гайды по ИИ сразу после входа</blockquote>\n\n"
-            "👋 <i>Залетай по кнопке ниже и забирай свой новогодний подарок ⬇️</i>"
-        )
-        card_kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(
-                        text="🎁 Забрать подарок",
-                        url=ref_link,
-                        style=ButtonStyle.DANGER,
-                    )
-                ]
-            ]
-        )
-        plain_kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text="🎁 Забрать подарок", url=ref_link)]
-            ]
+        card_kb = build_card_reply_markup(ref_link, styled=True)
+        plain_kb = build_card_reply_markup(ref_link, styled=False)
+        hint_btn = InlineQueryResultsButton(
+            text="👇 Нажми на карточку ниже, чтобы отправить",
+            start_parameter="ny",
         )
 
         if card_photo_id:
@@ -1470,13 +1460,14 @@ def setup_user_router(config: Config, db: Database) -> Router:
                             id=f"ny_photo_{uid}",
                             photo_file_id=card_photo_id,
                             title="🎁 Поделиться новогодней карточкой",
-                            description="Отправить карточку раздачи ChatGPT Plus и Gemini с твоей ссылкой",
-                            caption=card_caption,
+                            description="Отправить карточку раздачи ChatGPT Plus и Gemini",
+                            caption=SHARE_CARD_CAPTION,
                             parse_mode="HTML",
                             reply_markup=card_kb,
                         )
                     ],
-                    cache_time=5,
+                    button=hint_btn,
+                    cache_time=300,
                     is_personal=True,
                 )
                 return
@@ -1488,13 +1479,14 @@ def setup_user_router(config: Config, db: Database) -> Router:
                                 id=f"ny_photo_fb_{uid}",
                                 photo_file_id=card_photo_id,
                                 title="🎁 Поделиться новогодней карточкой",
-                                description="Отправить карточку раздачи с твоей ссылкой",
-                                caption=card_caption,
+                                description="Отправить карточку раздачи",
+                                caption=SHARE_CARD_CAPTION,
                                 parse_mode="HTML",
                                 reply_markup=plain_kb,
                             )
                         ],
-                        cache_time=5,
+                        button=hint_btn,
+                        cache_time=300,
                         is_personal=True,
                     )
                     return
@@ -1508,14 +1500,14 @@ def setup_user_router(config: Config, db: Database) -> Router:
                     title="🎁 Поделиться новогодней карточкой",
                     description="Отправить приглашение в новогоднюю раздачу ChatGPT Plus и Gemini",
                     input_message_content=InputTextMessageContent(
-                        message_text=card_caption,
+                        message_text=SHARE_CARD_CAPTION,
                         parse_mode="HTML",
                         disable_web_page_preview=True,
                     ),
                     reply_markup=plain_kb,
                 )
             ],
-            cache_time=5,
+            cache_time=300,
             is_personal=True,
         )
 

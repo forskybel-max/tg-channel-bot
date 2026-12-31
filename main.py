@@ -17,6 +17,7 @@ from app.handlers.user import setup_user_router
 from app.services.binance_watcher import binance_watcher_task
 from app.services.exchange_rate import refresh_rub_rate_in_db, rub_rate_watcher_task
 from app.services.platega_service import handle_platega_webhook, platega_watcher_task
+from app.services.share_card import handle_share_card_webapp
 
 
 def setup_logging() -> None:
@@ -47,7 +48,11 @@ async def start_healthcheck_server(
         async def platega_cb(request: web.Request) -> web.Response:
             return await handle_platega_webhook(request, bot, db, config)
 
+        async def share_card_cb(request: web.Request) -> web.Response:
+            return await handle_share_card_webapp(request, bot, db, config)
+
         app.router.add_post("/webhook/platega", platega_cb)
+        app.router.add_get("/share-card", share_card_cb)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, host="0.0.0.0", port=port)

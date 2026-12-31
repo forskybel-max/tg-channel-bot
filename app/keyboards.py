@@ -7,6 +7,7 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     SwitchInlineQueryChosenChat,
+    WebAppInfo,
 )
 
 from app.config import Config, PRIVACY_POLICY_URL, SUPPORT_URL, TERMS_OF_SERVICE_URL
@@ -309,6 +310,7 @@ def build_bonus_system_kb(
     ref_link: str,
     use_ce: bool = True,
     inline_enabled: bool = False,
+    share_webapp_url: str = "",
 ) -> InlineKeyboardMarkup:
     share_text = (
         "🎁 Новогодняя раздача ИИ-подписок! Забирай ChatGPT Plus, Google AI (Gemini) "
@@ -318,7 +320,16 @@ def build_bonus_system_kb(
         f"https://t.me/share/url?url={urllib.parse.quote(ref_link)}"
         f"&text={urllib.parse.quote(share_text)}"
     )
-    if inline_enabled:
+    if share_webapp_url:
+        share_btn = _btn(
+            text="Поделиться карточкой",
+            emoji_key="outbox",
+            fallback_prefix="📤",
+            use_ce=use_ce,
+            web_app=WebAppInfo(url=share_webapp_url),
+            style=ButtonStyle.PRIMARY,
+        )
+    elif inline_enabled:
         share_btn = _btn(
             text="Поделиться карточкой",
             emoji_key="outbox",
