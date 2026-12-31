@@ -16,7 +16,7 @@ TWOFA_SITE_URL = "https://2fa.fun/"
 SUPPORT_USERNAME = "@neuroadminhelp"
 SUPPORT_URL = "https://t.me/neuroadminhelp"
 DEFAULT_MAX_TX_RUB = 10000
-DEFAULT_VERIFICATION_CODE = "Platega test"
+DEFAULT_VERIFICATION_CODE = ""
 DEFAULT_PLATEGA_API_URL = "https://app.platega.io"
 
 DEFAULT_INFO_TEXT = (
