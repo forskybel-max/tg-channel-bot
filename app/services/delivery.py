@@ -731,10 +731,12 @@ async def deliver_fulfilled_waiting_orders(
     item: dict[str, Any],
     fulfilled_entries: list[dict[str, Any]],
     *,
+    db: Any = None,
     use_ce: bool = True,
 ) -> tuple[int, list[str]]:
     """
-    Отправляет коды всем покупателям, чьи ожидающие заказы только что были укомплектованы.
+    Отправляет коды всем покупателям, чьи ожидающие заказы только что были укомплектованы,
+    и начисляет бонусы за покупку в момент фактической выдачи.
     Возвращает (успешно_отправлено, список_ошибок_доставки).
     """
     sent = 0
@@ -744,6 +746,25 @@ async def deliver_fulfilled_waiting_orders(
         keys = entry["keys"]
         code = str(order.get("order_code") or order["id"])
         uid = int(order["user_id"])
+        oid = int(order["id"])
+        buyer_bonus = 0
+        if (
+            db is not None
+            and order.get("order_type") == "item"
+            and order.get("payment_method") != "bonus"
+        ):
+            from app.handlers.payments import notify_purchase_bonuses
+
+            try:
+                buyer_bonus = await notify_purchase_bonuses(
+                    bot, db, uid, order_id=oid
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Ошибка начисления бонусов при довыдаче заказа #%s: %s",
+                    oid,
+                    exc,
+                )
         try:
             await deliver_item_content(
                 bot,
@@ -752,8 +773,9 @@ async def deliver_fulfilled_waiting_orders(
                 order_code=code,
                 delivered_keys=keys,
                 payment_kind="restock_fulfill",
+                bonus_earned=buyer_bonus,
                 use_ce=use_ce,
-                order_id=int(order["id"]),
+                order_id=oid,
                 quantity=int(order.get("quantity") or 1),
                 delivery_status="delivered",
             )

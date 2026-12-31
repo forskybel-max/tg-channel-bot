@@ -2217,7 +2217,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         fulfilled_entries = fulfill_res.get("fulfilled") or []
         if fulfilled_entries and item:
             sent_cnt, err_list = await deliver_fulfilled_waiting_orders(
-                bot, item, fulfilled_entries, use_ce=use_ce
+                bot, item, fulfilled_entries, db=db, use_ce=use_ce
             )
             auto_notes.append(
                 f"🚀 <b>Автоматически выданы {noun_acc} ожидающим заказам: {sent_cnt} из {len(fulfilled_entries)} шт.!</b>"
@@ -3447,12 +3447,18 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         st = await db.get_stats()
         banner_state = "установлен ✅" if s.get("bonus_banner_photo_id") else "нет"
         ex_banner_state = "установлен ✅" if s.get("exchange_photo_id") else "нет"
+        card_banner_state = (
+            "установлен ✅"
+            if s.get("share_card_photo_id")
+            else "авто (баннер раздачи)"
+        )
         text = (
             "⭐️ <b>Управление реферальной и бонусной системой</b>\n\n"
             f"🤝 Всего приглашено по реф. ссылкам: <b>{st['total_referrals']} чел.</b>\n"
             f"🪙 Бонусов на балансах юзеров: <b>{st['total_bonus_circulation']} ⭐️</b>\n"
             f"🖼 Баннер «Бонусная система»: <b>{banner_state}</b>\n"
-            f"🖼 Баннер «Обмен бонусов»: <b>{ex_banner_state}</b>"
+            f"🖼 Баннер «Новогодняя раздача»: <b>{ex_banner_state}</b>\n"
+            f"🖼 Баннер «Карточка репоста»: <b>{card_banner_state}</b>"
         )
         await render_screen(event, text, build_admin_ref_settings_kb(s))
 
@@ -3660,7 +3666,9 @@ def setup_admin_router(config: Config, db: Database) -> Router:
                 pass
             return
 
-        buyer_bonus = await notify_purchase_bonuses(bot, db, int(resolved["user_id"]))
+        buyer_bonus = await notify_purchase_bonuses(
+            bot, db, int(resolved["user_id"]), order_id=order_id
+        )
         item = await db.get_item(int(resolved["item_id"])) if resolved.get("item_id") else None
         delivery_status = str(resolved.get("delivery_status") or "delivered")
         missing_count = int(resolved.get("missing_count") or 0)
@@ -3994,7 +4002,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         key = (call.data or "").split(":")[-1]
         cancel_cb = (
             "adm:ref_settings"
-            if key in ("bonus_banner_photo_id", "exchange_photo_id")
+            if key in ("bonus_banner_photo_id", "exchange_photo_id", "share_card_photo_id")
             else "adm:settings"
         )
         await call.answer()
@@ -4021,7 +4029,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             banner_fid = await normalize_banner_photo_id(message)
             await db.set_setting(key, banner_fid)
 
-        if key in ("bonus_banner_photo_id", "exchange_photo_id"):
+        if key in ("bonus_banner_photo_id", "exchange_photo_id", "share_card_photo_id"):
             await show_ref_settings_screen(message)
         else:
             await show_settings_screen(message)
@@ -4336,22 +4344,130 @@ def setup_admin_router(config: Config, db: Database) -> Router:
                     settings = await db.get_all_settings()
                     use_ce = settings.get("use_custom_emoji", "1") == "1"
                     await deliver_fulfilled_waiting_orders(
-                        bot, item, fulfill_res["fulfilled"], use_ce=use_ce
+                        bot, item, fulfill_res["fulfilled"], db=db, use_ce=use_ce
                     )
 
-        await call.answer(f"↩️ Возвращено: {ref_label}")
+        revoked = refunded.get("revoked_bonuses") or {}
+        claw_buyer = int(revoked.get("buyer_clawback") or 0)
+        claw_note = f" (снято бонусов: -{claw_buyer})" if claw_buyer > 0 else ""
+        await call.answer(f"↩️ Возвращено: {ref_label}{claw_note}"[:200])
         code = html.escape(str(order.get("order_code") or order_id))
+        claw_user_line = (
+            f"Начисленные за заказ бонусы (<b>-{claw_buyer}</b>) списаны.\n"
+            if claw_buyer > 0
+            else ""
+        )
         try:
             await bot.send_message(
                 int(order["user_id"]),
                 f"↩️ <b>Заказ <code>#{code}</code> ({html.escape(order['item_title'])}) отменён.</b>\n\n"
                 f"Средства возвращены: <b>{html.escape(ref_label)}</b>.\n"
+                f"{claw_user_line}"
                 "Вы можете оформить другой товар или написать в «💬 Поддержка».",
                 parse_mode="HTML",
             )
         except Exception:
             pass
         await show_waiting_codes_queue(call)
+
+    @router.callback_query(F.data.startswith("adm:ord_cancel_ask:"))
+    async def cb_paid_order_cancel_ask(call: CallbackQuery) -> None:
+        parts = (call.data or "").split(":")
+        if len(parts) < 3 or not parts[2].isdigit():
+            await call.answer()
+            return
+        order_id = int(parts[2])
+        flt = parts[3] if len(parts) >= 4 else "all"
+        page = int(parts[4]) if len(parts) >= 5 and parts[4].isdigit() else 0
+        order = await db.get_order(order_id)
+        if not order or order.get("status") != "paid" or order.get("order_type") != "item":
+            await call.answer("Этот заказ уже отменён или не является покупкой товара", show_alert=True)
+            return
+        await call.answer()
+        _, _, ref_label = await _calc_order_refund(order)
+        code = html.escape(str(order.get("order_code") or order_id))
+        await render_screen(
+            call,
+            f"⚠️ <b>Отмена оплаченного заказа <code>#{code}</code></b>\n\n"
+            f"Товар: <b>{html.escape(str(order.get('item_title') or '—'))}</b> (×{order.get('quantity', 1)})\n"
+            f"Покупатель: <b>{html.escape(str(order.get('full_name') or ''))}</b> (<code>{order['user_id']}</code>)\n\n"
+            "При отмене бот автоматически <b>снимет начисленные за этот заказ бонусы</b> и уменьшит счётчик покупок.",
+            InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text=f"↩️ Отменить + вернуть ({ref_label})"[:64],
+                            callback_data=f"adm:ord_cancel_do:{order_id}:1:{flt}:{page}",
+                            style=ButtonStyle.DANGER,
+                        )
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            text="🚫 Отменить без возврата средств (только бонусы)",
+                            callback_data=f"adm:ord_cancel_do:{order_id}:0:{flt}:{page}",
+                        )
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            text="✖️ Назад к заказу",
+                            callback_data=f"adm:plog_view:{order_id}:{flt}:{page}",
+                        )
+                    ],
+                ]
+            ),
+        )
+
+    @router.callback_query(F.data.startswith("adm:ord_cancel_do:"))
+    async def cb_paid_order_cancel_do(call: CallbackQuery, bot: Bot) -> None:
+        parts = (call.data or "").split(":")
+        if len(parts) < 4 or not parts[2].isdigit():
+            await call.answer()
+            return
+        order_id = int(parts[2])
+        with_refund = parts[3] == "1"
+        flt = parts[4] if len(parts) >= 5 else "all"
+        page = int(parts[5]) if len(parts) >= 6 and parts[5].isdigit() else 0
+
+        order = await db.get_order(order_id)
+        if not order or order.get("status") != "paid" or order.get("order_type") != "item":
+            await call.answer("Заказ уже обработан", show_alert=True)
+            return
+
+        ref_cents, ref_bonus, ref_label = (
+            await _calc_order_refund(order) if with_refund else (0, 0, "")
+        )
+        refunded = await db.refund_waiting_order(
+            order_id,
+            call.from_user.id,
+            refund_usd_cents=ref_cents,
+            refund_bonus_stars=ref_bonus,
+            allow_delivered=True,
+        )
+        if not refunded:
+            await call.answer("Заказ уже был отменён", show_alert=True)
+            return
+
+        if order.get("delivery_status") == "waiting_codes" and order.get("item_id"):
+            item_id = int(order["item_id"])
+            fulfill_res = await db.fulfill_waiting_orders_for_item(item_id)
+            if fulfill_res.get("fulfilled"):
+                item = await db.get_item(item_id)
+                if item:
+                    settings = await db.get_all_settings()
+                    use_ce = settings.get("use_custom_emoji", "1") == "1"
+                    await deliver_fulfilled_waiting_orders(
+                        bot, item, fulfill_res["fulfilled"], db=db, use_ce=use_ce
+                    )
+
+        revoked = refunded.get("revoked_bonuses") or {}
+        claw_buyer = int(revoked.get("buyer_clawback") or 0)
+        msg_parts = ["Заказ отменён"]
+        if with_refund and ref_label:
+            msg_parts.append(f"возврат: {ref_label}")
+        if claw_buyer > 0:
+            msg_parts.append(f"бонусы: -{claw_buyer}")
+        await call.answer(" · ".join(msg_parts)[:200], show_alert=True)
+        await show_purchase_logs(call, status_filter=flt, page=page)
 
     # ==========================================
     # ЛОГИ ПОКУПОК (ИСТОРИЯ ЗАКАЗОВ ДЛЯ АДМИНА)
@@ -4621,6 +4737,16 @@ def setup_admin_router(config: Config, db: Database) -> Router:
                 )
             )
             kb_rows.append(wait_row)
+        elif order.get("status") == "paid" and order.get("order_type") == "item":
+            kb_rows.append(
+                [
+                    InlineKeyboardButton(
+                        text="↩️ Отменить заказ / Снять бонусы",
+                        callback_data=f"adm:ord_cancel_ask:{order_id}:{flt}:{page}",
+                        style=ButtonStyle.DANGER,
+                    )
+                ]
+            )
         kb_rows.append(
             [
                 InlineKeyboardButton(

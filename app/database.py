@@ -260,8 +260,12 @@ class Database:
                     amount INTEGER NOT NULL,
                     reason TEXT NOT NULL,
                     related_user_id BIGINT,
+                    order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL,
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 );
+
+                ALTER TABLE bonus_transactions
+                    ADD COLUMN IF NOT EXISTS order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL;
 
                 CREATE TABLE IF NOT EXISTS bot_fsm_states (
                     storage_key TEXT PRIMARY KEY,
@@ -283,6 +287,7 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status, created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_orders_waiting_codes ON orders(item_id, created_at ASC, id ASC) WHERE status = 'paid' AND delivery_status = 'waiting_codes';
                 CREATE INDEX IF NOT EXISTS idx_bonus_tx_user_id ON bonus_transactions(user_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_bonus_tx_order_id ON bonus_transactions(order_id) WHERE order_id IS NOT NULL;
 
                 ALTER TABLE bot_settings ENABLE ROW LEVEL SECURITY;
                 ALTER TABLE users ENABLE ROW LEVEL SECURITY;
@@ -341,11 +346,12 @@ class Database:
                 "max_tx_rub": str(DEFAULT_MAX_TX_RUB),
                 "verification_code": DEFAULT_VERIFICATION_CODE,
                 "ref_join_bonus": "1",
-                "ref_first_buy_bonus": "15",
+                "ref_first_buy_bonus": "10",
                 "ref_repeat_buy_bonus": "5",
-                "self_first_buy_bonus": "20",
+                "self_first_buy_bonus": "12",
                 "self_repeat_buy_bonus": "5",
                 "bonus_banner_photo_id": "",
+                "share_card_photo_id": "",
             }
             for k, v in defaults.items():
                 await conn.execute(
@@ -545,7 +551,11 @@ class Database:
                     "friend_name": u["full_name"] or "",
                 }
 
-    async def process_purchase_bonuses(self, buyer_id: int) -> dict[str, Any]:
+    async def process_purchase_bonuses(
+        self,
+        buyer_id: int,
+        order_id: int | None = None,
+    ) -> dict[str, Any]:
         pool = self._require_pool()
         settings = await self.get_all_settings()
 
@@ -562,6 +572,40 @@ class Database:
 
         async with pool.acquire() as conn:
             async with conn.transaction():
+                if order_id is not None:
+                    ord_row = await conn.fetchrow(
+                        """
+                        SELECT id, user_id, order_type, payment_method, status, delivery_status
+                        FROM orders
+                        WHERE id = $1
+                        FOR UPDATE
+                        """,
+                        int(order_id),
+                    )
+                    if not ord_row:
+                        return {}
+                    if (
+                        ord_row["status"] != "paid"
+                        or ord_row["order_type"] != "item"
+                        or ord_row["payment_method"] == "bonus"
+                        or ord_row["delivery_status"] != "delivered"
+                    ):
+                        # Не начисляем бонусы для заказов в ожидании кодов, пополнений, бонусных обменов или неоплаченных
+                        return {}
+
+                    already_rewarded = await conn.fetchval(
+                        """
+                        SELECT 1
+                        FROM bonus_transactions
+                        WHERE order_id = $1
+                          AND reason IN ('self_first_buy', 'self_repeat_buy', 'ref_first_buy', 'ref_repeat_buy')
+                        LIMIT 1
+                        """,
+                        int(order_id),
+                    )
+                    if already_rewarded:
+                        return {}
+
                 u = await conn.fetchrow(
                     """
                     UPDATE users
@@ -586,12 +630,13 @@ class Database:
                     )
                     await conn.execute(
                         """
-                        INSERT INTO bonus_transactions (user_id, amount, reason, related_user_id)
-                        VALUES ($1, $2, $3, $1)
+                        INSERT INTO bonus_transactions (user_id, amount, reason, related_user_id, order_id)
+                        VALUES ($1, $2, $3, $1, $4)
                         """,
                         buyer_id,
                         buyer_bonus,
                         "self_first_buy" if is_first else "self_repeat_buy",
+                        int(order_id) if order_id is not None else None,
                     )
 
                 referrer_id = int(u["referred_by"]) if u["referred_by"] else None
@@ -606,13 +651,14 @@ class Database:
                         )
                         await conn.execute(
                             """
-                            INSERT INTO bonus_transactions (user_id, amount, reason, related_user_id)
-                            VALUES ($1, $2, $3, $4)
+                            INSERT INTO bonus_transactions (user_id, amount, reason, related_user_id, order_id)
+                            VALUES ($1, $2, $3, $4, $5)
                             """,
                             referrer_id,
                             ref_bonus,
                             "ref_first_buy" if is_first else "ref_repeat_buy",
                             buyer_id,
+                            int(order_id) if order_id is not None else None,
                         )
 
                 return {
@@ -623,6 +669,148 @@ class Database:
                     "buyer_username": u["username"] or "",
                     "buyer_name": u["full_name"] or "",
                 }
+
+    async def _revoke_purchase_bonuses_in_tx(
+        self,
+        conn: asyncpg.Connection,
+        order_id: int,
+        buyer_id: int,
+        settings: dict[str, str],
+    ) -> dict[str, int | None]:
+        """
+        Откатывает начисленные бонусы (покупателю и рефереру) и paid_orders_count при отмене/возврате заказа.
+        Безопасно обрабатывает отмену как 1-й, так и повторной покупки в любом порядке.
+        """
+        already_clawed = await conn.fetchval(
+            """
+            SELECT 1
+            FROM bonus_transactions
+            WHERE order_id = $1
+              AND reason IN ('order_cancel_clawback', 'ref_cancel_clawback')
+            LIMIT 1
+            """,
+            order_id,
+        )
+        if already_clawed:
+            return {"buyer_clawback": 0, "referrer_id": None, "ref_clawback": 0}
+
+        reward_rows = await conn.fetch(
+            """
+            SELECT id, user_id, amount, reason, related_user_id
+            FROM bonus_transactions
+            WHERE order_id = $1
+              AND reason IN ('self_first_buy', 'self_repeat_buy', 'ref_first_buy', 'ref_repeat_buy')
+            """,
+            order_id,
+        )
+        if not reward_rows:
+            return {"buyer_clawback": 0, "referrer_id": None, "ref_clawback": 0}
+
+        def _int_set(key: str, default: int) -> int:
+            try:
+                return max(0, int(settings.get(key, str(default)) or str(default)))
+            except ValueError:
+                return default
+
+        ref_first = _int_set("ref_first_buy_bonus", 15)
+        ref_repeat = _int_set("ref_repeat_buy_bonus", 5)
+        self_first = _int_set("self_first_buy_bonus", 20)
+        self_repeat = _int_set("self_repeat_buy_bonus", 5)
+
+        u_row = await conn.fetchrow(
+            """
+            UPDATE users
+            SET paid_orders_count = GREATEST(0, paid_orders_count - 1)
+            WHERE user_id = $1
+            RETURNING paid_orders_count, bonus_stars
+            """,
+            buyer_id,
+        )
+        remaining_orders = int(u_row["paid_orders_count"]) if u_row else 0
+
+        net_buyer_earned = int(
+            await conn.fetchval(
+                """
+                SELECT COALESCE(SUM(amount), 0)
+                FROM bonus_transactions
+                WHERE user_id = $1
+                  AND reason IN ('self_first_buy', 'self_repeat_buy', 'order_cancel_clawback')
+                """,
+                buyer_id,
+            )
+            or 0
+        )
+        target_buyer = (
+            0
+            if remaining_orders <= 0
+            else (self_first + (remaining_orders - 1) * self_repeat)
+        )
+        buyer_clawback = max(0, net_buyer_earned - target_buyer)
+        if buyer_clawback > 0:
+            await conn.execute(
+                "UPDATE users SET bonus_stars = GREATEST(0, bonus_stars - $2) WHERE user_id = $1",
+                buyer_id,
+                buyer_clawback,
+            )
+            await conn.execute(
+                """
+                INSERT INTO bonus_transactions (user_id, amount, reason, related_user_id, order_id)
+                VALUES ($1, $2, 'order_cancel_clawback', $1, $3)
+                """,
+                buyer_id,
+                -buyer_clawback,
+                order_id,
+            )
+
+        ref_tx = next(
+            (r for r in reward_rows if r["reason"] in ("ref_first_buy", "ref_repeat_buy")),
+            None,
+        )
+        referrer_id = int(ref_tx["user_id"]) if ref_tx else None
+        ref_clawback = 0
+        if referrer_id:
+            net_ref_earned = int(
+                await conn.fetchval(
+                    """
+                    SELECT COALESCE(SUM(amount), 0)
+                    FROM bonus_transactions
+                    WHERE user_id = $1
+                      AND related_user_id = $2
+                      AND reason IN ('ref_first_buy', 'ref_repeat_buy', 'ref_cancel_clawback')
+                    """,
+                    referrer_id,
+                    buyer_id,
+                )
+                or 0
+            )
+            target_ref = (
+                0
+                if remaining_orders <= 0
+                else (ref_first + (remaining_orders - 1) * ref_repeat)
+            )
+            ref_clawback = max(0, net_ref_earned - target_ref)
+            if ref_clawback > 0:
+                await conn.execute(
+                    "UPDATE users SET bonus_stars = GREATEST(0, bonus_stars - $2) WHERE user_id = $1",
+                    referrer_id,
+                    ref_clawback,
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO bonus_transactions (user_id, amount, reason, related_user_id, order_id)
+                    VALUES ($1, $2, 'ref_cancel_clawback', $3, $4)
+                    """,
+                    referrer_id,
+                    -ref_clawback,
+                    buyer_id,
+                    order_id,
+                )
+
+        return {
+            "buyer_clawback": buyer_clawback,
+            "referrer_id": referrer_id,
+            "ref_clawback": ref_clawback,
+        }
 
     async def spend_bonus_for_item(
         self, user_id: int, item_id: int, quantity: int = 1
@@ -731,11 +919,12 @@ class Database:
                 )
                 await conn.execute(
                     """
-                    INSERT INTO bonus_transactions (user_id, amount, reason)
-                    VALUES ($1, $2, 'spend_bonus')
+                    INSERT INTO bonus_transactions (user_id, amount, reason, order_id)
+                    VALUES ($1, $2, 'spend_bonus', $3)
                     """,
                     user_id,
                     -total_cost,
+                    int(order_id),
                 )
                 await conn.execute(
                     """
@@ -2526,35 +2715,77 @@ class Database:
         *,
         refund_usd_cents: int = 0,
         refund_bonus_stars: int = 0,
+        allow_delivered: bool = False,
     ) -> dict[str, Any] | None:
         """
-        Атомарно отменяет ожидающий заказ, освобождает частично зарезервированные коды
-        обратно на склад и возвращает средства на баланс или бонусы.
+        Атомарно отменяет оплаченный заказ:
+        - для waiting_codes освобождает частично зарезервированные коды обратно на склад;
+        - возвращает средства на баланс или бонусы (если указано);
+        - откатывает начисленные за этот заказ бонусы (покупателю и рефереру) и paid_orders_count.
         """
         pool = self._require_pool()
+        settings = await self.get_all_settings()
         async with pool.acquire() as conn:
             async with conn.transaction():
-                row = await conn.fetchrow(
-                    """
-                    SELECT * FROM orders
-                    WHERE id = $1 AND status = 'paid' AND delivery_status = 'waiting_codes'
-                    FOR UPDATE
-                    """,
-                    order_id,
-                )
+                if allow_delivered:
+                    row = await conn.fetchrow(
+                        """
+                        SELECT * FROM orders
+                        WHERE id = $1 AND status = 'paid' AND order_type = 'item'
+                        FOR UPDATE
+                        """,
+                        order_id,
+                    )
+                else:
+                    row = await conn.fetchrow(
+                        """
+                        SELECT * FROM orders
+                        WHERE id = $1 AND status = 'paid' AND delivery_status = 'waiting_codes'
+                        FOR UPDATE
+                        """,
+                        order_id,
+                    )
                 if not row:
                     return None
 
-                await conn.execute(
-                    """
-                    UPDATE item_stock
-                    SET is_sold = FALSE, sold_to_user_id = NULL, order_id = NULL, sold_at = NULL
-                    WHERE order_id = $1 AND is_sold = TRUE
-                    """,
-                    order_id,
-                )
+                prev_delivery_status = str(row["delivery_status"] or "")
+                if prev_delivery_status == "waiting_codes":
+                    await conn.execute(
+                        """
+                        UPDATE item_stock
+                        SET is_sold = FALSE, sold_to_user_id = NULL, order_id = NULL, sold_at = NULL
+                        WHERE order_id = $1 AND is_sold = TRUE
+                        """,
+                        order_id,
+                    )
 
                 uid = int(row["user_id"])
+                item_id = int(row["item_id"]) if row["item_id"] is not None else None
+                qty = max(1, int(row["quantity"] or 1))
+
+                if item_id is not None:
+                    await conn.execute(
+                        "UPDATE items SET claims_count = GREATEST(0, claims_count - $2) WHERE id = $1",
+                        item_id,
+                        qty,
+                    )
+                    other_paid = await conn.fetchval(
+                        """
+                        SELECT 1 FROM orders
+                        WHERE user_id = $1 AND item_id = $2 AND status = 'paid' AND id != $3
+                        LIMIT 1
+                        """,
+                        uid,
+                        item_id,
+                        order_id,
+                    )
+                    if not other_paid:
+                        await conn.execute(
+                            "DELETE FROM user_items WHERE user_id = $1 AND item_id = $2 AND access_type != 'free'",
+                            uid,
+                            item_id,
+                        )
+
                 if refund_bonus_stars > 0:
                     await conn.execute(
                         "UPDATE users SET bonus_stars = bonus_stars + $2 WHERE user_id = $1",
@@ -2563,17 +2794,24 @@ class Database:
                     )
                     await conn.execute(
                         """
-                        INSERT INTO bonus_transactions (user_id, amount, reason)
-                        VALUES ($1, $2, 'order_refund')
+                        INSERT INTO bonus_transactions (user_id, amount, reason, order_id)
+                        VALUES ($1, $2, 'order_refund', $3)
                         """,
                         uid,
                         int(refund_bonus_stars),
+                        order_id,
                     )
                 elif refund_usd_cents > 0:
                     await conn.execute(
                         "UPDATE users SET balance_cents = balance_cents + $2 WHERE user_id = $1",
                         uid,
                         int(refund_usd_cents),
+                    )
+
+                revoked = {"buyer_clawback": 0, "referrer_id": None, "ref_clawback": 0}
+                if row["order_type"] == "item" and row["payment_method"] != "bonus":
+                    revoked = await self._revoke_purchase_bonuses_in_tx(
+                        conn, order_id, uid, settings
                     )
 
                 updated = await conn.fetchrow(
@@ -2589,7 +2827,11 @@ class Database:
                     order_id,
                     admin_id,
                 )
-                return dict(updated) if updated else None
+                if not updated:
+                    return None
+                res_dict = dict(updated)
+                res_dict["revoked_bonuses"] = revoked
+                return res_dict
 
     # --- Логи покупок для администратора ---
 

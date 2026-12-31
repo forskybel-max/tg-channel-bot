@@ -119,6 +119,7 @@ CREATE TABLE IF NOT EXISTS bonus_transactions (
     amount INTEGER NOT NULL,
     reason TEXT NOT NULL,
     related_user_id BIGINT,
+    order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -142,6 +143,7 @@ CREATE INDEX IF NOT EXISTS idx_orders_code ON orders(order_code);
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_orders_waiting_codes ON orders(item_id, created_at ASC, id ASC) WHERE status = 'paid' AND delivery_status = 'waiting_codes';
 CREATE INDEX IF NOT EXISTS idx_bonus_tx_user_id ON bonus_transactions(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_bonus_tx_order_id ON bonus_transactions(order_id) WHERE order_id IS NOT NULL;
 
 ALTER TABLE bot_settings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE users ENABLE ROW LEVEL SECURITY;

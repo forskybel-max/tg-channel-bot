@@ -127,6 +127,46 @@ async def run_smoke() -> None:
         found = await db.search_catalog_items("Gemini")
         assert len(found) == 1 and found[0]["id"] == digital_id
 
+        # 12. Начисление бонусов только после фактической выдачи и откат при отмене
+        await db.upsert_user(user_id=999002, username="buyer2", full_name="Buyer Two")
+        # Пока заказ o_a2 в waiting_codes — бонусы НЕ начисляются
+        o_a2, _ = await db.create_order(999002, acc_id, "stars", 100, "XTR", quantity=1)
+        ord_a2, _ = await db.complete_order_atomically(o_a2)
+        assert ord_a2 and ord_a2["delivery_status"] == "waiting_codes"
+        res_wait = await db.process_purchase_bonuses(999002, order_id=o_a2)
+        assert res_wait == {}, f"Expected no bonus on waiting_codes, got {res_wait}"
+
+        # Пополняем склад (2 аккаунта для o_a и o_a2) -> заказы переходят в delivered
+        await db.add_stock_items(acc_id, ["acc1:pass1", "acc2:pass2"])
+        ful = await db.fulfill_waiting_orders_for_item(acc_id)
+        assert len(ful["fulfilled"]) == 2
+
+        # Теперь бонус за 1-ю покупку начисляется (+20) и идемпотентен при повторе
+        res_deliv = await db.process_purchase_bonuses(999002, order_id=o_a2)
+        assert res_deliv.get("buyer_bonus") == 20
+        res_dup = await db.process_purchase_bonuses(999002, order_id=o_a2)
+        assert res_dup == {}
+
+        # Вторая покупка (+5 -> итого 25, paid_orders_count=2)
+        o_d2, _ = await db.create_order(999002, digital_id, "stars", 50, "XTR", quantity=1)
+        await db.complete_order_atomically(o_d2)
+        res_second = await db.process_purchase_bonuses(999002, order_id=o_d2)
+        assert res_second.get("buyer_bonus") == 5
+        u2 = await db.get_user(999002)
+        assert u2 and u2["bonus_stars"] == 25 and u2["paid_orders_count"] == 2
+
+        # Отмена ПЕРВОГО заказа оставляет покупателю 20 бонусов за оставшуюся 1 покупку (снимает 5)
+        ref1 = await db.refund_waiting_order(o_a2, admin_id=1, allow_delivered=True)
+        assert ref1 and ref1["revoked_bonuses"]["buyer_clawback"] == 5
+        u2_after1 = await db.get_user(999002)
+        assert u2_after1 and u2_after1["bonus_stars"] == 20 and u2_after1["paid_orders_count"] == 1
+
+        # Отмена оставшегося заказа снимает последние 20 бонусов -> 0 бонусов, 0 покупок
+        ref2 = await db.refund_waiting_order(o_d2, admin_id=1, allow_delivered=True)
+        assert ref2 and ref2["revoked_bonuses"]["buyer_clawback"] == 20
+        u2_after2 = await db.get_user(999002)
+        assert u2_after2 and u2_after2["bonus_stars"] == 0 and u2_after2["paid_orders_count"] == 0
+
         print("DB SMOKE TESTS PASSED!")
     finally:
         await db.close()

@@ -984,6 +984,8 @@ def setup_user_router(config: Config, db: Database) -> Router:
             "self_repeat_buy": "Кэшбэк за покупку",
             "spend_bonus": "Обмен бонусов на товар",
             "order_refund": "Возврат за отменённый заказ",
+            "order_cancel_clawback": "Отмена кэшбэка (возврат заказа)",
+            "ref_cancel_clawback": "Отмена реф. бонуса (возврат заказа)",
             "admin_adjust": "Начисление администратором",
         }
 
@@ -994,7 +996,10 @@ def setup_user_router(config: Config, db: Database) -> Router:
             for tx in txs:
                 amt = int(tx["amount"])
                 sign = f"+{amt}" if amt > 0 else str(amt)
-                r_label = reason_labels.get(tx["reason"], tx["reason"])
+                if tx["reason"] == "admin_adjust" and amt < 0:
+                    r_label = "Корректировка бонусов"
+                else:
+                    r_label = reason_labels.get(tx["reason"], tx["reason"])
                 dt = (
                     tx["created_at"].strftime("%d.%m %H:%M")
                     if tx.get("created_at")

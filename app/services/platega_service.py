@@ -202,7 +202,9 @@ async def finalize_platega_order(
             if completed.get("item_id")
             else None
         )
-        buyer_bonus = await notify_purchase_bonuses(bot, db, user_id)
+        buyer_bonus = await notify_purchase_bonuses(
+            bot, db, user_id, order_id=order_id
+        )
         if item:
             try:
                 await deliver_item_content(

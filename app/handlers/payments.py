@@ -63,12 +63,17 @@ def _strip_html(raw: str) -> str:
     return clean or "Оплата цифрового товара"
 
 
-async def notify_purchase_bonuses(bot: Bot, db: Database, buyer_id: int) -> int:
+async def notify_purchase_bonuses(
+    bot: Bot,
+    db: Database,
+    buyer_id: int,
+    order_id: int | None = None,
+) -> int:
     """
-    Начисляет бонусы за покупку рефереру и самому покупателю.
+    Начисляет бонусы за фактически выданную покупку рефереру и самому покупателю.
     Возвращает количество бонусных звёзд, начисленных покупателю (чтобы показать в карточке заказа).
     """
-    res = await db.process_purchase_bonuses(buyer_id)
+    res = await db.process_purchase_bonuses(buyer_id, order_id=order_id)
     if not res:
         return 0
 
@@ -431,7 +436,9 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         completed, keys = await db.complete_order_atomically(order_id)
         delivery_status = str((completed or {}).get("delivery_status") or "delivered")
         missing_count = int((completed or {}).get("missing_count") or 0)
-        buyer_bonus = await notify_purchase_bonuses(bot, db, user.id)
+        buyer_bonus = await notify_purchase_bonuses(
+            bot, db, user.id, order_id=order_id
+        )
 
         if item:
             await deliver_item_content(
@@ -870,7 +877,9 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         item = await db.get_item(int(completed["item_id"])) if completed.get("item_id") else None
         delivery_status = str(completed.get("delivery_status") or "delivered")
         missing_count = int(completed.get("missing_count") or 0)
-        buyer_bonus = await notify_purchase_bonuses(bot, db, call.from_user.id)
+        buyer_bonus = await notify_purchase_bonuses(
+            bot, db, call.from_user.id, order_id=int(completed["id"])
+        )
         if item:
             await deliver_item_content(
                 bot,
@@ -975,7 +984,9 @@ def setup_payments_router(config: Config, db: Database) -> Router:
 
         delivery_status = str(info.get("delivery_status") or "delivered")
         missing_count = int(info.get("missing_count") or 0)
-        buyer_bonus = await notify_purchase_bonuses(bot, db, call.from_user.id)
+        buyer_bonus = await notify_purchase_bonuses(
+            bot, db, call.from_user.id, order_id=int(info["order_id"])
+        )
         await deliver_item_content(
             bot,
             call.message.chat.id,
