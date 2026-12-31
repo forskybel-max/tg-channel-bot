@@ -17,7 +17,13 @@ from app.handlers.admin import (
     select_compact_photo_size,
     send_with_retry,
 )
-from app.handlers.user import format_item_card_text, html_visible_utf16_len, render_screen
+from app.handlers.user import (
+    _is_ny_deeplink,
+    _parse_ref_id,
+    format_item_card_text,
+    html_visible_utf16_len,
+    render_screen,
+)
 from app.keyboards import (
     build_admin_item_manage_kb,
     build_admin_item_opts_kb,
@@ -30,12 +36,14 @@ from app.keyboards import (
     build_catalog_kb,
     build_checkout_kb,
     build_exchange_kb,
+    build_exchange_skills_kb,
     build_invoice_kb,
     build_item_card_kb,
     build_main_menu_kb,
     build_my_items_kb,
     build_profile_kb,
     build_wizard_preview_kb,
+    split_exchange_items,
 )
 from app.product_types import (
     allows_quantity,
@@ -775,14 +783,46 @@ class VisualStyleAndEmojiTests(unittest.TestCase):
             "price_bonus_stars": 2,
             "icon_emoji_id": "5281032409238776435",
         }
+        gpt_item = {
+            "id": 31,
+            "title": "ChatGPT Plus ApplePay — 1 месяц",
+            "category_title": "ChatGPT",
+            "stock_mode": "accounts",
+            "is_paid": True,
+            "price_bonus_stars": 100,
+        }
+        gemini_item = {
+            "id": 18,
+            "title": "Google AI Plus - 12 месяцев (link)",
+            "category_title": "Google AI",
+            "stock_mode": "links",
+            "is_paid": True,
+            "price_bonus_stars": 30,
+        }
         my_kb = build_my_items_kb([skill_item], [], use_ce=True)
         btn = my_kb.inline_keyboard[0][0]
         self.assertEqual(btn.text, "[Скилл] Cartoon 3D Pro")
         self.assertEqual(btn.icon_custom_emoji_id, "5281032409238776435")
 
-        ex_kb = build_exchange_kb([skill_item], user_bonus=5, use_ce=True)
-        ex_btn = ex_kb.inline_keyboard[1][0]
-        self.assertIn("[Скилл] Cartoon 3D Pro", ex_btn.text)
+        subs, skills = split_exchange_items([skill_item, gemini_item, gpt_item])
+        self.assertEqual([it["id"] for it in subs], [18, 31])
+        self.assertEqual([it["id"] for it in skills], [29])
+
+        ex_kb = build_exchange_kb([skill_item, gemini_item, gpt_item], user_bonus=5, use_ce=True)
+        # Row 0: invite friends, Row 1: Gemini 30, Row 2: ChatGPT 100, Row 3: Skills folder, Row 4: back
+        self.assertEqual(len(ex_kb.inline_keyboard), 5)
+        self.assertIn("Google AI Plus", ex_kb.inline_keyboard[1][0].text)
+        self.assertEqual(ex_kb.inline_keyboard[1][0].callback_data, "item:view:18:ex")
+        self.assertIn("ChatGPT Plus", ex_kb.inline_keyboard[2][0].text)
+        self.assertEqual(ex_kb.inline_keyboard[2][0].callback_data, "item:view:31:ex")
+        self.assertIn("ИИ-Скиллы (1 шт.) • от 2 бонусов", ex_kb.inline_keyboard[3][0].text)
+        self.assertEqual(ex_kb.inline_keyboard[3][0].callback_data, "nav:exchange:skills")
+
+        sk_kb = build_exchange_skills_kb([skill_item], use_ce=True)
+        sk_btn = sk_kb.inline_keyboard[0][0]
+        self.assertIn("Cartoon 3D Pro • 2 бонуса", sk_btn.text)
+        self.assertEqual(sk_btn.callback_data, "item:view:29:ex_sk")
+        self.assertEqual(sk_btn.icon_custom_emoji_id, "5281032409238776435")
 
     def test_user_keyboards_clean_return_arrow_and_primary_style(self) -> None:
         sample_item = {
@@ -830,15 +870,37 @@ class VisualStyleAndEmojiTests(unittest.TestCase):
         ref_cbs = [b.callback_data for r in build_admin_ref_settings_kb(BASE_SETTINGS).inline_keyboard for b in r if b.callback_data]
         self.assertIn("adm:set_photo:exchange_photo_id", ref_cbs)
         self.assertIn("adm:set_photo:bonus_banner_photo_id", ref_cbs)
+        self.assertIn("adm:set_photo:share_card_photo_id", ref_cbs)
 
-    def test_bonus_share_uses_bonuses_not_stars(self) -> None:
-        kb = build_bonus_system_kb("https://t.me/bot?start=ref_1", use_ce=True)
-        share_url = kb.inline_keyboard[0][1].url or ""
+    def test_bonus_share_and_new_year_buttons(self) -> None:
+        kb_fb = build_bonus_system_kb("https://t.me/bot?start=ny_ref_1", use_ce=True, inline_enabled=False)
+        self.assertEqual(kb_fb.inline_keyboard[0][0].style, ButtonStyle.SUCCESS)
+        share_url = kb_fb.inline_keyboard[1][0].url or ""
         import urllib.parse
         decoded = urllib.parse.unquote(share_url).lower()
         self.assertIn("бонусы", decoded)
         self.assertNotIn("звёзд", decoded)
         self.assertNotIn("звезд", decoded)
+
+        kb_inl = build_bonus_system_kb("https://t.me/bot?start=ny_ref_1", use_ce=True, inline_enabled=True)
+        chosen = kb_inl.inline_keyboard[1][0].switch_inline_query_chosen_chat
+        self.assertIsNotNone(chosen)
+        self.assertEqual(chosen.query, "ny")
+
+        main_kb = build_main_menu_kb(True, False, "https://t.me/test", use_ce=True)
+        ny_btns = [b for r in main_kb.inline_keyboard for b in r if b.callback_data == "nav:exchange"]
+        self.assertEqual(len(ny_btns), 1)
+        self.assertEqual(ny_btns[0].text, "Новогодняя раздача")
+        self.assertEqual(ny_btns[0].style, ButtonStyle.DANGER)
+        self.assertEqual(ny_btns[0].icon_custom_emoji_id, CUSTOM_EMOJI_MAP["gift"][0])
+
+        self.assertEqual(_parse_ref_id("ref_12345"), 12345)
+        self.assertEqual(_parse_ref_id("ny_ref_98765"), 98765)
+        self.assertIsNone(_parse_ref_id("ny"))
+        self.assertTrue(_is_ny_deeplink("ny"))
+        self.assertTrue(_is_ny_deeplink("exchange"))
+        self.assertTrue(_is_ny_deeplink("ny_ref_98765"))
+        self.assertFalse(_is_ny_deeplink("ref_12345"))
 
 
 class PlategaIntegrationTests(unittest.IsolatedAsyncioTestCase):

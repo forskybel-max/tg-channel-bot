@@ -14,7 +14,11 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InlineQuery,
+    InlineQueryResultArticle,
+    InlineQueryResultCachedPhoto,
     InputMediaPhoto,
+    InputTextMessageContent,
     Message,
     TelegramObject,
 )
@@ -39,6 +43,7 @@ from app.keyboards import (
     build_cancel_kb,
     build_catalog_kb,
     build_exchange_kb,
+    build_exchange_skills_kb,
     build_item_card_kb,
     build_legal_docs_row,
     build_main_menu_kb,
@@ -48,6 +53,7 @@ from app.keyboards import (
     format_item_context_label,
     format_price_badge,
     make_btn,
+    split_exchange_items,
 )
 from app.product_types import is_stock_based, mode_of
 from app.services.delivery import deliver_item_content
@@ -84,11 +90,17 @@ class UserStates(StatesGroup):
 
 
 def _parse_ref_id(payload: str) -> int | None:
-    if payload.startswith("ref_"):
-        raw = payload[len("ref_") :].strip()
-        if raw.isdigit():
-            return int(raw)
+    for prefix in ("ny_ref_", "ref_"):
+        if payload.startswith(prefix):
+            raw = payload[len(prefix) :].strip()
+            if raw.isdigit():
+                return int(raw)
     return None
+
+
+def _is_ny_deeplink(payload: str) -> bool:
+    p = (payload or "").strip()
+    return p in ("ny", "exchange", "event") or p.startswith("ny_ref_")
 
 
 def _build_progress_bar(current: int, target: int) -> tuple[str, int]:
@@ -201,11 +213,12 @@ class SubscriptionGateMiddleware(BaseMiddleware):
                 if not is_sub:
                     settings = await self.db.get_all_settings()
                     use_ce = settings.get("use_custom_emoji", "1") == "1"
-                    retry_target = (
-                        payload
-                        if payload.startswith("item_") and len(payload) < 32
-                        else "home"
-                    )
+                    if payload.startswith("item_") and len(payload) < 32:
+                        retry_target = payload
+                    elif _is_ny_deeplink(payload):
+                        retry_target = "ny"
+                    else:
+                        retry_target = "home"
                     await render_screen(
                         event,
                         _format_sub_gate_text(settings),
@@ -242,9 +255,12 @@ class SubscriptionGateMiddleware(BaseMiddleware):
                 use_ce = settings.get("use_custom_emoji", "1") == "1"
                 retry_target = "home"
                 if cb_data.startswith(("item:view:", "item:claim:")):
-                    raw_id = cb_data.split(":")[-1]
+                    cb_parts = cb_data.split(":")
+                    raw_id = cb_parts[2] if len(cb_parts) >= 3 else ""
                     if raw_id.isdigit():
                         retry_target = f"item_{raw_id}"
+                elif cb_data.startswith("nav:exchange"):
+                    retry_target = "ny"
 
                 await render_screen(
                     event,
@@ -495,13 +511,22 @@ def setup_user_router(config: Config, db: Database) -> Router:
     router.message.middleware(sub_mw)
     router.callback_query.middleware(sub_mw)
     cached_bot_username = ""
+    cached_inline_enabled = False
+    cached_bot_info_ts = 0.0
 
-    async def get_bot_username(bot: Bot) -> str:
-        nonlocal cached_bot_username
-        if not cached_bot_username:
+    async def get_bot_info(bot: Bot) -> tuple[str, bool]:
+        nonlocal cached_bot_username, cached_inline_enabled, cached_bot_info_ts
+        now = time.monotonic()
+        if not cached_bot_username or (now - cached_bot_info_ts) > 300.0:
             me = await bot.get_me()
             cached_bot_username = me.username or ""
-        return cached_bot_username
+            cached_inline_enabled = bool(getattr(me, "supports_inline_queries", False))
+            cached_bot_info_ts = now
+        return cached_bot_username, cached_inline_enabled
+
+    async def get_bot_username(bot: Bot) -> str:
+        uname, _ = await get_bot_info(bot)
+        return uname
 
     async def show_home(event: Message | CallbackQuery, user_id: int) -> None:
         settings = await db.get_all_settings()
@@ -552,6 +577,7 @@ def setup_user_router(config: Config, db: Database) -> Router:
         bot: Bot,
         user_id: int,
         item: dict[str, Any],
+        back_override: str = "",
     ) -> None:
         settings = await db.get_all_settings()
         has_access = await db.has_access(user_id, item["id"])
@@ -559,7 +585,9 @@ def setup_user_router(config: Config, db: Database) -> Router:
         user_bonus = int(u["bonus_stars"]) if u else 0
         bot_uname = await get_bot_username(bot) if user_id in config.admin_ids else ""
 
-        if item.get("category_id"):
+        if back_override:
+            back_cb = back_override
+        elif item.get("category_id"):
             sec = "shop" if item.get("is_paid") else "guides"
             back_cb = f"cat:{sec}:{item['category_id']}:0"
         else:
@@ -626,6 +654,10 @@ def setup_user_router(config: Config, db: Database) -> Router:
         parts = (call.data or "").split(":", maxsplit=2)
         target = parts[2] if len(parts) == 3 else "home"
 
+        if target == "ny":
+            await show_exchange(call, call.from_user.id)
+            return
+
         if target.startswith("item_") and call.message:
             raw_id = target[len("item_") :]
             if raw_id.isdigit():
@@ -659,6 +691,9 @@ def setup_user_router(config: Config, db: Database) -> Router:
                 )
                 if handled:
                     return
+        if _is_ny_deeplink(payload):
+            await show_exchange(message, user.id)
+            return
 
         await show_home(message, user.id)
 
@@ -845,7 +880,7 @@ def setup_user_router(config: Config, db: Database) -> Router:
         u = await db.get_user(uid)
         owned = await db.get_user_items(uid)
         bot_uname = await get_bot_username(bot)
-        ref_link = f"https://t.me/{bot_uname}?start=ref_{uid}"
+        ref_link = f"https://t.me/{bot_uname}?start=ny_ref_{uid}"
 
         bal_cents = int(u["balance_cents"]) if u else 0
         bonus_stars = int(u["bonus_stars"]) if u else 0
@@ -881,69 +916,77 @@ def setup_user_router(config: Config, db: Database) -> Router:
         settings = await db.get_all_settings()
         use_ce = settings.get("use_custom_emoji", "1") == "1"
         u = await db.get_user(uid)
-        bot_uname = await get_bot_username(bot)
-        ref_link = f"https://t.me/{bot_uname}?start=ref_{uid}"
+        bot_uname, inline_enabled = await get_bot_info(bot)
+        ref_link = f"https://t.me/{bot_uname}?start=ny_ref_{uid}"
 
         bonus_stars = int(u["bonus_stars"]) if u else 0
         refs_cnt = int(u["referrals_count"]) if u else 0
 
         r_join = settings.get("ref_join_bonus", "1")
-        r_first = settings.get("ref_first_buy_bonus", "15")
+        r_first = settings.get("ref_first_buy_bonus", "10")
         r_rep = settings.get("ref_repeat_buy_bonus", "5")
-        s_first = settings.get("self_first_buy_bonus", "20")
+        s_first = settings.get("self_first_buy_bonus", "12")
         s_rep = settings.get("self_repeat_buy_bonus", "5")
         banner_id = settings.get("bonus_banner_photo_id", "").strip()
 
         star_ic = ce("star", use_ce)
+        b_word = plural_ru(bonus_stars, ("бонус", "бонуса", "бонусов"))
         text = (
-            f"{ce('sparkle', use_ce)} <b>Приглашай друзей — получай бонусы</b>\n\n"
-            f"{ce('pink_bags', use_ce)} <b>Покупай сам</b>\n"
-            f"▪ Первая покупка → <b>{s_first}</b> {star_ic}\n"
-            f"▪ Каждая следующая → <b>{s_rep}</b> {star_ic}\n\n"
-            f"{ce('users', use_ce)} <b>Приглашай друзей</b>\n"
-            f"▪ Новый друг по ссылке → <b>{r_join}</b> {star_ic}\n"
-            f"▪ Его первая покупка → <b>{r_first}</b> {star_ic}\n"
-            f"▪ Его следующие покупки → <b>по {r_rep}</b> {star_ic} <b>тебе и другу</b>\n\n"
-            f"<i>Количество бонусов зависит от активности</i>\n\n"
+            f"{ce('gift', use_ce)} <b>Приглашай друзей — забирай подписки!</b>\n\n"
+            "За каждого друга, который впервые перейдёт по твоей ссылке и подпишется на канал, "
+            f"ты сразу получишь <b>+{r_join}</b> {star_ic}.\n\n"
+            f"{ce('sparkle', use_ce)} <b>Дополнительные бонусы за покупки:</b>\n"
+            f"▪ Твоя 1-я покупка → <b>+{s_first}</b> {star_ic} (далее <b>+{s_rep}</b> {star_ic})\n"
+            f"▪ 1-я покупка друга → <b>+{r_first}</b> {star_ic} (далее <b>+{r_rep}</b> {star_ic})\n\n"
+            "<i>Никакого рандома: накопил бонусы — сразу обменял на ChatGPT Plus, Google AI (Gemini) или Pro-скиллы!</i>\n\n"
             f"{ce('link', use_ce)} <b>Твоя ссылка:</b>\n"
             f"{ref_link}\n"
             f"{'─' * 22}\n"
-            f"{ce('user', use_ce)} <b>Приглашено друзей: {refs_cnt}</b>\n"
-            f"{star_ic} <b>Твой баланс: {bonus_stars}</b>"
+            f"{ce('users', use_ce)} <b>Подтверждено друзей: {refs_cnt}</b>\n"
+            f"{star_ic} <b>Твой баланс: {bonus_stars} {b_word}</b>"
         )
         await render_screen(
             call,
             text,
-            build_bonus_system_kb(ref_link=ref_link, use_ce=use_ce),
+            build_bonus_system_kb(
+                ref_link=ref_link,
+                use_ce=use_ce,
+                inline_enabled=inline_enabled,
+            ),
             photo_id=banner_id,
         )
 
-    @router.callback_query(F.data == "nav:exchange")
-    async def cb_exchange(call: CallbackQuery) -> None:
-        await call.answer()
-        uid = call.from_user.id
+    async def show_exchange(event: Message | CallbackQuery, uid: int) -> None:
         settings = await db.get_all_settings()
         use_ce = settings.get("use_custom_emoji", "1") == "1"
         u = await db.get_user(uid)
         bonus_stars = int(u["bonus_stars"]) if u else 0
         items = await db.get_bonus_exchange_items()
+        sub_items, skill_items = split_exchange_items(items)
+        r_join = settings.get("ref_join_bonus", "1")
 
         star_ic = ce("star", use_ce)
         if items:
-            reward_lines = [f"{ce('gift', use_ce)} <b>ДОСТУПНЫЕ НАГРАДЫ:</b>"]
-            costs: list[int] = []
-            for it in items[:10]:
+            reward_lines = [f"{ce('gift', use_ce)} <b>ГЛАВНЫЕ ПОДАРКИ РАЗДАЧИ:</b>"]
+            all_costs: list[int] = [int(it.get("price_bonus_stars") or 0) for it in items]
+            for it in sub_items[:6]:
                 c = int(it.get("price_bonus_stars") or 0)
-                costs.append(c)
                 reward_lines.append(
-                    f"▪ <b>{c}</b> {star_ic} — <i>{html.escape(format_item_context_label(it))}</i>"
+                    f"▪ <b>{c}</b> {star_ic} — <b>{html.escape(str(it.get('title') or ''))}</b>"
+                )
+            if skill_items:
+                sk_costs = [int(it.get("price_bonus_stars") or 0) for it in skill_items]
+                min_sk, max_sk = min(sk_costs), max(sk_costs)
+                range_str = f"{min_sk}–{max_sk}" if min_sk != max_sk else str(min_sk)
+                reward_lines.append(
+                    f"▪ <b>{range_str}</b> {star_ic} — <i>Закрытые ИИ-скиллы ({len(skill_items)} шт. в папке ниже)</i>"
                 )
             quote_block = "<blockquote>" + "\n".join(reward_lines) + "</blockquote>"
-            higher_costs = [c for c in costs if c > bonus_stars]
-            target_cost = min(higher_costs) if higher_costs else max(costs)
+            higher_costs = [c for c in all_costs if c > bonus_stars]
+            target_cost = min(higher_costs) if higher_costs else max(all_costs)
         else:
             quote_block = (
-                f"<blockquote>{ce('gift', use_ce)} <b>ДОСТУПНЫЕ НАГРАДЫ:</b>\n"
+                f"<blockquote>{ce('gift', use_ce)} <b>ГЛАВНЫЕ ПОДАРКИ РАЗДАЧИ:</b>\n"
                 f"▪ <i>Скоро здесь появятся награды за бонусы!</i></blockquote>"
             )
             target_cost = 100
@@ -951,21 +994,64 @@ def setup_user_router(config: Config, db: Database) -> Router:
         bar_str, pct = _build_progress_bar(bonus_stars, target_cost)
 
         text = (
-            f"{ce('trophy', use_ce)} <b>Твои бонусы — твои награды</b>\n\n"
-            "<i>Копи бонусы за покупки и приглашения друзей, а здесь обменивай их на доступы и закрытые материалы.</i>\n\n"
+            f"{ce('gift', use_ce)} <b>Новогодняя раздача подарков</b>\n\n"
+            "Без рандома и ожидания итогов: приглашай друзей, копи бонусы и сразу меняй их на ИИ-подписки и скиллы!\n\n"
             f"{quote_block}\n\n"
-            "<b>Заглядывай чаще:</b> будем добавлять новые награды и обновлять предложения\n"
+            f"{ce('users', use_ce)} <b>Как копить:</b> <b>+{r_join}</b> {star_ic} за каждого друга по ссылке и кэшбэк за покупки\n"
             f"{'─' * 22}\n"
-            f"{star_ic} <b>Ваш баланс: {bonus_stars} / {target_cost} бонусов</b>\n"
+            f"{star_ic} <b>Твой баланс: {bonus_stars} / {target_cost} бонусов</b>\n"
             f"<code>{bar_str}</code> {pct}%"
         )
 
         exchange_banner = settings.get("exchange_photo_id", "").strip()
         await render_screen(
-            call,
+            event,
             text,
             build_exchange_kb(items=items, user_bonus=bonus_stars, use_ce=use_ce),
             photo_id=exchange_banner,
+        )
+
+    @router.callback_query(F.data == "nav:exchange")
+    async def cb_exchange(call: CallbackQuery) -> None:
+        await call.answer()
+        await show_exchange(call, call.from_user.id)
+
+    @router.callback_query(F.data == "nav:exchange:skills")
+    async def cb_exchange_skills(call: CallbackQuery) -> None:
+        await call.answer()
+        uid = call.from_user.id
+        settings = await db.get_all_settings()
+        use_ce = settings.get("use_custom_emoji", "1") == "1"
+        u = await db.get_user(uid)
+        bonus_stars = int(u["bonus_stars"]) if u else 0
+        items = await db.get_bonus_exchange_items()
+        _, skill_items = split_exchange_items(items)
+
+        star_ic = ce("star", use_ce)
+        b_word = plural_ru(bonus_stars, ("бонус", "бонуса", "бонусов"))
+        text = (
+            f"{ce('skill_cat', use_ce)} <b>ИИ-Скиллы за бонусы</b>\n\n"
+            "Закрытые материалы и готовые пайплайны по монтажу, 3D и анимации — "
+            "отличный быстрый подарок уже за первых 2–5 друзей!\n\n"
+            f"{star_ic} <b>Твой баланс: {bonus_stars} {b_word}</b>\n"
+            f"Выберите скилл ниже {ce('arrow_down', use_ce)}"
+        )
+        skills_cat = None
+        for cat in await db.get_categories(
+            section="shop", only_with_active_items=False, include_hidden=True
+        ):
+            if str(cat.get("title") or "").strip().lower() == "скиллы":
+                skills_cat = cat
+                break
+        banner = (
+            str((skills_cat or {}).get("banner_photo_id") or "").strip()
+            or settings.get("exchange_photo_id", "").strip()
+        )
+        await render_screen(
+            call,
+            text,
+            build_exchange_skills_kb(skill_items=skill_items, use_ce=use_ce),
+            photo_id=banner,
         )
 
     @router.callback_query(F.data == "nav:bonus_history")
@@ -1037,18 +1123,27 @@ def setup_user_router(config: Config, db: Database) -> Router:
 
     @router.callback_query(F.data.startswith("item:view:"))
     async def cb_item_view(call: CallbackQuery, bot: Bot) -> None:
-        raw_id = (call.data or "").split(":")[-1]
-        if not raw_id.isdigit():
+        parts = (call.data or "").split(":")
+        if len(parts) < 3 or not parts[2].isdigit():
             await call.answer()
             return
-        item = await db.get_item(int(raw_id))
+        origin = parts[3] if len(parts) >= 4 else ""
+        back_override = ""
+        if origin == "ex":
+            back_override = "nav:exchange"
+        elif origin == "ex_sk":
+            back_override = "nav:exchange:skills"
+
+        item = await db.get_item(int(parts[2]))
         if not item or (
             not item.get("is_active") and call.from_user.id not in config.admin_ids
         ):
             await call.answer("Материал недоступен", show_alert=True)
             return
         await call.answer()
-        await show_item_card(call, bot, call.from_user.id, item)
+        await show_item_card(
+            call, bot, call.from_user.id, item, back_override=back_override
+        )
 
     @router.callback_query(F.data.startswith("item:instr:"))
     async def cb_item_instr(call: CallbackQuery) -> None:
@@ -1325,6 +1420,103 @@ def setup_user_router(config: Config, db: Database) -> Router:
                     ]
                 ]
             ),
+        )
+
+    @router.inline_query()
+    async def handle_inline_share_card(
+        inline_query: InlineQuery, bot: Bot
+    ) -> None:
+        uid = inline_query.from_user.id
+        bot_uname = await get_bot_username(bot)
+        ref_link = f"https://t.me/{bot_uname}?start=ny_ref_{uid}"
+        settings = await db.get_all_settings()
+        card_photo_id = (
+            settings.get("share_card_photo_id", "").strip()
+            or settings.get("exchange_photo_id", "").strip()
+            or settings.get("bonus_banner_photo_id", "").strip()
+        )
+
+        card_caption = (
+            "🎅 <b>Новогодняя раздача ИИ-подписок!</b>\n\n"
+            "🎁 <b>НейроАдмин</b> раздаёт подписки <b>ChatGPT Plus</b>, "
+            "<b>Google AI (Gemini на 12 мес.)</b> и закрытые <b>Pro-скиллы</b> абсолютно бесплатно!\n\n"
+            "<blockquote>▪ Без рандома и ожидания итогов\n"
+            "▪ Накопил бонусы за друзей — сразу забрал подарок\n"
+            "▪ Бесплатные гайды по ИИ сразу после входа</blockquote>\n\n"
+            "👋 <i>Залетай по кнопке ниже и забирай свой новогодний подарок ⬇️</i>"
+        )
+        card_kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="🎁 Забрать подарок",
+                        url=ref_link,
+                        style=ButtonStyle.DANGER,
+                    )
+                ]
+            ]
+        )
+        plain_kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🎁 Забрать подарок", url=ref_link)]
+            ]
+        )
+
+        if card_photo_id:
+            try:
+                await inline_query.answer(
+                    results=[
+                        InlineQueryResultCachedPhoto(
+                            id=f"ny_photo_{uid}",
+                            photo_file_id=card_photo_id,
+                            title="🎁 Поделиться новогодней карточкой",
+                            description="Отправить карточку раздачи ChatGPT Plus и Gemini с твоей ссылкой",
+                            caption=card_caption,
+                            parse_mode="HTML",
+                            reply_markup=card_kb,
+                        )
+                    ],
+                    cache_time=5,
+                    is_personal=True,
+                )
+                return
+            except TelegramBadRequest:
+                try:
+                    await inline_query.answer(
+                        results=[
+                            InlineQueryResultCachedPhoto(
+                                id=f"ny_photo_fb_{uid}",
+                                photo_file_id=card_photo_id,
+                                title="🎁 Поделиться новогодней карточкой",
+                                description="Отправить карточку раздачи с твоей ссылкой",
+                                caption=card_caption,
+                                parse_mode="HTML",
+                                reply_markup=plain_kb,
+                            )
+                        ],
+                        cache_time=5,
+                        is_personal=True,
+                    )
+                    return
+                except TelegramBadRequest:
+                    pass
+
+        await inline_query.answer(
+            results=[
+                InlineQueryResultArticle(
+                    id=f"ny_art_{uid}",
+                    title="🎁 Поделиться новогодней карточкой",
+                    description="Отправить приглашение в новогоднюю раздачу ChatGPT Plus и Gemini",
+                    input_message_content=InputTextMessageContent(
+                        message_text=card_caption,
+                        parse_mode="HTML",
+                        disable_web_page_preview=True,
+                    ),
+                    reply_markup=plain_kb,
+                )
+            ],
+            cache_time=5,
+            is_personal=True,
         )
 
     return router

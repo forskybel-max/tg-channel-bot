@@ -6,6 +6,7 @@ from aiogram.types import (
     DisabledButton,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    SwitchInlineQueryChosenChat,
 )
 
 from app.config import Config, PRIVACY_POLICY_URL, SUPPORT_URL, TERMS_OF_SERVICE_URL
@@ -163,11 +164,12 @@ def build_main_menu_kb(
     rows.append(
         [
             _btn(
-                text="Обмен бонусов",
-                emoji_key="exchange",
-                fallback_prefix="💱",
+                text="Новогодняя раздача",
+                emoji_key="gift",
+                fallback_prefix="🎁",
                 use_ce=use_ce,
                 callback_data="nav:exchange",
+                style=ButtonStyle.DANGER,
             )
         ]
     )
@@ -265,11 +267,12 @@ def build_profile_kb(use_ce: bool = True, enable_balance: bool = True) -> Inline
             ],
             [
                 _btn(
-                    text="Обмен бонусов",
-                    emoji_key="exchange",
-                    fallback_prefix="💱",
+                    text="Новогодняя раздача",
+                    emoji_key="gift",
+                    fallback_prefix="🎁",
                     use_ce=use_ce,
                     callback_data="nav:exchange",
+                    style=ButtonStyle.DANGER,
                 ),
                 _btn(
                     text="Бонусная система",
@@ -302,12 +305,43 @@ def build_profile_kb(use_ce: bool = True, enable_balance: bool = True) -> Inline
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def build_bonus_system_kb(ref_link: str, use_ce: bool = True) -> InlineKeyboardMarkup:
-    share_text = "Забирай бесплатные гайды по ИИ и бонусы в боте!"
+def build_bonus_system_kb(
+    ref_link: str,
+    use_ce: bool = True,
+    inline_enabled: bool = False,
+) -> InlineKeyboardMarkup:
+    share_text = (
+        "🎁 Новогодняя раздача ИИ-подписок! Забирай ChatGPT Plus, Google AI (Gemini) "
+        "и бесплатные гайды по ИИ за бонусы в боте!"
+    )
     share_url = (
         f"https://t.me/share/url?url={urllib.parse.quote(ref_link)}"
         f"&text={urllib.parse.quote(share_text)}"
     )
+    if inline_enabled:
+        share_btn = _btn(
+            text="Поделиться карточкой",
+            emoji_key="outbox",
+            fallback_prefix="📤",
+            use_ce=use_ce,
+            switch_inline_query_chosen_chat=SwitchInlineQueryChosenChat(
+                query="ny",
+                allow_user_chats=True,
+                allow_group_chats=True,
+                allow_channel_chats=True,
+            ),
+            style=ButtonStyle.PRIMARY,
+        )
+    else:
+        share_btn = _btn(
+            text="Поделиться карточкой",
+            emoji_key="outbox",
+            fallback_prefix="📤",
+            use_ce=use_ce,
+            url=share_url,
+            style=ButtonStyle.PRIMARY,
+        )
+
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -317,22 +351,18 @@ def build_bonus_system_kb(ref_link: str, use_ce: bool = True) -> InlineKeyboardM
                     fallback_prefix="🔗",
                     use_ce=use_ce,
                     copy_text=CopyTextButton(text=ref_link),
-                ),
-                _btn(
-                    text="Поделиться",
-                    emoji_key="outbox",
-                    fallback_prefix="📤",
-                    use_ce=use_ce,
-                    url=share_url,
-                ),
+                    style=ButtonStyle.SUCCESS,
+                )
             ],
+            [share_btn],
             [
                 _btn(
-                    text="Обменять бонусы",
-                    emoji_key="exchange",
-                    fallback_prefix="💱",
+                    text="Новогодняя раздача",
+                    emoji_key="gift",
+                    fallback_prefix="🎁",
                     use_ce=use_ce,
                     callback_data="nav:exchange",
+                    style=ButtonStyle.DANGER,
                 )
             ],
             [
@@ -371,33 +401,101 @@ def format_item_context_label(item: dict[str, Any]) -> str:
     return title
 
 
+def is_skill_exchange_item(item: dict[str, Any]) -> bool:
+    """Определяет, относится ли бонусный товар к папке «ИИ-Скиллы», чтобы не смешивать их с подписками."""
+    cat_title = str(item.get("category_title") or "").strip().lower()
+    if cat_title == "скиллы":
+        return True
+    title_l = str(item.get("title") or "").strip().lower()
+    if is_digital(item) and any(
+        kw in title_l
+        for kw in (
+            "скилл",
+            "skill",
+            "reels",
+            "blender",
+            "voxel",
+            "vox",
+            "documentary",
+            "montage",
+            "parallax",
+            "cartoon",
+        )
+    ):
+        return True
+    return False
+
+
+def split_exchange_items(
+    items: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Разделяет товары обмена на (главные_призы_подписки, скиллы)."""
+    sub_items: list[dict[str, Any]] = []
+    skill_items: list[dict[str, Any]] = []
+    for it in items:
+        if is_skill_exchange_item(it):
+            skill_items.append(it)
+        else:
+            sub_items.append(it)
+    return sub_items, skill_items
+
+
 def build_exchange_kb(
     items: list[dict[str, Any]], user_bonus: int, use_ce: bool = True
 ) -> InlineKeyboardMarkup:
+    sub_items, skill_items = split_exchange_items(items)
     rows: list[list[InlineKeyboardButton]] = [
         [
             _btn(
-                text="ПРИГЛАСИТЬ ДРУЗЕЙ",
+                text="Пригласить друзей (+1 ⭐️)",
                 emoji_key="users",
                 fallback_prefix="👥",
                 use_ce=use_ce,
                 callback_data="nav:bonuses",
+                style=ButtonStyle.SUCCESS,
             )
         ]
     ]
 
-    for item in items:
+    for item in sub_items:
         cost = int(item.get("price_bonus_stars") or 0)
         b_word = plural_ru(cost, ("бонус", "бонуса", "бонусов"))
-        label = format_item_context_label(item)
+        label = str(item.get("title") or "Награда").strip()
+        btn_text = f"{label} • {cost} {b_word}"[:64]
+        cid, fb = item_icon_for_button(item, use_ce=use_ce)
+        cb_data = f"item:view:{item['id']}:ex"
+        if cid:
+            btn = InlineKeyboardButton(
+                text=btn_text,
+                icon_custom_emoji_id=cid,
+                callback_data=cb_data,
+                style=ButtonStyle.PRIMARY,
+            )
+        else:
+            btn = InlineKeyboardButton(
+                text=f"{fb} {btn_text}".strip()[:64],
+                callback_data=cb_data,
+                style=ButtonStyle.PRIMARY,
+            )
+        rows.append([btn])
+
+    if skill_items:
+        min_cost = min(int(it.get("price_bonus_stars") or 0) for it in skill_items)
+        gen_word = (
+            "бонуса"
+            if (min_cost % 10 == 1 and min_cost % 100 != 11)
+            else "бонусов"
+        )
+        folder_text = f"ИИ-Скиллы ({len(skill_items)} шт.) • от {min_cost} {gen_word}"[:64]
         rows.append(
             [
                 _btn(
-                    text=f"{label} • {cost} {b_word}"[:64],
-                    emoji_key="star",
-                    fallback_prefix="⭐️",
+                    text=folder_text,
+                    emoji_key="skill_cat",
+                    fallback_prefix="📁",
                     use_ce=use_ce,
-                    callback_data=f"item:view:{item['id']}",
+                    callback_data="nav:exchange:skills",
+                    style=ButtonStyle.PRIMARY,
                 )
             ]
         )
@@ -411,6 +509,53 @@ def build_exchange_kb(
                 use_ce=use_ce,
                 callback_data="nav:home",
             )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_exchange_skills_kb(
+    skill_items: list[dict[str, Any]], use_ce: bool = True
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for item in skill_items:
+        cost = int(item.get("price_bonus_stars") or 0)
+        b_word = plural_ru(cost, ("бонус", "бонуса", "бонусов"))
+        title = str(item.get("title") or "Скилл").strip()
+        btn_text = f"{title} • {cost} {b_word}"[:64]
+        cid, fb = item_icon_for_button(item, use_ce=use_ce)
+        cb_data = f"item:view:{item['id']}:ex_sk"
+        if cid:
+            btn = InlineKeyboardButton(
+                text=btn_text,
+                icon_custom_emoji_id=cid,
+                callback_data=cb_data,
+                style=ButtonStyle.PRIMARY,
+            )
+        else:
+            btn = InlineKeyboardButton(
+                text=f"{fb} {btn_text}".strip()[:64],
+                callback_data=cb_data,
+                style=ButtonStyle.PRIMARY,
+            )
+        rows.append([btn])
+
+    rows.append(
+        [
+            _btn(
+                text="К раздаче",
+                emoji_key="back",
+                fallback_prefix="↩",
+                use_ce=use_ce,
+                callback_data="nav:exchange",
+            ),
+            _btn(
+                text="Меню",
+                emoji_key="home",
+                fallback_prefix="🏠",
+                use_ce=use_ce,
+                callback_data="nav:home",
+            ),
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -1550,9 +1695,15 @@ def build_admin_ref_settings_kb(settings: dict[str, str]) -> InlineKeyboardMarku
                     callback_data="adm:set_photo:bonus_banner_photo_id",
                 ),
                 InlineKeyboardButton(
-                    text="🖼 Баннер «Обмен»",
+                    text="🖼 Баннер «Раздача»",
                     callback_data="adm:set_photo:exchange_photo_id",
                 ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🖼 Баннер «Карточка репоста»",
+                    callback_data="adm:set_photo:share_card_photo_id",
+                )
             ],
             [
                 InlineKeyboardButton(
