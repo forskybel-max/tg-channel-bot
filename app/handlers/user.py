@@ -72,6 +72,11 @@ from app.services.payment_gateways import (
     rub_for_usd_cents,
 )
 from app.services.subscription import check_user_subscription
+from app.validators import (
+    decode_delivered_payload,
+    parse_nonneg_int,
+    parse_pos_int,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -99,8 +104,7 @@ def _parse_ref_id(payload: str) -> int | None:
     for prefix in ("ny_ref_", "ref_"):
         if payload.startswith(prefix):
             raw = payload[len(prefix) :].strip()
-            if raw.isdigit():
-                return int(raw)
+            return parse_pos_int(raw, max_val=10**18)
     return None
 
 
@@ -246,7 +250,11 @@ class SubscriptionGateMiddleware(BaseMiddleware):
             )
 
             cb_data = event.data or ""
-            if user.id in self.config.admin_ids or cb_data.startswith("sub:check:"):
+            if (
+                user.id in self.config.admin_ids
+                or cb_data.startswith("sub:check:")
+                or cb_data.startswith("pay:check:")
+            ):
                 return await handler(event, data)
 
             is_sub, ch_url = await check_user_subscription(
@@ -292,6 +300,17 @@ def html_visible_utf16_len(html_text: str) -> int:
     return len(plain.encode("utf-16-le")) // 2
 
 
+def _truncate_plain_utf16(plain: str, limit: int = 4096) -> str:
+    """Усекает plain-текст строго по UTF-16 code units (корректно с эмодзи) до последующего html.escape."""
+    encoded = plain.encode("utf-16-le")
+    max_bytes = limit * 2
+    if len(encoded) <= max_bytes:
+        return plain
+    sliced = encoded[:max_bytes]
+    # Не режем суррогатную пару пополам
+    return sliced.decode("utf-16-le", errors="ignore")
+
+
 async def render_screen(
     event: Message | CallbackQuery,
     text: str,
@@ -301,7 +320,11 @@ async def render_screen(
     """Плавная отрисовка экрана с автоматическим фоллбэком кастомных эмодзи."""
     photo_id = (photo_id or "").strip()
     can_fit_caption = bool(photo_id) and html_visible_utf16_len(text) <= 1024
-    safe_text = text if html_visible_utf16_len(text) <= 4096 else html.escape(html.unescape(_HTML_TAG_RE.sub("", text)))[:4096]
+    if html_visible_utf16_len(text) <= 4096:
+        safe_text = text
+    else:
+        plain = html.unescape(_HTML_TAG_RE.sub("", text))
+        safe_text = html.escape(_truncate_plain_utf16(plain, 4090) + "…")
 
     async def _send_new(msg_target: Message, markup: InlineKeyboardMarkup) -> Message:
         if can_fit_caption:
@@ -666,13 +689,14 @@ def setup_user_router(config: Config, db: Database) -> Router:
 
         if target.startswith("item_") and call.message:
             raw_id = target[len("item_") :]
-            if raw_id.isdigit():
+            parsed_iid = parse_pos_int(raw_id)
+            if parsed_iid is not None:
                 try:
                     await call.message.delete()
                 except TelegramBadRequest:
                     pass
                 handled = await handle_item_deeplink(
-                    call, bot, call.from_user.id, call.message.chat.id, int(raw_id)
+                    call, bot, call.from_user.id, call.message.chat.id, parsed_iid
                 )
                 if handled:
                     return
@@ -691,12 +715,18 @@ def setup_user_router(config: Config, db: Database) -> Router:
         payload = (command.args or "").strip()
         if payload.startswith("item_"):
             raw_id = payload[len("item_") :]
-            if raw_id.isdigit():
+            parsed_iid = parse_pos_int(raw_id)
+            if parsed_iid is not None:
                 handled = await handle_item_deeplink(
-                    message, bot, user.id, message.chat.id, int(raw_id)
+                    message, bot, user.id, message.chat.id, parsed_iid
                 )
                 if handled:
                     return
+            await message.answer(
+                "⚠️ <b>Этот материал больше недоступен или был удалён.</b>\n"
+                "Откройте актуальные позиции в каталоге ниже 👇",
+                parse_mode="HTML",
+            )
         if _is_ny_deeplink(payload):
             await show_exchange(message, user.id)
             return
@@ -761,19 +791,23 @@ def setup_user_router(config: Config, db: Database) -> Router:
 
     @router.callback_query(F.data.startswith("cat:"))
     async def cb_category_view(call: CallbackQuery) -> None:
-        await call.answer()
         parts = (call.data or "").split(":")
-        if len(parts) not in (3, 4) or not parts[2].isdigit():
+        cat_id = parse_pos_int(parts[2]) if len(parts) in (3, 4) else None
+        if cat_id is None:
+            await call.answer()
             return
         section = parts[1]
-        cat_id = int(parts[2])
-        page = int(parts[3]) if len(parts) == 4 and parts[3].isdigit() else 0
+        page = (parse_nonneg_int(parts[3]) if len(parts) == 4 else None) or 0
         is_paid = section == "shop"
 
         category = await db.get_category(cat_id)
-        if not category:
+        if not category or (
+            not category.get("is_active", True)
+            and call.from_user.id not in config.admin_ids
+        ):
             await call.answer("Раздел не найден", show_alert=True)
             return
+        await call.answer()
 
         settings = await db.get_all_settings()
         use_ce = settings.get("use_custom_emoji", "1") == "1"
@@ -930,9 +964,9 @@ def setup_user_router(config: Config, db: Database) -> Router:
 
         r_join = settings.get("ref_join_bonus", "1")
         r_first = settings.get("ref_first_buy_bonus", "10")
-        r_rep = settings.get("ref_repeat_buy_bonus", "5")
-        s_first = settings.get("self_first_buy_bonus", "12")
-        s_rep = settings.get("self_repeat_buy_bonus", "5")
+        r_rep = settings.get("ref_repeat_buy_bonus", "2")
+        s_first = settings.get("self_first_buy_bonus", "5")
+        s_rep = settings.get("self_repeat_buy_bonus", "2")
         banner_id = settings.get("bonus_banner_photo_id", "").strip()
 
         star_ic = ce("star", use_ce)
@@ -941,7 +975,7 @@ def setup_user_router(config: Config, db: Database) -> Router:
             f"{ce('gift', use_ce)} <b>Пригласить друзей</b>\n\n"
             "За каждого друга, который впервые перейдёт по твоей ссылке и подпишется на канал, "
             f"ты получишь <b>+{r_join}</b> {star_ic}.\n\n"
-            f"{ce('sparkle', use_ce)} <b>Бонусы за покупки в каталоге:</b>\n"
+            f"{ce('sparkle', use_ce)} <b>Бонусы за покупки подписок (кроме скиллов):</b>\n"
             f"<b>›</b> Твоя 1-я покупка — <b>+{s_first}</b> {star_ic} (далее <b>+{s_rep}</b> {star_ic})\n"
             f"<b>›</b> 1-я покупка друга — <b>+{r_first}</b> {star_ic} (далее <b>+{r_rep}</b> {star_ic})\n\n"
             f"{ce('link', use_ce)} <b>Твоя ссылка:</b>\n"
@@ -1133,7 +1167,8 @@ def setup_user_router(config: Config, db: Database) -> Router:
     @router.callback_query(F.data.startswith("item:view:"))
     async def cb_item_view(call: CallbackQuery, bot: Bot) -> None:
         parts = (call.data or "").split(":")
-        if len(parts) < 3 or not parts[2].isdigit():
+        item_id = parse_pos_int(parts[2]) if len(parts) >= 3 else None
+        if item_id is None:
             await call.answer()
             return
         origin = parts[3] if len(parts) >= 4 else ""
@@ -1143,7 +1178,7 @@ def setup_user_router(config: Config, db: Database) -> Router:
         elif origin == "ex_sk":
             back_override = "nav:exchange:skills"
 
-        item = await db.get_item(int(parts[2]))
+        item = await db.get_item(item_id)
         if not item or (
             not item.get("is_active") and call.from_user.id not in config.admin_ids
         ):
@@ -1157,42 +1192,52 @@ def setup_user_router(config: Config, db: Database) -> Router:
     @router.callback_query(F.data.startswith("item:instr:"))
     async def cb_item_instr(call: CallbackQuery) -> None:
         raw_id = (call.data or "").split(":")[-1]
-        if not raw_id.isdigit() or not call.message:
+        item_id = parse_pos_int(raw_id)
+        if item_id is None or not call.message:
             await call.answer()
             return
-        item = await db.get_item(int(raw_id))
+        item = await db.get_item(item_id)
+        is_admin = call.from_user.id in config.admin_ids
         if not item or not (item.get("instruction_text") or "").strip():
             await call.answer("Инструкция не задана", show_alert=True)
             return
+        if not is_admin:
+            if not item.get("is_active"):
+                await call.answer("Инструкция недоступна", show_alert=True)
+                return
+            if item.get("is_paid") and not await db.has_access(call.from_user.id, item_id):
+                await call.answer("Инструкция доступна после покупки товара", show_alert=True)
+                return
         settings = await db.get_all_settings()
         use_ce = settings.get("use_custom_emoji", "1") == "1"
         await call.answer()
-        await call.message.answer(
-            f"{ce('folder', use_ce)} <b>Инструкция — {html.escape(item['title'])}</b>\n\n"
-            f"{item['instruction_text']}",
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [
-                        make_btn(
-                            text="Главное меню",
-                            emoji_key="back",
-                            fallback_prefix="↩",
-                            use_ce=use_ce,
-                            callback_data="nav:home",
-                        )
-                    ]
+        instr_kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    make_btn(
+                        text="Главное меню",
+                        emoji_key="back",
+                        fallback_prefix="↩",
+                        use_ce=use_ce,
+                        callback_data="nav:home",
+                    )
                 ]
-            ),
+            ]
         )
+        instr_text = (
+            f"{ce('folder', use_ce)} <b>Инструкция — {html.escape(item['title'])}</b>\n\n"
+            f"{item['instruction_text']}"
+        )
+        await render_screen(call.message, instr_text, instr_kb)
 
     @router.callback_query(F.data.startswith("order:view:"))
     async def cb_order_view(call: CallbackQuery, bot: Bot) -> None:
         raw_id = (call.data or "").split(":")[-1]
-        if not raw_id.isdigit() or not call.message:
+        order_id = parse_pos_int(raw_id)
+        if order_id is None or not call.message:
             await call.answer()
             return
-        order = await db.get_order(int(raw_id))
+        order = await db.get_order(order_id)
         if not order or order["user_id"] != call.from_user.id or order["status"] != "paid":
             await call.answer("Заказ не найден", show_alert=True)
             return
@@ -1202,7 +1247,8 @@ def setup_user_router(config: Config, db: Database) -> Router:
             return
         settings = await db.get_all_settings()
         use_ce = settings.get("use_custom_emoji", "1") == "1"
-        keys = [k for k in (order.get("delivered_payload") or "").splitlines() if k.strip()]
+        qty = int(order.get("quantity") or 1)
+        keys = decode_delivered_payload(order.get("delivered_payload"), quantity=qty)
         delivery_status = str(order.get("delivery_status") or "delivered")
         await call.answer("Открываю заказ 📦")
         await deliver_item_content(
@@ -1214,18 +1260,19 @@ def setup_user_router(config: Config, db: Database) -> Router:
             payment_kind=order.get("payment_method", "stars"),
             use_ce=use_ce,
             order_id=int(order["id"]),
-            quantity=int(order.get("quantity") or 1),
+            quantity=qty,
             delivery_status=delivery_status,
         )
 
     @router.callback_query(F.data.startswith("item:claim:"))
     async def cb_item_claim(call: CallbackQuery, bot: Bot) -> None:
         raw_id = (call.data or "").split(":")[-1]
-        if not raw_id.isdigit() or not call.message:
+        item_id = parse_pos_int(raw_id)
+        if item_id is None or not call.message:
             await call.answer()
             return
 
-        item = await db.get_item(int(raw_id))
+        item = await db.get_item(item_id)
         if not item or not item.get("is_active"):
             await call.answer("Материал больше недоступен", show_alert=True)
             return
@@ -1243,11 +1290,12 @@ def setup_user_router(config: Config, db: Database) -> Router:
     @router.callback_query(F.data.startswith("item:open:"))
     async def cb_item_open(call: CallbackQuery, bot: Bot) -> None:
         raw_id = (call.data or "").split(":")[-1]
-        if not raw_id.isdigit() or not call.message:
+        item_id = parse_pos_int(raw_id)
+        if item_id is None or not call.message:
             await call.answer()
             return
 
-        item = await db.get_item(int(raw_id))
+        item = await db.get_item(item_id)
         if not item:
             await call.answer("Материал не найден", show_alert=True)
             return
@@ -1509,6 +1557,60 @@ def setup_user_router(config: Config, db: Database) -> Router:
             ],
             cache_time=300,
             is_personal=True,
+        )
+
+    @router.message(F.chat.type == "private")
+    async def fallback_user_message(message: Message) -> None:
+        """Дружелюбный ответ на случайный текст, стикеры или /help вне FSM."""
+        if not message.from_user or message.successful_payment:
+            return
+        # Не отвечаем не-админам на попытку вызвать /admin
+        txt = (message.text or "").strip()
+        if txt.startswith("/admin"):
+            return
+        settings = await db.get_all_settings()
+        use_ce = settings.get("use_custom_emoji", "1") == "1"
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    make_btn(
+                        text="Каталог",
+                        emoji_key="cart",
+                        fallback_prefix="🛒",
+                        use_ce=use_ce,
+                        callback_data="nav:shop",
+                    ),
+                    make_btn(
+                        text="Поиск",
+                        emoji_key="search",
+                        fallback_prefix="🔎",
+                        use_ce=use_ce,
+                        callback_data="search:start",
+                    ),
+                ],
+                [
+                    make_btn(
+                        text="Поддержка",
+                        emoji_key="chat",
+                        fallback_prefix="💬",
+                        use_ce=use_ce,
+                        url=SUPPORT_URL,
+                    ),
+                    make_btn(
+                        text="Главное меню",
+                        emoji_key="home",
+                        fallback_prefix="🏠",
+                        use_ce=use_ce,
+                        callback_data="nav:home",
+                    ),
+                ],
+            ]
+        )
+        await message.answer(
+            "🤖 Для навигации используйте кнопки меню ниже или команду /start.\n"
+            f"По вопросам заказов пишите в поддержку: <b>{SUPPORT_USERNAME}</b>",
+            parse_mode="HTML",
+            reply_markup=kb,
         )
 
     return router

@@ -10,13 +10,14 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from aiogram import Bot, F, Router
+from aiogram.dispatcher.event.bases import UNHANDLED
 from aiogram.enums import ButtonStyle
 from aiogram.exceptions import (
     TelegramBadRequest,
     TelegramForbiddenError,
     TelegramRetryAfter,
 )
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
@@ -96,6 +97,19 @@ from app.services.platega_service import (
     format_platega_balances,
     get_platega_credentials,
     get_platega_min_rub,
+)
+from app.validators import (
+    INT32_MAX,
+    decode_stock_bytes,
+    is_valid_custom_emoji_id,
+    is_valid_tg_url,
+    normalize_channel_url,
+    parse_bulk_discounts_input,
+    parse_finite_float,
+    parse_nonneg_int,
+    parse_pos_int,
+    parse_signed_int32,
+    parse_usd_to_cents_safe,
 )
 
 logger = logging.getLogger(__name__)
@@ -245,13 +259,16 @@ def parse_icon_input(
         return True, ""
     for cid in custom_emoji_ids or []:
         c = str(cid or "").strip()
-        if c:
+        if is_valid_custom_emoji_id(c):
             return True, c
-    if cleaned.isdigit() and len(cleaned) >= 10:
+    if is_valid_custom_emoji_id(cleaned):
         return True, cleaned
-    if cleaned and len(cleaned) <= 12:
-        return True, cleaned
-    return False, ""
+    # Отклоняем короткие числа (<10 цифр), HTML-символы (<, >, &) и команды (/...)
+    if not cleaned or len(cleaned) > 12:
+        return False, ""
+    if any(ch in cleaned for ch in "<>&/") or (cleaned.isascii() and cleaned.isdigit()):
+        return False, ""
+    return True, cleaned
 
 
 async def send_with_retry(
@@ -259,35 +276,41 @@ async def send_with_retry(
     *,
     max_retries: int = 3,
     sleep_fn: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+    cancel_event: asyncio.Event | None = None,
 ) -> str:
     """
     Выполняет отправку одного сообщения с корректным повтором при TelegramRetryAfter.
     Возвращает: 'sent' | 'blocked' | 'error'.
     """
     for attempt in range(max_retries):
+        if cancel_event is not None and cancel_event.is_set():
+            return "error"
         try:
             await send_fn()
             return "sent"
         except TelegramRetryAfter as exc:
             if attempt + 1 >= max_retries:
+                logger.warning("send_with_retry: RetryAfter exhausted: %s", exc)
                 return "error"
-            await sleep_fn(float(exc.retry_after) + 1.0)
+            wait_sec = float(exc.retry_after) + 1.0
+            if cancel_event is not None:
+                try:
+                    await asyncio.wait_for(cancel_event.wait(), timeout=wait_sec)
+                    return "error"
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await sleep_fn(wait_sec)
         except TelegramForbiddenError:
             return "blocked"
-        except Exception:
+        except Exception as exc:
+            logger.debug("send_with_retry error: %s", exc)
             return "error"
     return "error"
 
 
 def _parse_usd_to_cents(raw: str) -> int | None:
-    s = raw.strip().replace("$", "").replace(",", ".")
-    try:
-        val = float(s)
-        if val < 0:
-            return None
-        return round(val * 100)
-    except ValueError:
-        return None
+    return parse_usd_to_cents_safe(raw)
 
 
 def _build_restock_message(
@@ -454,8 +477,22 @@ def setup_admin_router(config: Config, db: Database) -> Router:
     cached_bot_username = ""
     active_broadcasts: dict[str, dict[str, Any]] = {}
 
-    router.message.filter(F.from_user.id.in_(config.admin_ids))
+    router.message.filter(F.chat.type == "private", F.from_user.id.in_(config.admin_ids))
     router.callback_query.filter(F.from_user.id.in_(config.admin_ids))
+
+    @router.message(CommandStart())
+    async def cmd_start_clear_admin_fsm(message: Message, state: FSMContext) -> Any:
+        """Сбрасывает активное FSM-состояние админки при /start и передаёт команду в user_router."""
+        cur = await state.get_state()
+        if cur and str(cur).startswith("AdminStates:"):
+            await state.clear()
+        return UNHANDLED
+
+    @router.message(Command("cancel"))
+    async def cmd_cancel_admin_fsm(message: Message, state: FSMContext) -> None:
+        await state.clear()
+        await message.answer("✖️ Текущее действие отменено.")
+        await show_admin_home(message)
 
     def _start_broadcast_job(
         *,
@@ -493,7 +530,10 @@ def setup_admin_router(config: Config, db: Database) -> Router:
                     if cancel_event.is_set():
                         stopped = True
                         break
-                    res = await send_with_retry(lambda u=uid: send_one(u))
+                    res = await send_with_retry(
+                        lambda u=uid: send_one(u),
+                        cancel_event=cancel_event,
+                    )
                     if res == "sent":
                         sent += 1
                     elif res == "blocked":
@@ -503,7 +543,7 @@ def setup_admin_router(config: Config, db: Database) -> Router:
                         errors += 1
 
                     now = time.monotonic()
-                    if idx % 20 == 0 or (now - last_edit) >= 3.0:
+                    if (now - last_edit) >= 3.0:
                         last_edit = now
                         try:
                             await status_msg.edit_text(
@@ -535,11 +575,15 @@ def setup_admin_router(config: Config, db: Database) -> Router:
                             ]
                         ),
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Не удалось обновить финал рассылки %s: %s", job_id, exc)
 
         task = asyncio.create_task(_worker())
         active_broadcasts[job_id] = {"cancel": cancel_event, "task": task}
+        # Сразу показываем кнопку «Остановить рассылку» на статусном сообщении
+        asyncio.create_task(
+            status_msg.edit_reply_markup(reply_markup=_stop_kb())
+        )
         return job_id
 
     @router.callback_query(F.data.startswith("adm:bc_stop:"))
@@ -866,16 +910,19 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         message: Message, state: FSMContext, bot: Bot
     ) -> None:
         parts = (message.text or "").strip().split()
-        if len(parts) != 2 or not parts[0].isdigit():
+        uid = parse_pos_int(parts[0], max_val=10**18) if len(parts) == 2 else None
+        if uid is None:
             await message.answer("Формат: <code>ID Сумма</code>, например: <code>6994033812 5</code>", parse_mode="HTML")
             return
-        try:
-            delta_cents = round(float(parts[1].replace(",", ".")) * 100)
-        except ValueError:
+        val = parse_finite_float(parts[1])
+        if val is None:
             await message.answer("Укажите корректную сумму в USD.")
             return
+        delta_cents = round(val * 100)
+        if abs(delta_cents) > INT32_MAX:
+            await message.answer("Сумма слишком велика. Введите разумное значение.")
+            return
 
-        uid = int(parts[0])
         new_bal = await db.adjust_user_balance(uid, delta_cents)
         if new_bal is None:
             await message.answer("Пользователь с таким ID не найден в базе.")
@@ -1890,15 +1937,24 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             photo_id=cover_id,
         )
 
-    async def _extract_stock_lines(message: Message, bot: Bot) -> list[str]:
+    async def _extract_stock_lines(message: Message, bot: Bot) -> tuple[list[str], str]:
         if message.document:
-            f = await bot.get_file(message.document.file_id)
-            buf = await bot.download_file(f.file_path)
-            raw_text = buf.read().decode("utf-8", errors="replace")
-            return split_stock_text(raw_text)
+            fsize = getattr(message.document, "file_size", None) or 0
+            if fsize > 5 * 1024 * 1024:
+                return [], "Файл слишком большой (лимит 5 МБ). Разбейте .txt на несколько частей."
+            try:
+                f = await bot.get_file(message.document.file_id)
+                buf = await bot.download_file(f.file_path)
+                raw_bytes = buf.read() if hasattr(buf, "read") else bytes(buf)
+            except Exception as exc:
+                return [], f"Не удалось скачать файл: {exc}"
+            raw_text, err = decode_stock_bytes(raw_bytes)
+            if err or raw_text is None:
+                return [], err or "Не удалось прочитать текстовый файл."
+            return split_stock_text(raw_text), ""
         if message.text:
-            return split_stock_text(message.text)
-        return []
+            return split_stock_text(message.text), ""
+        return [], ""
 
     @router.message(AdminStates.new_content)
     async def process_new_content(
@@ -1908,7 +1964,19 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         stock_mode = data.get("stock_mode", "unlimited")
         if is_stock_based(stock_mode):
             raw_txt = (message.text or "").strip()
-            lines = [] if raw_txt == "-" else await _extract_stock_lines(message, bot)
+            if raw_txt == "-":
+                lines, err = [], ""
+            else:
+                lines, err = await _extract_stock_lines(message, bot)
+                if err:
+                    await message.answer(f"❌ {html.escape(err)}", parse_mode="HTML")
+                    return
+                if not lines:
+                    await message.answer(
+                        "Отправьте список позиций текстом, <code>.txt</code> файлом или <code>-</code>, чтобы пропустить склад:",
+                        parse_mode="HTML",
+                    )
+                    return
             await state.update_data(
                 initial_keys=lines,
                 content_text="",
@@ -2013,10 +2081,19 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             return
 
         usd_cents = _parse_usd_to_cents(parts[0])
-        bonus_price = int(parts[1]) if len(parts) == 2 and parts[1].isdigit() else 0
         if usd_cents is None:
             await message.answer("Укажите корректную цену в USD, например <code>3</code> или <code>2.5</code>.", parse_mode="HTML")
             return
+        bonus_price = 0
+        if len(parts) == 2:
+            parsed_bonus = parse_nonneg_int(parts[1])
+            if parsed_bonus is None:
+                await message.answer(
+                    "Цена в бонусах должна быть целым неотрицательным числом (например: <code>3 150</code>).",
+                    parse_mode="HTML",
+                )
+                return
+            bonus_price = parsed_bonus
 
         settings = await db.get_all_settings()
         max_tx_rub = get_max_tx_rub(settings)
@@ -2195,25 +2272,45 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         data = await state.get_data()
         item_id = int(data["stock_item_id"])
         item_pre = await db.get_item(item_id)
-        tinfo = PRODUCT_TYPES[mode_of(item_pre) if item_pre else "keys"]
+        mode_pre = mode_of(item_pre) if item_pre else "keys"
+        tinfo = PRODUCT_TYPES[mode_pre]
         noun_acc = tinfo["plural_acc"]
         noun_gen = tinfo["plural_gen"]
-        lines = await _extract_stock_lines(message, bot)
+        lines, err = await _extract_stock_lines(message, bot)
+        if err:
+            await message.answer(f"❌ {html.escape(err)}", parse_mode="HTML")
+            return
         if not lines:
             await message.answer(
                 f"Не найдено ни одной позиции. Отправьте {noun_acc} текстом или .txt файлом."
             )
             return
 
+        if mode_pre == "links":
+            bad_links = [ln for ln in lines if not is_valid_tg_url(ln)]
+            if bad_links:
+                await message.answer(
+                    f"❌ Обнаружены некорректные ссылки ({len(bad_links)} шт., например: <code>{html.escape(bad_links[0][:80])}</code>).\n"
+                    "Каждая ссылка должна начинаться с <code>https://</code> и не содержать пробелов.",
+                    parse_mode="HTML",
+                )
+                return
+
         await state.clear()
         added, _ = await db.add_stock_items(item_id, lines)
+        skipped_dups = max(0, len(lines) - added)
         fulfill_res = await db.fulfill_waiting_orders_for_item(item_id)
         item = await db.get_item(item_id)
+        if not item:
+            await message.answer("⚠️ Товар был удалён во время загрузки.")
+            return
         settings = await db.get_all_settings()
         use_ce = settings.get("use_custom_emoji", "1") == "1"
         total = int(fulfill_res.get("stock_left") or 0)
 
         auto_notes: list[str] = []
+        if skipped_dups > 0:
+            auto_notes.append(f"ℹ️ Пропущено дублей (уже были на складе или проданы): <b>{skipped_dups} шт.</b>")
         fulfilled_entries = fulfill_res.get("fulfilled") or []
         if fulfilled_entries and item:
             sent_cnt, err_list = await deliver_fulfilled_waiting_orders(
@@ -2604,15 +2701,21 @@ def setup_admin_router(config: Config, db: Database) -> Router:
                 else InlineKeyboardButton(text="🛒 Купить", url=buy_url)
             )
             try:
+                parsed_ch = parse_signed_int32(ch_id, min_val=-10**18, max_val=10**18)
+                target_chat: int | str = parsed_ch if parsed_ch is not None else ch_id
                 await bot.send_message(
-                    chat_id=int(ch_id) if ch_id.lstrip("-").isdigit() else ch_id,
+                    chat_id=target_chat,
                     text=text,
                     parse_mode="HTML",
                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[[btn]]),
                 )
                 await call.answer("✅ Опубликовано в канал!", show_alert=True)
             except Exception as exc:
-                await call.answer(f"Ошибка публикации в канал: {exc}", show_alert=True)
+                await call.answer(f"Ошибка публикации в канал: {str(exc)[:150]}", show_alert=True)
+            return
+
+        if active_broadcasts:
+            await call.answer("⏳ Другая рассылка уже выполняется. Дождитесь завершения или остановите её.", show_alert=True)
             return
 
         # Рассылка по всем активным пользователям бота (фоново, с ретраем при флуд-лимите и кнопкой «Стоп»)
@@ -3020,25 +3123,23 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             if raw == "-":
                 val = "[]"
             else:
-                parsed = []
-                for chunk in raw.split(","):
-                    if ":" not in chunk:
-                        continue
-                    q_s, p_s = chunk.split(":", 1)
-                    if q_s.strip().isdigit():
-                        c = _parse_usd_to_cents(p_s)
-                        if c and c > 0:
-                            parsed.append({"min_qty": int(q_s.strip()), "price_cents": c})
-                if not parsed:
-                    await message.answer("Используйте формат <code>10:2.70, 30:2.30</code> или <code>-</code>.", parse_mode="HTML")
+                settings = await db.get_all_settings()
+                max_cents = get_max_topup_usd_cents(settings)
+                parsed, err_msg = parse_bulk_discounts_input(raw, max_cents=max_cents)
+                if err_msg or not parsed:
+                    await message.answer(
+                        f"❌ {html.escape(err_msg or 'Неверный формат')}\n"
+                        "Используйте формат <code>10:2.70, 30:2.30</code> или <code>-</code>.",
+                        parse_mode="HTML",
+                    )
                     return
                 val = json.dumps(parsed)
         elif field in ("price_rub", "price_stars", "price_bonus_stars"):
-            raw_num = (message.text or "").strip()
-            if not raw_num.isdigit():
-                await message.answer("Введите целое неотрицательное число.")
+            parsed_num = parse_nonneg_int(message.text or "")
+            if parsed_num is None:
+                await message.answer("Введите корректное целое неотрицательное число.")
                 return
-            val = int(raw_num)
+            val = parsed_num
             if field == "price_rub":
                 settings = await db.get_all_settings()
                 max_tx_rub = get_max_tx_rub(settings)
@@ -3049,34 +3150,50 @@ def setup_admin_router(config: Config, db: Database) -> Router:
                     )
                     return
         elif field == "sort_order":
-            raw_ord = (message.text or "").strip()
-            try:
-                val = int(raw_ord)
-            except ValueError:
+            parsed_ord = parse_signed_int32(message.text or "")
+            if parsed_ord is None:
                 await message.answer("Введите целое число (например <code>0</code>, <code>1</code>, <code>10</code>).", parse_mode="HTML")
                 return
+            val = parsed_ord
         elif field in ("activation_url", "guide_url"):
             txt = (message.text or "").strip()
             if txt == "-":
                 val = ""
-            elif txt.startswith(("http://", "https://")):
+            elif is_valid_tg_url(txt):
                 val = txt
             else:
-                await message.answer("Ссылка должна начинаться с <code>https://</code> или отправьте <code>-</code>, чтобы убрать.", parse_mode="HTML")
+                await message.answer(
+                    "Введите корректную ссылку вида <code>https://example.com/...</code> (без пробелов) или отправьте <code>-</code>, чтобы убрать.",
+                    parse_mode="HTML",
+                )
                 return
         elif field in ("description", "content_text", "instruction_text"):
+            if message.text is None and message.caption is None:
+                await message.answer("Отправьте текстовое сообщение (или <code>-</code>, чтобы очистить).", parse_mode="HTML")
+                return
             txt = _extract_html(message)
             val = "" if txt == "-" else txt
         else:
-            txt = (message.text or "").strip()
-            if field == "title" and not txt:
-                await message.answer("Название не может быть пустым.")
+            if message.text is None:
+                await message.answer("Отправьте текстовое сообщение.")
                 return
-            val = "" if txt == "-" else txt
+            txt = message.text.strip()
+            if field == "title":
+                if not txt or txt == "-":
+                    await message.answer("Название товара не может быть пустым.")
+                    return
+                val = txt[:120]
+            elif field == "copy_snippet":
+                if txt != "-" and len(txt) > 256:
+                    await message.answer("Текст для копирования не должен превышать 256 символов.")
+                    return
+                val = "" if txt == "-" else txt
+            else:
+                val = "" if txt == "-" else txt
 
         ret_tab = data.get("edit_return_tab", "")
-        await state.clear()
         await db.update_item_field(item_id, field, val)
+        await state.clear()
         if ret_tab:
             await show_admin_item_tab(message, bot, item_id, ret_tab)
         else:
@@ -3433,9 +3550,15 @@ def setup_admin_router(config: Config, db: Database) -> Router:
 
     @router.callback_query(F.data.startswith("adm:item_del_yes:"))
     async def cb_item_del_yes(call: CallbackQuery, state: FSMContext) -> None:
-        item_id = int((call.data or "").split(":")[-1])
-        await db.delete_item(item_id)
-        await call.answer("Удалено")
+        item_id = parse_pos_int((call.data or "").split(":")[-1])
+        if item_id is None:
+            await call.answer()
+            return
+        deleted = await db.delete_item(item_id)
+        if deleted is False:
+            await call.answer("📦 У товара есть заказы — скрыт из каталога (история сохранена)", show_alert=True)
+        else:
+            await call.answer("Удалено")
         await cb_items_list(call, state)
 
     # ==========================================
@@ -3486,15 +3609,12 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         message: Message, state: FSMContext, bot: Bot
     ) -> None:
         parts = (message.text or "").strip().split()
-        if (
-            len(parts) != 2
-            or not parts[0].isdigit()
-            or not parts[1].lstrip("-").isdigit()
-        ):
+        target_uid = parse_pos_int(parts[0], max_val=10**18) if len(parts) == 2 else None
+        delta = parse_signed_int32(parts[1]) if len(parts) == 2 else None
+        if target_uid is None or delta is None:
             await message.answer("Формат: <code>ID Число</code>, например: <code>6994033812 50</code>", parse_mode="HTML")
             return
 
-        target_uid, delta = int(parts[0]), int(parts[1])
         new_bal = await db.adjust_user_bonus(target_uid, delta)
         if new_bal is None:
             await message.answer("Пользователь с таким ID ещё не запускал бота.")
@@ -3778,7 +3898,8 @@ def setup_admin_router(config: Config, db: Database) -> Router:
     @router.callback_query(F.data.startswith("adm:set_toggle:"))
     async def cb_set_toggle(call: CallbackQuery) -> None:
         key = (call.data or "").split(":")[-1]
-        cur = await db.get_setting(key, "0")
+        default_on = {"show_paid_section", "use_custom_emoji", "show_profile_in_home"}
+        cur = await db.get_setting(key, "1" if key in default_on else "0")
         await db.set_setting(key, "0" if cur == "1" else "1")
         await call.answer("Обновлено!")
         await show_settings_screen(call)
@@ -3872,10 +3993,10 @@ def setup_admin_router(config: Config, db: Database) -> Router:
                 "Отправьте текст (например <code>Platega test</code>) или <code>-</code>, чтобы полностью убрать его после согласования:"
             ),
             "ref_join_bonus": "👥 Сколько бонусных звёзд за приглашённого друга (например <code>1</code>):",
-            "ref_first_buy_bonus": "🔥 Сколько звёзд рефереру за ПЕРВУЮ покупку друга (например <code>15</code>):",
-            "ref_repeat_buy_bonus": "🔄 Сколько звёзд рефереру за следующие покупки друга (например <code>5</code>):",
-            "self_first_buy_bonus": "🛍 Кэшбэк звёздами покупателю за 1-ю покупку (например <code>20</code>):",
-            "self_repeat_buy_bonus": "🛍 Кэшбэк звёздами за следующие покупки (например <code>5</code>):",
+            "ref_first_buy_bonus": "🔥 Сколько звёзд рефереру за ПЕРВУЮ покупку друга (например <code>10</code>):",
+            "ref_repeat_buy_bonus": "🔄 Сколько звёзд рефереру за следующие покупки друга (например <code>2</code>):",
+            "self_first_buy_bonus": "🛍 Кэшбэк звёздами покупателю за 1-ю покупку (например <code>5</code>):",
+            "self_repeat_buy_bonus": "🛍 Кэшбэк звёздами за следующие покупки (например <code>2</code>):",
         }
         await call.answer()
         await state.set_state(AdminStates.edit_setting_text)
@@ -3900,40 +4021,59 @@ def setup_admin_router(config: Config, db: Database) -> Router:
             "max_tx_rub",
         }
         if key in int_keys:
-            raw_num = (message.text or "").strip()
-            if not raw_num.isdigit():
-                await message.answer("Введите целое число.")
+            parsed_int = parse_nonneg_int(message.text or "", max_val=10_000_000)
+            if parsed_int is None:
+                await message.answer("Введите корректное целое неотрицательное число.")
                 return
-            if key == "max_tx_rub" and int(raw_num) < 100:
+            if key == "max_tx_rub" and parsed_int < 100:
                 await message.answer("Лимит транзакции должен быть не менее 100 ₽.")
                 return
-            if key == "platega_min_rub" and int(raw_num) < 1:
+            if key == "platega_min_rub" and parsed_int < 1:
                 await message.answer("Минимальная сумма должна быть не менее 1 ₽.")
                 return
-            if key == "rub_per_usd" and int(raw_num) < 1:
-                await message.answer("Курс должен быть не менее 1 ₽.")
+            if key in ("rub_per_usd", "stars_per_usd") and parsed_int < 1:
+                await message.answer("Значение должно быть не менее 1.")
                 return
-            val = raw_num
+            val = str(parsed_int)
         elif key == "rub_rate_markup_pct":
-            raw_pct = (message.text or "").strip().replace("%", "").replace(",", ".")
-            try:
-                pct = float(raw_pct)
-            except ValueError:
-                await message.answer("Введите число от <code>0</code> до <code>50</code> (например <code>5</code> или <code>3.5</code>).", parse_mode="HTML")
-                return
-            if pct < 0 or pct > 50:
-                await message.answer("Наценка должна быть от <code>0</code> до <code>50</code>%.", parse_mode="HTML")
+            raw_pct = (message.text or "").strip().replace("%", "")
+            pct = parse_finite_float(raw_pct)
+            if pct is None or pct < 0 or pct > 50:
+                await message.answer("Введите число от <code>0</code> до <code>50</code>% (например <code>5</code> или <code>3.5</code>).", parse_mode="HTML")
                 return
             val = str(int(pct)) if abs(pct - round(pct)) < 1e-6 else f"{pct:.1f}"
         elif key == "channel_id" and message.forward_from_chat:
             val = str(message.forward_from_chat.id)
             if message.forward_from_chat.username and not await db.get_setting("channel_url"):
                 await db.set_setting("channel_url", f"https://t.me/{message.forward_from_chat.username}")
+        elif key == "channel_url":
+            if message.text is None:
+                await message.answer("Отправьте ссылку на канал текстом (например <code>https://t.me/mychannel</code> или <code>-</code>).", parse_mode="HTML")
+                return
+            raw = message.text.strip()
+            if raw == "-":
+                val = ""
+            else:
+                norm = normalize_channel_url(raw)
+                if not norm:
+                    await message.answer(
+                        "❌ Некорректная ссылка на канал.\n"
+                        "Отправьте ссылку вида <code>https://t.me/channel</code>, <code>@channel</code> или <code>-</code>, чтобы очистить.",
+                        parse_mode="HTML",
+                    )
+                    return
+                val = norm
         elif key in ("welcome_text", "info_text"):
+            if message.text is None and message.caption is None:
+                await message.answer("Отправьте текстовое сообщение (или <code>-</code>, чтобы очистить).", parse_mode="HTML")
+                return
             raw = _extract_html(message)
             val = "" if raw == "-" else raw
         else:
-            raw = (message.text or "").strip()
+            if message.text is None:
+                await message.answer("Отправьте текстовое сообщение (или <code>-</code>, чтобы очистить).", parse_mode="HTML")
+                return
+            raw = message.text.strip()
             val = "" if raw == "-" else raw
 
         # Удаляем сообщение с секретными ключами из истории чата Telegram
@@ -4070,24 +4210,29 @@ def setup_admin_router(config: Config, db: Database) -> Router:
                 await message.answer("Формат: <code>Текст | https://...</code> или <code>-</code>.", parse_mode="HTML")
                 return
             left, right = [p.strip() for p in raw.split("|", maxsplit=1)]
-            if not left or not right.startswith(("http://", "https://", "tg://")):
-                await message.answer("Ссылка должна начинаться с https://")
+            if not left or not is_valid_tg_url(right):
+                await message.answer("Укажите непустой текст и корректную ссылку вида <code>https://...</code> (без пробелов).", parse_mode="HTML")
                 return
-            btn_text, btn_url = left, right
+            btn_text, btn_url = left[:64], right
             btn_markup = InlineKeyboardMarkup(
                 inline_keyboard=[[InlineKeyboardButton(text=btn_text, url=btn_url, style=ButtonStyle.PRIMARY)]]
             )
 
         await state.update_data(bc_btn_text=btn_text, bc_btn_url=btn_url)
+        await state.set_state(None)
         data = await state.get_data()
         users = await db.get_all_active_user_ids()
         await message.answer("👁 <b>Предпросмотр:</b>", parse_mode="HTML")
-        await bot.copy_message(
-            chat_id=message.chat.id,
-            from_chat_id=data["bc_chat_id"],
-            message_id=data["bc_message_id"],
-            reply_markup=btn_markup,
-        )
+        try:
+            await bot.copy_message(
+                chat_id=message.chat.id,
+                from_chat_id=data["bc_chat_id"],
+                message_id=data["bc_message_id"],
+                reply_markup=btn_markup,
+            )
+        except Exception as exc:
+            await message.answer(f"⚠️ Ошибка предпросмотра поста: <code>{html.escape(str(exc)[:200])}</code>", parse_mode="HTML")
+            return
         await message.answer(
             f"Отправляем <b>{len(users)}</b> активным пользователям?",
             parse_mode="HTML",
@@ -4101,6 +4246,9 @@ def setup_admin_router(config: Config, db: Database) -> Router:
 
     @router.callback_query(F.data == "adm:bc_go")
     async def cb_broadcast_go(call: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+        if active_broadcasts:
+            await call.answer("⏳ Рассылка уже идёт!", show_alert=True)
+            return
         data = await state.get_data()
         await state.clear()
         if not data.get("bc_message_id") or not call.message:
@@ -4109,9 +4257,9 @@ def setup_admin_router(config: Config, db: Database) -> Router:
         await call.answer("Рассылка запущена!")
         btn_markup = (
             InlineKeyboardMarkup(
-                inline_keyboard=[[InlineKeyboardButton(text=data["bc_btn_text"], url=data["bc_btn_url"], style=ButtonStyle.PRIMARY)]]
+                inline_keyboard=[[InlineKeyboardButton(text=str(data["bc_btn_text"])[:64], url=data["bc_btn_url"], style=ButtonStyle.PRIMARY)]]
             )
-            if data.get("bc_btn_text") and data.get("bc_btn_url")
+            if data.get("bc_btn_text") and is_valid_tg_url(data.get("bc_btn_url"))
             else None
         )
         user_ids = await db.get_all_active_user_ids()

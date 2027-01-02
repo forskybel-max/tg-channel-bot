@@ -323,11 +323,18 @@ class BinanceClient:
             },
         )
         rows = res if isinstance(res, list) else []
+        target_net = network.strip().upper()
         deposits: list[dict[str, Any]] = []
         for tx in rows:
             # status 1 = Success, 6 = Credited but cannot withdraw (уже зачислено на баланс!)
             status = int(tx.get("status", -1))
             if status not in (1, 6):
+                continue
+            tx_coin = str(tx.get("coin") or "USDT").strip().upper()
+            if tx_coin != "USDT":
+                continue
+            tx_net = str(tx.get("network") or "").strip().upper()
+            if tx_net and tx_net != target_net:
                 continue
             milli = decimal_to_milli(tx.get("amount", "0"))
             if milli <= 0:
@@ -338,7 +345,7 @@ class BinanceClient:
             deposits.append(
                 {
                     "tx_id": f"bdep:{tx_hash}",
-                    "provider": f"binance_{network.lower()}",
+                    "provider": f"binance_{target_net.lower()}",
                     "amount_milli": milli,
                     "tx_time_ms": int(tx.get("insertTime") or 0),
                 }
@@ -369,10 +376,16 @@ class CryptoBotClient:
                 headers=headers,
                 json=payload or {},
             ) as resp:
-                data = await resp.json()
-                if not data.get("ok"):
-                    err = data.get("error", {})
-                    raise RuntimeError(f"CryptoBot API error: {err}")
+                raw_text = await resp.text()
+                try:
+                    data = json.loads(raw_text) if raw_text else {}
+                except Exception:
+                    raise RuntimeError(
+                        f"CryptoBot API HTTP {resp.status}: {raw_text[:200]}"
+                    )
+                if resp.status >= 400 or not data.get("ok"):
+                    err = data.get("error", raw_text[:200])
+                    raise RuntimeError(f"CryptoBot API error (HTTP {resp.status}): {err}")
                 return data.get("result")
 
     async def get_me(self) -> dict[str, Any]:

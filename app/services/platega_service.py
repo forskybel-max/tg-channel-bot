@@ -95,15 +95,15 @@ def format_platega_balances(balances: list[dict[str, Any]]) -> str:
 
 def extract_order_id_from_payload(payload: str) -> int | None:
     """Извлекает внутренний order_id из payload вида 'order:123:AB12' или 'topup:123:AB12'."""
+    from app.validators import parse_pos_int
+
     raw = (payload or "").strip()
     if not raw:
         return None
     parts = raw.split(":")
-    if len(parts) >= 2 and parts[0] in ("order", "topup") and parts[1].isdigit():
-        return int(parts[1])
-    if raw.isdigit():
-        return int(raw)
-    return None
+    if len(parts) >= 2 and parts[0] in ("order", "topup"):
+        return parse_pos_int(parts[1])
+    return parse_pos_int(raw)
 
 
 def expected_rub_for_order(order: dict[str, Any]) -> int:
@@ -115,19 +115,44 @@ def expected_rub_for_order(order: dict[str, Any]) -> int:
     return 0
 
 
-def _platega_amount_matches(expected_rub: int, actual_amount: Any, currency: str) -> bool:
-    """Проверяет, что оплаченная сумма в RUB не меньше ожидаемой (с допуском 1 ₽ на округление)."""
+def _platega_amount_matches(
+    expected_rub: int,
+    actual_amount: Any,
+    currency: str,
+    *,
+    expected_usd_cents: int = 0,
+    rub_per_usd: float = 100.0,
+) -> bool:
+    """
+    Fail-closed проверка оплаченной суммы Platega:
+    - отклоняет expected_rub <= 0, None, NaN/Inf, нечисловые значения и <= 0;
+    - для RUB: paid + 1.0 >= expected_rub;
+    - для USD/USDT/USDC: сверяет с expected_usd_cents (или конвертацией expected_rub / rub_per_usd);
+    - для прочих валют отклоняет (fail-closed).
+    """
+    import math
+
     if expected_rub <= 0 or actual_amount is None:
-        return True
-    cur = (currency or "RUB").strip().upper()
-    if cur and cur != "RUB":
-        # Если клиент оплатил в крипте на универсальной пейформе, Platega может вернуть USDT/валюту метода
-        return True
+        return False
     try:
         paid = float(actual_amount)
     except (TypeError, ValueError):
-        return True
-    return paid + 1.0 >= float(expected_rub)
+        return False
+    if not math.isfinite(paid) or paid <= 0:
+        return False
+
+    cur = (currency or "RUB").strip().upper()
+    if cur == "RUB":
+        return paid + 1.0 >= float(expected_rub)
+    if cur in ("USD", "USDT", "USDC"):
+        if expected_usd_cents > 0:
+            exp_usd = expected_usd_cents / 100.0
+        else:
+            rate = max(30.0, float(rub_per_usd or 100.0))
+            exp_usd = float(expected_rub) / rate
+        # Допуск 5% на конвертацию/комиссию криптометода
+        return paid >= exp_usd * 0.95
+    return False
 
 
 async def finalize_platega_order(
@@ -329,7 +354,15 @@ async def check_and_finalize_platega_order(
         paid_amt = pd.get("amount", tx.get("amount"))
         paid_cur = str(pd.get("currency") or tx.get("currency") or "RUB")
         exp_rub = expected_rub_for_order(order)
-        if not _platega_amount_matches(exp_rub, paid_amt, paid_cur):
+        exp_usd_cents = int(order["amount"]) if order.get("order_type") == "topup" else 0
+        rub_rate = float(settings.get("rub_per_usd", "95") or "95")
+        if not _platega_amount_matches(
+            exp_rub,
+            paid_amt,
+            paid_cur,
+            expected_usd_cents=exp_usd_cents,
+            rub_per_usd=rub_rate,
+        ):
             logger.error(
                 "Platega amount mismatch for order #%s: expected %s RUB, got %s %s",
                 order_id,
@@ -348,7 +381,7 @@ async def check_and_finalize_platega_order(
             paid_currency=paid_cur,
             payment_method_raw=tx.get("paymentMethod", ""),
         )
-        return done or True, "confirmed"
+        return done, ("confirmed" if done else "already_processed")
 
     if status == "CANCELED":
         await db.mark_order_status_if_pending(order_id, "cancelled")
@@ -408,7 +441,11 @@ async def handle_platega_webhook(
     if not order and payload_str:
         parsed_oid = extract_order_id_from_payload(payload_str)
         if parsed_oid is not None:
-            order = await db.get_order(parsed_oid)
+            cand = await db.get_order(parsed_oid)
+            if cand and cand.get("payment_method") == "platega":
+                ext = str(cand.get("external_invoice_id") or "").strip()
+                if not ext or ext in (tx_id, f"platega:{tx_id}"):
+                    order = cand
 
     if status == "CONFIRMED":
         if not order:
@@ -435,9 +472,21 @@ async def handle_platega_webhook(
                     v_status,
                 )
                 return web.json_response({"status": "not_confirmed_in_api"})
+            # Если заказ найден через payload, проверяем, что payload из API совпадает
+            v_payload = str(verified.get("payload") or "").strip()
+            if v_payload:
+                v_oid = extract_order_id_from_payload(v_payload)
+                if v_oid is not None and v_oid != int(order["id"]):
+                    logger.error(
+                        "Platega webhook payload order_id mismatch: tx=%s order=#%s api_payload=%s",
+                        tx_id,
+                        order["id"],
+                        v_payload,
+                    )
+                    return web.json_response({"status": "payload_mismatch"})
             pd = verified.get("paymentDetails") if isinstance(verified.get("paymentDetails"), dict) else {}
-            paid_amt = pd.get("amount", data.get("amount"))
-            paid_cur = str(pd.get("currency") or data.get("currency") or "RUB")
+            paid_amt = pd.get("amount", verified.get("amount"))
+            paid_cur = str(pd.get("currency") or verified.get("currency") or "RUB")
         except Exception as exc:
             logger.warning(
                 "Platega webhook GET /transaction/%s failed (%s); rejecting for retry",
@@ -447,7 +496,18 @@ async def handle_platega_webhook(
             return web.json_response({"error": "verification_failed"}, status=502)
 
         exp_rub = expected_rub_for_order(order)
-        if not _platega_amount_matches(exp_rub, paid_amt, paid_cur):
+        exp_usd_cents = int(order["amount"]) if order.get("order_type") == "topup" else 0
+        try:
+            rub_rate = float(settings.get("rub_per_usd", "95") or "95")
+        except ValueError:
+            rub_rate = 95.0
+        if not _platega_amount_matches(
+            exp_rub,
+            paid_amt,
+            paid_cur,
+            expected_usd_cents=exp_usd_cents,
+            rub_per_usd=rub_rate,
+        ):
             logger.error(
                 "Platega webhook amount mismatch order #%s: expected %s RUB, got %s %s",
                 order["id"],
@@ -457,16 +517,38 @@ async def handle_platega_webhook(
             )
             return web.json_response({"status": "amount_mismatch"})
 
-        await finalize_platega_order(
-            bot,
-            db,
-            config,
-            order,
-            tx_id,
-            paid_amount=paid_amt,
-            paid_currency=paid_cur,
-            payment_method_raw=data.get("paymentMethod") or verified.get("paymentMethod", ""),
-        )
+        # Если заказ уже истёк/отменён, но реальная оплата подтверждена API — уведомляем админов вместо HTTP 500
+        if order["status"] != "pending":
+            order_code = str(order.get("order_code") or order["id"])
+            alert_text = (
+                f"🚨 <b>Поздняя подтверждённая оплата Platega!</b>\n\n"
+                f"• <b>Заказ:</b> <code>#{html.escape(order_code)}</code> (статус в БД: <code>{html.escape(str(order['status']))}</code>)\n"
+                f"• <b>Транзакция:</b> <code>{html.escape(tx_id)}</code>\n"
+                f"• <b>Оплачено:</b> <code>{html.escape(str(paid_amt))} {html.escape(paid_cur)}</code>\n"
+                f"• <b>Покупатель ID:</b> <code>{order['user_id']}</code>\n\n"
+                f"<i>Заказ успел истечь или был отменён до прихода оплаты. Выдайте товар вручную или зачислите на баланс.</i>"
+            )
+            for aid in config.admin_ids:
+                try:
+                    await bot.send_message(aid, alert_text, parse_mode="HTML")
+                except Exception:
+                    pass
+            return web.json_response({"status": "late_payment_alerted"})
+
+        try:
+            await finalize_platega_order(
+                bot,
+                db,
+                config,
+                order,
+                tx_id,
+                paid_amount=paid_amt,
+                paid_currency=paid_cur,
+                payment_method_raw=verified.get("paymentMethod") or data.get("paymentMethod", ""),
+            )
+        except Exception as exc:
+            logger.error("Platega finalize_platega_order failed for #%s: %s", order["id"], exc)
+            return web.json_response({"status": "finalize_error"})
         return web.json_response({"status": "ok"})
 
     if status == "CANCELED":

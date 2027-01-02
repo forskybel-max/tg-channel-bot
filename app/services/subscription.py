@@ -93,12 +93,20 @@ async def check_user_subscription(
         )
         if now - _last_admin_warn_ts > 600:
             _last_admin_warn_ts = now
-            me = await bot.get_me()
+            import html as _html
+            bot_uname = "бот"
+            try:
+                me = await bot.get_me()
+                if me and me.username:
+                    bot_uname = f"@{_html.escape(me.username)}"
+            except Exception:
+                pass
+            safe_ch = _html.escape(raw_channel_id)
             warn_msg = (
-                f"⚠️ <b>Внимание: не работает проверка подписки на {raw_channel_id}!</b>\n\n"
+                f"⚠️ <b>Внимание: не работает проверка подписки на {safe_ch}!</b>\n\n"
                 f"Telegram вернул ошибку доступа к списку участников канала.\n"
-                f"Добавьте бота <b>@{me.username}</b> в <b>Администраторы</b> канала "
-                f"<code>{raw_channel_id}</code> (все галочки прав можно выключить — боту нужно просто числиться в админах, чтобы видеть подписчиков)."
+                f"Добавьте бота <b>{bot_uname}</b> в <b>Администраторы</b> канала "
+                f"<code>{safe_ch}</code> (все галочки прав можно выключить — боту нужно просто числиться в админах, чтобы видеть подписчиков)."
             )
             for aid in admin_ids:
                 try:

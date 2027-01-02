@@ -22,6 +22,7 @@ from app.product_types import (
     PRODUCT_TYPES,
     allows_quantity,
     is_digital,
+    is_skill_item,
     is_stock_based,
     mode_of,
 )
@@ -36,6 +37,7 @@ from app.services.payment_gateways import (
     max_qty_within_rub_limit,
 )
 from app.services.platega_service import get_platega_min_rub, is_platega_enabled
+from app.validators import is_valid_tg_url, safe_truncate_btn_title
 
 
 def _btn(
@@ -187,7 +189,7 @@ def build_main_menu_kb(
         ]
     )
 
-    if channel_url:
+    if is_valid_tg_url(channel_url):
         contact_row = [
             _btn(
                 text="Поддержка",
@@ -201,7 +203,7 @@ def build_main_menu_kb(
                 emoji_key="megaphone",
                 fallback_prefix="📣",
                 use_ce=use_ce,
-                url=channel_url,
+                url=channel_url.strip(),
             ),
         ]
     else:
@@ -320,13 +322,13 @@ def build_bonus_system_kb(
         f"https://t.me/share/url?url={urllib.parse.quote(ref_link)}"
         f"&text={urllib.parse.quote(share_text)}"
     )
-    if share_webapp_url:
+    if is_valid_tg_url(share_webapp_url, require_https=True):
         share_btn = _btn(
             text="Поделиться карточкой",
             emoji_key="outbox",
             fallback_prefix="📤",
             use_ce=use_ce,
-            web_app=WebAppInfo(url=share_webapp_url),
+            web_app=WebAppInfo(url=share_webapp_url.strip()),
             style=ButtonStyle.PRIMARY,
         )
     elif inline_enabled:
@@ -353,18 +355,23 @@ def build_bonus_system_kb(
             style=ButtonStyle.PRIMARY,
         )
 
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
+    clean_ref = (ref_link or "").strip()
+    kb_rows: list[list[InlineKeyboardButton]] = []
+    if clean_ref and len(clean_ref) <= 256:
+        kb_rows.append(
             [
                 _btn(
                     text="Скопировать ссылку",
                     emoji_key="link",
                     fallback_prefix="🔗",
                     use_ce=use_ce,
-                    copy_text=CopyTextButton(text=ref_link),
+                    copy_text=CopyTextButton(text=clean_ref),
                     style=ButtonStyle.SUCCESS,
                 )
-            ],
+            ]
+        )
+    kb_rows.extend(
+        [
             [share_btn],
             [
                 _btn(
@@ -396,6 +403,7 @@ def build_bonus_system_kb(
             ],
         ]
     )
+    return InlineKeyboardMarkup(inline_keyboard=kb_rows)
 
 
 def format_item_context_label(item: dict[str, Any]) -> str:
@@ -414,27 +422,7 @@ def format_item_context_label(item: dict[str, Any]) -> str:
 
 def is_skill_exchange_item(item: dict[str, Any]) -> bool:
     """Определяет, относится ли бонусный товар к папке «ИИ-Скиллы», чтобы не смешивать их с подписками."""
-    cat_title = str(item.get("category_title") or "").strip().lower()
-    if cat_title == "скиллы":
-        return True
-    title_l = str(item.get("title") or "").strip().lower()
-    if is_digital(item) and any(
-        kw in title_l
-        for kw in (
-            "скилл",
-            "skill",
-            "reels",
-            "blender",
-            "voxel",
-            "vox",
-            "documentary",
-            "montage",
-            "parallax",
-            "cartoon",
-        )
-    ):
-        return True
-    return False
+    return is_skill_item(item)
 
 
 def split_exchange_items(
@@ -576,7 +564,7 @@ def build_sub_gate_kb(
     channel_url: str, retry_callback: str = "sub:check:home", use_ce: bool = True
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
-    if channel_url:
+    if is_valid_tg_url(channel_url):
         rows.append(
             [
                 _btn(
@@ -584,7 +572,7 @@ def build_sub_gate_kb(
                     emoji_key="megaphone",
                     fallback_prefix="📣",
                     use_ce=use_ce,
-                    url=channel_url,
+                    url=channel_url.strip(),
                     style=ButtonStyle.PRIMARY,
                 )
             ]
@@ -619,9 +607,9 @@ def build_catalog_kb(
     use_ce = settings.get("use_custom_emoji", "1") == "1"
     rows: list[list[InlineKeyboardButton]] = []
 
-    for cat in categories:
+    for cat in categories[:80]:
         cid, fb = category_icon_for_button(cat, use_ce=use_ce)
-        cat_title = str(cat.get("title") or "Раздел")
+        cat_title = str(cat.get("title") or "").strip() or "Раздел"
         cb_data = f"cat:{section}:{cat['id']}:0"
         if cid:
             btn = InlineKeyboardButton(
@@ -638,15 +626,18 @@ def build_catalog_kb(
             )
         rows.append([btn])
 
-    for item in items:
+    max_item_rows = max(0, 90 - len(rows))
+    for item in items[:max_item_rows]:
         cid, fb = item_icon_for_button(item, use_ce=use_ce)
+        raw_title = str(item.get("title") or "").strip() or "Без названия"
         if item.get("is_paid"):
             badge = format_price_badge(item, settings)
             sc = int(item.get("stock_count") or 0)
             stock_suffix = f" ({sc} шт.)" if (is_stock_based(item) and sc > 0) else ""
-            btn_text = f"{item['title']} • {badge}{stock_suffix}"[:64]
+            suffix = f" • {badge}{stock_suffix}"
+            btn_text = safe_truncate_btn_title(raw_title, suffix, max_len=64 if cid else 60)
         else:
-            btn_text = item["title"][:64]
+            btn_text = raw_title[:64]
 
         if cid:
             btn = InlineKeyboardButton(
@@ -664,6 +655,7 @@ def build_catalog_kb(
         rows.append([btn])
 
     if total_pages > 1 and page_cb_prefix:
+        page = max(0, min(int(page), int(total_pages) - 1))
         nav_row: list[InlineKeyboardButton] = []
         if page > 0:
             nav_row.append(
@@ -757,27 +749,37 @@ def build_my_items_kb(
                 )
             ]
         )
-    # 2. Выданные заказы со склада
-    for o in orders[:10]:
-        if o.get("order_type") == "item" and o.get("delivered_payload"):
-            code = o.get("order_code") or str(o["id"])
-            rows.append(
-                [
-                    _btn(
-                        text=f"#{code} • {o['item_title']} (×{o.get('quantity', 1)})"[:64],
-                        emoji_key="receipt",
-                        fallback_prefix="🧾",
-                        use_ce=use_ce,
-                        callback_data=f"order:view:{o['id']}",
-                    )
-                ]
-            )
-    # 3. Бесплатные гайды и цифровые товары (digital) с открытым доступом
+    # 2. Выданные заказы со склада (сначала фильтруем order_type == 'item', затем ограничиваем [:15])
+    item_orders = [
+        o for o in orders
+        if o.get("order_type") == "item" and o.get("delivered_payload")
+    ]
+    for o in item_orders[:15]:
+        code = o.get("order_code") or str(o["id"])
+        qty_sfx = f" (×{o.get('quantity', 1)})"
+        o_title = str(o.get("item_title") or "Заказ").strip() or "Заказ"
+        rows.append(
+            [
+                _btn(
+                    text=safe_truncate_btn_title(f"#{code} • {o_title}", qty_sfx, max_len=60),
+                    emoji_key="receipt",
+                    fallback_prefix="🧾",
+                    use_ce=use_ce,
+                    callback_data=f"order:view:{o['id']}",
+                )
+            ]
+        )
+    # 3. Бесплатные гайды и цифровые товары (digital) с открытым доступом (строго в пределах лимита Telegram 100 кнопок)
+    max_accessible_rows = max(0, 90 - len(rows))
+    added_items = 0
     for item in items:
         if is_stock_based(item):
             continue
+        if added_items >= max_accessible_rows:
+            break
+        added_items += 1
         is_dig = is_digital(item)
-        label = format_item_context_label(item)[:64]
+        label = (format_item_context_label(item) or "Материал")[:64]
         if is_dig:
             ic_id, ic_fb = item_icon_for_button(item, use_ce=use_ce)
             if ic_id:
@@ -1200,7 +1202,7 @@ def build_invoice_kb(
     """Клавиатура экрана «🐖 Оплата заказа #XXXX» (Скрины 7 и 9)."""
     rows: list[list[InlineKeyboardButton]] = []
 
-    if pay_url:
+    if is_valid_tg_url(pay_url):
         rows.append(
             [
                 _btn(
@@ -1208,26 +1210,28 @@ def build_invoice_kb(
                     emoji_key=pay_emoji_key,
                     fallback_prefix=pay_fallback,
                     use_ce=use_ce,
-                    url=pay_url,
+                    url=pay_url.strip(),
                     style=ButtonStyle.PRIMARY,
                 )
             ]
         )
 
     copy_row: list[InlineKeyboardButton] = []
-    if amount_copy:
+    clean_amt = (amount_copy or "").strip()
+    clean_addr = (address_copy or "").strip()
+    if clean_amt and len(clean_amt) <= 256:
         copy_row.append(
             InlineKeyboardButton(
                 text="Скопировать сумму",
-                copy_text=CopyTextButton(text=amount_copy[:256]),
+                copy_text=CopyTextButton(text=clean_amt),
                 style=ButtonStyle.PRIMARY,
             )
         )
-    if address_copy:
+    if clean_addr and len(clean_addr) <= 256:
         copy_row.append(
             InlineKeyboardButton(
-                text=address_label,
-                copy_text=CopyTextButton(text=address_copy[:256]),
+                text=(address_label or "Скопировать адрес")[:64],
+                copy_text=CopyTextButton(text=clean_addr),
                 style=ButtonStyle.PRIMARY,
             )
         )
@@ -1663,10 +1667,10 @@ def build_admin_settings_kb(settings: dict[str, str]) -> InlineKeyboardMarkup:
 
 def build_admin_ref_settings_kb(settings: dict[str, str]) -> InlineKeyboardMarkup:
     r_join = settings.get("ref_join_bonus", "1")
-    r_first = settings.get("ref_first_buy_bonus", "15")
-    r_rep = settings.get("ref_repeat_buy_bonus", "5")
-    s_first = settings.get("self_first_buy_bonus", "20")
-    s_rep = settings.get("self_repeat_buy_bonus", "5")
+    r_first = settings.get("ref_first_buy_bonus", "10")
+    r_rep = settings.get("ref_repeat_buy_bonus", "2")
+    s_first = settings.get("self_first_buy_bonus", "5")
+    s_rep = settings.get("self_repeat_buy_bonus", "2")
 
     return InlineKeyboardMarkup(
         inline_keyboard=[

@@ -1,4 +1,8 @@
+import html
+
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+from app.validators import is_valid_custom_emoji_id
 
 # Все custom_emoji_id ВИЗУАЛЬНО ПРОВЕРЕНЫ по превью из Telegram API на тёмном фоне
 # Наборы: TonEmoji, FinanceEmoji, RestrictedEmoji, NewsEmoji, Topics, BirthdayCollection, ADROITPACKE, SFSymbols
@@ -125,11 +129,11 @@ def item_icon_html(item: dict, use_ce: bool = True) -> str:
     """Возвращает HTML-иконку товара (персональный icon_emoji_id или стандартный фоллбэк)."""
     custom = str(item.get("icon_emoji_id") or "").strip()
     if custom:
-        if custom.isdigit():
+        if is_valid_custom_emoji_id(custom):
             if use_ce:
                 return f'<tg-emoji emoji-id="{custom}">💎</tg-emoji>'
             return "💎" if item.get("is_paid") else "🎓"
-        return custom
+        return html.escape(custom)
     key, _ = item_icon_key(item)
     return ce(key, use_ce)
 
@@ -138,7 +142,7 @@ def item_icon_for_button(item: dict, use_ce: bool = True) -> tuple[str | None, s
     """Возвращает (icon_custom_emoji_id, fallback_prefix) для InlineKeyboardButton."""
     custom = str(item.get("icon_emoji_id") or "").strip()
     if custom:
-        if custom.isdigit():
+        if is_valid_custom_emoji_id(custom):
             return (custom if use_ce else None), ("💎" if item.get("is_paid") else "🎓")
         return None, custom
     key, fb = item_icon_key(item)
@@ -149,7 +153,7 @@ def category_icon_for_button(cat: dict, use_ce: bool = True) -> tuple[str | None
     """Возвращает (icon_custom_emoji_id, fallback_prefix) для кнопки категории."""
     raw_icon = str(cat.get("icon") or "").strip()
     if raw_icon:
-        if raw_icon.isdigit() and len(raw_icon) >= 10:
+        if is_valid_custom_emoji_id(raw_icon):
             return (raw_icon if use_ce else None), "📁"
         return None, raw_icon
     is_shop = cat.get("section") == "shop"
@@ -162,11 +166,11 @@ def category_icon_html(cat: dict, use_ce: bool = True) -> str:
     """Возвращает HTML-иконку категории для заголовка экрана."""
     raw_icon = str(cat.get("icon") or "").strip()
     if raw_icon:
-        if raw_icon.isdigit() and len(raw_icon) >= 10:
+        if is_valid_custom_emoji_id(raw_icon):
             if use_ce:
                 return f'<tg-emoji emoji-id="{raw_icon}">📁</tg-emoji>'
             return "📁"
-        return raw_icon
+        return html.escape(raw_icon)
     key = "pink_bags" if cat.get("section") == "shop" else "folder"
     return ce(key, use_ce)
 

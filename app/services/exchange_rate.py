@@ -94,20 +94,32 @@ async def _fetch_from_jsdelivr(session: aiohttp.ClientSession) -> tuple[float, s
 
 async def fetch_live_usd_rub_rate(timeout_sec: int = 10) -> tuple[float, str] | None:
     """
-    Получает актуальный курс USD->RUB из нескольких независимых источников (с фоллбэком).
-    Возвращает (курс_float, название_источника) или None при ошибке всех источников.
+    Получает актуальный курс USD->RUB из нескольких независимых источников одновременно.
+    При наличии 2+ ответов берёт медиану (защита от единичного битого/скомпрометированного фида).
     """
     timeout = aiohttp.ClientTimeout(total=timeout_sec)
     fetchers = (_fetch_from_cbr, _fetch_from_er_api, _fetch_from_jsdelivr)
+    valid: list[tuple[float, str]] = []
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        for fn in fetchers:
-            try:
-                res = await fn(session)
-                if res is not None:
-                    return res
-            except Exception as exc:
-                logger.debug("Источник курса %s недоступен: %s", fn.__name__, exc)
-    return None
+        results = await asyncio.gather(
+            *(fn(session) for fn in fetchers),
+            return_exceptions=True,
+        )
+        for fn, res in zip(fetchers, results):
+            if isinstance(res, Exception):
+                logger.debug("Источник курса %s недоступен: %s", fn.__name__, res)
+            elif res is not None:
+                valid.append(res)
+    if not valid:
+        return None
+    if len(valid) == 1:
+        return valid[0]
+    valid.sort(key=lambda pair: pair[0])
+    mid = len(valid) // 2
+    if len(valid) == 2:
+        avg_val = (valid[0][0] + valid[1][0]) / 2.0
+        return avg_val, f"{valid[0][1]}+{valid[1][1]}"
+    return valid[mid]
 
 
 async def refresh_rub_rate_in_db(

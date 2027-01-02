@@ -1,3 +1,4 @@
+import asyncio
 import html
 import logging
 import re
@@ -49,6 +50,8 @@ from app.services.platega_service import (
     get_platega_min_rub,
     is_platega_enabled,
 )
+from app.services.subscription import check_user_subscription
+from app.validators import parse_pos_int, parse_usd_to_cents_safe
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +62,7 @@ class PaymentStates(StatesGroup):
 
 
 def _strip_html(raw: str) -> str:
-    clean = re.sub(r"<[^>]+>", "", raw or "").strip()
+    clean = html.unescape(re.sub(r"<[^>]+>", "", raw or "")).strip()
     return clean or "Оплата цифрового товара"
 
 
@@ -126,7 +129,19 @@ async def notify_purchase_bonuses(
 
 def setup_payments_router(config: Config, db: Database) -> Router:
     router = Router(name="payments")
-    router.callback_query.middleware(SubscriptionGateMiddleware(config=config, db=db))
+    sub_mw = SubscriptionGateMiddleware(config=config, db=db)
+    router.callback_query.middleware(sub_mw)
+    router.message.middleware(sub_mw)
+    user_charge_locks: dict[int, asyncio.Lock] = {}
+
+    def _get_charge_lock(uid: int) -> asyncio.Lock:
+        if len(user_charge_locks) > 5000:
+            user_charge_locks.clear()
+        lock = user_charge_locks.get(uid)
+        if lock is None:
+            lock = asyncio.Lock()
+            user_charge_locks[uid] = lock
+        return lock
 
     async def show_checkout_screen(
         event: Message | CallbackQuery,
@@ -156,6 +171,19 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         bonus_stars = int(u["bonus_stars"]) if u else 0
         pricing = calculate_order_pricing(item, qty, settings)
 
+        if (
+            pricing["total_rub"] <= 0
+            and pricing["total_usd_cents"] <= 0
+            and pricing["total_stars"] <= 0
+            and pricing["total_bonus"] <= 0
+        ):
+            err_free = "Этот материал доступен бесплатно — откройте его через карточку."
+            if isinstance(event, CallbackQuery):
+                await event.answer(err_free, show_alert=True)
+            else:
+                await event.answer(err_free)
+            return
+
         if pricing["total_rub"] > max_tx_rub:
             err_msg = (
                 f"❌ Сумма заказа ({format_rub(pricing['total_rub'])}) превышает лимит одной транзакции "
@@ -166,6 +194,9 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             else:
                 await event.answer(err_msg)
             return
+
+        if isinstance(event, CallbackQuery):
+            await event.answer()
 
         if pricing["total_rub"] > 0 and pricing["total_usd_cents"] > 0:
             total_str = f"<b>{format_rub(pricing['total_rub'])}</b> ({fmt_usd(pricing['total_usd_cents'])})"
@@ -216,22 +247,26 @@ def setup_payments_router(config: Config, db: Database) -> Router:
     async def cb_checkout(call: CallbackQuery, state: FSMContext) -> None:
         await state.clear()
         parts = (call.data or "").split(":")
-        if len(parts) != 3 or not (parts[1].isdigit() and parts[2].isdigit()):
+        item_id = parse_pos_int(parts[1]) if len(parts) == 3 else None
+        qty = parse_pos_int(parts[2]) if len(parts) == 3 else None
+        if item_id is None or qty is None:
             await call.answer()
             return
-        await call.answer()
-        await show_checkout_screen(call, call.from_user.id, int(parts[1]), int(parts[2]))
+        await show_checkout_screen(call, call.from_user.id, item_id, qty)
 
     @router.callback_query(F.data.startswith("checkout_custom:"))
     async def cb_checkout_custom(call: CallbackQuery, state: FSMContext) -> None:
         raw_id = (call.data or "").split(":")[-1]
-        if not raw_id.isdigit():
+        item_id = parse_pos_int(raw_id)
+        if item_id is None:
             await call.answer()
             return
-        item_id = int(raw_id)
         item = await db.get_item(item_id)
-        if not item:
-            await call.answer("Товар не найден", show_alert=True)
+        if not item or not item.get("is_active"):
+            await call.answer("Товар недоступен", show_alert=True)
+            return
+        if not allows_quantity(item):
+            await call.answer("Для этого товара количество всегда равно 1 шт.", show_alert=True)
             return
         settings = await db.get_all_settings()
         max_tx_rub = get_max_tx_rub(settings)
@@ -263,13 +298,13 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         raw = (message.text or "").strip()
         data = await state.get_data()
         item_id = int(data.get("qty_item_id", 0))
-        max_qty = int(data.get("qty_max", 1))
-        if not raw.isdigit() or int(raw) < 1 or int(raw) > max_qty:
+        max_qty = max(1, int(data.get("qty_max", 1)))
+        qty = parse_pos_int(raw, max_val=max_qty)
+        if qty is None:
             await message.answer(
                 f"Введите целое число от <b>1</b> до <b>{max_qty}</b>.", parse_mode="HTML"
             )
             return
-        qty = int(raw)
         item = await db.get_item(item_id)
         settings = await db.get_all_settings()
         max_tx_rub = get_max_tx_rub(settings)
@@ -292,21 +327,20 @@ def setup_payments_router(config: Config, db: Database) -> Router:
     @router.callback_query(F.data.startswith("pay:stars:"))
     async def cb_pay_stars(call: CallbackQuery, bot: Bot) -> None:
         parts = (call.data or "").split(":")
-        if len(parts) < 3 or not parts[2].isdigit() or not call.message:
+        item_id = parse_pos_int(parts[2]) if len(parts) >= 3 else None
+        if item_id is None or not call.message:
             await call.answer()
             return
 
-        item_id = int(parts[2])
-        qty = int(parts[3]) if len(parts) >= 4 and parts[3].isdigit() else 1
+        qty = (parse_pos_int(parts[3]) if len(parts) >= 4 else None) or 1
         item = await db.get_item(item_id)
-        if not item or not item.get("is_active"):
-            await call.answer("Материал недоступен", show_alert=True)
+        if not item or not item.get("is_active") or not item.get("is_paid"):
+            await call.answer("Материал недоступен для оплаты", show_alert=True)
             return
 
-        is_code_item = is_stock_based(item) or is_digital(item)
         if not allows_quantity(item):
             qty = 1
-        if not is_code_item and await db.has_access(call.from_user.id, item_id):
+        if not is_stock_based(item) and await db.has_access(call.from_user.id, item_id):
             await call.answer("У вас уже открыт доступ!", show_alert=True)
             await deliver_item_content(bot, call.message.chat.id, item)
             return
@@ -332,128 +366,265 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         title = (item.get("title") or "Товар")[:32]
         desc = f"Количество: {qty} шт. | " + _strip_html(item.get("description") or title)
 
-        await bot.send_invoice(
-            chat_id=call.message.chat.id,
-            title=title,
-            description=desc[:250],
-            payload=f"stars_item:{item_id}:{qty}:{call.from_user.id}",
-            provider_token="",
-            currency="XTR",
-            prices=[LabeledPrice(label=f"{title} ×{qty}", amount=stars_amount)],
-            reply_markup=InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [
-                        InlineKeyboardButton(
-                            text=f"⭐️ Оплатить {stars_amount} Stars",
-                            pay=True,
-                            style=ButtonStyle.PRIMARY,
-                        )
-                    ],
-                    [
-                        InlineKeyboardButton(
-                            text="✖ Отмена",
-                            callback_data=f"checkout:{item_id}:{qty}",
-                            style=ButtonStyle.DANGER,
-                        )
-                    ],
-                ]
-            ),
-        )
+        try:
+            await bot.send_invoice(
+                chat_id=call.message.chat.id,
+                title=title,
+                description=desc[:250],
+                payload=f"stars_item:{item_id}:{qty}:{call.from_user.id}",
+                provider_token="",
+                currency="XTR",
+                prices=[LabeledPrice(label=f"{title} ×{qty}", amount=stars_amount)],
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [
+                            InlineKeyboardButton(
+                                text=f"⭐️ Оплатить {stars_amount} Stars",
+                                pay=True,
+                                style=ButtonStyle.PRIMARY,
+                            )
+                        ],
+                        [
+                            InlineKeyboardButton(
+                                text="✖ Отмена",
+                                callback_data=f"checkout:{item_id}:{qty}",
+                                style=ButtonStyle.DANGER,
+                            )
+                        ],
+                    ]
+                ),
+            )
+        except Exception as exc:
+            logger.warning("send_invoice stars_item error: %s", exc)
+            await call.message.answer("⚠️ Не удалось выставить счёт Telegram Stars. Попробуйте другой способ оплаты.")
 
     @router.pre_checkout_query()
-    async def on_pre_checkout(query: PreCheckoutQuery) -> None:
-        payload = query.invoice_payload or ""
+    async def on_pre_checkout(query: PreCheckoutQuery, bot: Bot) -> None:
+        payload = (query.invoice_payload or "").strip()
+        if (query.currency or "").upper() != "XTR":
+            await query.answer(ok=False, error_message="Неподдерживаемая валюта платежа.")
+            return
+
+        settings = await db.get_all_settings()
+        if settings.get("enable_stars", "1") != "1":
+            await query.answer(ok=False, error_message="Оплата через Telegram Stars временно отключена.")
+            return
+
+        if query.from_user.id not in config.admin_ids:
+            is_sub, _ = await check_user_subscription(
+                bot, db, query.from_user.id, config.admin_ids
+            )
+            if not is_sub:
+                await query.answer(
+                    ok=False,
+                    error_message="Для покупки необходимо быть подписанным на наш канал.",
+                )
+                return
+
+        max_tx_rub = get_max_tx_rub(settings)
+
+        if payload.startswith("stars_topup:"):
+            parts = payload.split(":")
+            usd_cents = parse_pos_int(parts[1]) if len(parts) >= 3 else None
+            payer_uid = parse_pos_int(parts[2], max_val=10**18) if len(parts) >= 3 else None
+            if (
+                settings.get("enable_balance", "1") != "1"
+                or usd_cents is None
+                or usd_cents < 100
+                or payer_uid != query.from_user.id
+            ):
+                await query.answer(ok=False, error_message="Недействительный счёт пополнения.")
+                return
+            if rub_for_usd_cents(usd_cents, settings) > max_tx_rub:
+                await query.answer(ok=False, error_message="Сумма превышает лимит одной операции.")
+                return
+            try:
+                stars_rate = max(1, int(settings.get("stars_per_usd", "77") or "77"))
+            except ValueError:
+                stars_rate = 77
+            expected_stars = max(1, round((usd_cents / 100.0) * stars_rate))
+            if int(query.total_amount) != expected_stars:
+                await query.answer(
+                    ok=False,
+                    error_message="Курс изменился — создайте новый счёт на пополнение.",
+                )
+                return
+            await query.answer(ok=True)
+            return
+
         if payload.startswith("stars_item:"):
             parts = payload.split(":")
-            if len(parts) >= 2 and parts[1].isdigit():
-                item = await db.get_item(int(parts[1]))
-                qty = int(parts[2]) if len(parts) >= 4 and parts[2].isdigit() else 1
-                if not item or not item.get("is_active"):
-                    await query.answer(
-                        ok=False, error_message="Этот товар сейчас снят с продажи."
-                    )
-                    return
-        await query.answer(ok=True)
+            item_id = parse_pos_int(parts[1]) if len(parts) >= 4 else None
+            qty = parse_pos_int(parts[2]) if len(parts) >= 4 else None
+            payer_uid = parse_pos_int(parts[3], max_val=10**18) if len(parts) >= 4 else None
+            if item_id is None or qty is None or payer_uid != query.from_user.id:
+                await query.answer(ok=False, error_message="Некорректные данные счёта.")
+                return
+            item = await db.get_item(item_id)
+            if not item or not item.get("is_active") or not item.get("is_paid"):
+                await query.answer(
+                    ok=False, error_message="Этот товар сейчас снят с продажи."
+                )
+                return
+            if not allows_quantity(item) and qty != 1:
+                await query.answer(ok=False, error_message="Некорректное количество товара.")
+                return
+            if not is_stock_based(item) and await db.has_access(query.from_user.id, item_id):
+                await query.answer(
+                    ok=False,
+                    error_message="Этот цифровой товар уже куплен вами (смотрите в «Мои покупки»).",
+                )
+                return
+            pricing = calculate_order_pricing(item, qty, settings)
+            if pricing["total_rub"] > max_tx_rub:
+                await query.answer(
+                    ok=False, error_message="Сумма заказа превышает лимит одной операции."
+                )
+                return
+            expected_stars = int(pricing["total_stars"])
+            if expected_stars <= 0 or int(query.total_amount) != expected_stars:
+                await query.answer(
+                    ok=False,
+                    error_message="Цена товара изменилась. Откройте карточку и создайте новый счёт.",
+                )
+                return
+            await query.answer(ok=True)
+            return
+
+        await query.answer(ok=False, error_message="Неизвестный тип платежа.")
 
     @router.message(F.successful_payment)
     async def on_successful_stars_payment(message: Message, bot: Bot) -> None:
         sp = message.successful_payment
         if not sp or not message.from_user:
             return
+        if (sp.currency or "").upper() != "XTR":
+            logger.error("Unexpected currency in successful_payment: %s", sp.currency)
+            return
 
-        payload = sp.invoice_payload or ""
+        payload = (sp.invoice_payload or "").strip()
         user = message.from_user
+        charge_id = str(sp.telegram_payment_charge_id or "").strip()
         settings = await db.get_all_settings()
         use_ce = settings.get("use_custom_emoji", "1") == "1"
+
+        async def _create_and_complete_stars(
+            *,
+            item_id: int | None,
+            order_type: str,
+            amount: int,
+            currency: str,
+            quantity: int,
+        ) -> tuple[dict | None, list[str], bool]:
+            if hasattr(db, "create_and_complete_stars_order"):
+                return await db.create_and_complete_stars_order(
+                    user_id=user.id,
+                    item_id=item_id,
+                    order_type=order_type,
+                    amount=amount,
+                    currency=currency,
+                    quantity=quantity,
+                    charge_id=charge_id,
+                )
+            # Fallback для облегчённых тестовых моков без create_and_complete_stars_order
+            tx_key = f"stars:{charge_id}"
+            if hasattr(db, "get_used_payment_tx_ids") and tx_key in await db.get_used_payment_tx_ids([tx_key]):
+                return None, [], True
+            oid, _ = await db.create_order(
+                user_id=user.id,
+                item_id=item_id,
+                payment_method="stars",
+                amount=amount,
+                currency=currency,
+                status="pending",
+                quantity=quantity,
+                order_type=order_type,
+                receipt_note=charge_id,
+            )
+            if hasattr(db, "complete_order_with_tx"):
+                comp, ks = await db.complete_order_with_tx(oid, tx_key, "telegram_stars")
+                return comp, ks, comp is None
+            comp, ks = await db.complete_order_atomically(oid)
+            return comp, ks, comp is None
 
         # Пополнение баланса через Stars
         if payload.startswith("stars_topup:"):
             parts = payload.split(":")
-            if len(parts) >= 2 and parts[1].isdigit():
-                usd_cents = int(parts[1])
-                order_id, code = await db.create_order(
-                    user_id=user.id,
+            usd_cents = parse_pos_int(parts[1]) if len(parts) >= 2 else None
+            if usd_cents is not None:
+                completed, _, is_dup = await _create_and_complete_stars(
                     item_id=None,
-                    payment_method="stars",
+                    order_type="topup",
                     amount=usd_cents,
                     currency="USD_CENTS",
-                    status="pending",
-                    order_type="topup",
-                    receipt_note=sp.telegram_payment_charge_id,
+                    quantity=1,
                 )
-                await db.complete_order_atomically(order_id)
+                if is_dup or not completed:
+                    logger.info("Duplicate Stars topup ignored: charge_id=%s", charge_id)
+                    return
+                code = str(completed.get("order_code") or completed["id"])
                 u = await db.get_user(user.id)
                 new_bal_cents = int(u["balance_cents"]) if u else usd_cents
-                await message.answer(
-                    f"{ce('check_box', use_ce)} <b>Баланс пополнен на {format_usd_with_rub(usd_cents, settings)}!</b>\n"
-                    f"Номер операции: <code>#{code}</code>\n"
-                    f"{ce('money_bag', use_ce)} Текущий баланс: <b>{format_usd_with_rub(new_bal_cents, settings)}</b>",
-                    parse_mode="HTML",
-                )
+                try:
+                    await message.answer(
+                        f"{ce('check_box', use_ce)} <b>Баланс пополнен на {format_usd_with_rub(usd_cents, settings)}!</b>\n"
+                        f"Номер операции: <code>#{code}</code>\n"
+                        f"{ce('money_bag', use_ce)} Текущий баланс: <b>{format_usd_with_rub(new_bal_cents, settings)}</b>",
+                        parse_mode="HTML",
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to send Stars topup confirmation to %s: %s", user.id, exc)
             return
 
         if not payload.startswith("stars_item:"):
             return
 
         parts = payload.split(":")
-        if len(parts) < 2 or not parts[1].isdigit():
+        item_id = parse_pos_int(parts[1]) if len(parts) >= 2 else None
+        if item_id is None:
             return
 
-        item_id = int(parts[1])
-        qty = int(parts[2]) if len(parts) >= 4 and parts[2].isdigit() else 1
+        qty = (parse_pos_int(parts[2]) if len(parts) >= 4 else None) or 1
         item = await db.get_item(item_id)
+        if item and not allows_quantity(item):
+            qty = 1
 
-        order_id, order_code = await db.create_order(
-            user_id=user.id,
-            item_id=item_id,
-            payment_method="stars",
+        completed, keys, is_dup = await _create_and_complete_stars(
+            item_id=item_id if item else None,
+            order_type="item",
             amount=sp.total_amount,
             currency=sp.currency,
-            status="pending",
             quantity=qty,
-            receipt_note=sp.telegram_payment_charge_id,
         )
-        completed, keys = await db.complete_order_atomically(order_id)
-        delivery_status = str((completed or {}).get("delivery_status") or "delivered")
-        missing_count = int((completed or {}).get("missing_count") or 0)
+        if is_dup or not completed:
+            logger.info("Duplicate Stars item payment ignored: charge_id=%s", charge_id)
+            return
+
+        order_id = int(completed["id"])
+        order_code = str(completed.get("order_code") or order_id)
+        delivery_status = str(completed.get("delivery_status") or "delivered")
+        missing_count = int(completed.get("missing_count") or 0)
         buyer_bonus = await notify_purchase_bonuses(
             bot, db, user.id, order_id=order_id
         )
 
         if item:
-            await deliver_item_content(
-                bot,
-                message.chat.id,
-                item,
-                order_code=order_code,
-                delivered_keys=keys,
-                payment_kind="stars",
-                bonus_earned=buyer_bonus,
-                use_ce=use_ce,
-                order_id=order_id,
-                quantity=qty,
-                delivery_status=delivery_status,
-            )
+            try:
+                await deliver_item_content(
+                    bot,
+                    message.chat.id,
+                    item,
+                    order_code=order_code,
+                    delivered_keys=keys,
+                    payment_kind="stars",
+                    bonus_earned=buyer_bonus,
+                    use_ce=use_ce,
+                    order_id=order_id,
+                    quantity=qty,
+                    delivery_status=delivery_status,
+                )
+            except Exception as exc:
+                logger.warning("Ошибка выдачи Stars-заказа #%s пользователю %s: %s", order_id, user.id, exc)
 
         if item and delivery_status == "waiting_codes":
             await notify_admins_missing_codes(
@@ -473,8 +644,8 @@ def setup_payments_router(config: Config, db: Database) -> Router:
                 stock_mode=str(item.get("stock_mode") or "keys"),
             )
         else:
-            uname = f"@{user.username}" if user.username else "без @username"
-            item_title = html.escape(item["title"]) if item else f"#{item_id}"
+            uname = f"@{html.escape(user.username)}" if user.username else "без @username"
+            item_title = html.escape(item["title"]) if item else f"#{item_id} (удалён)"
             notify_text = (
                 f"💰 <b>Новая продажа за Telegram Stars!</b>\n"
                 f"Заказ: <code>#{order_code}</code>\n"
@@ -638,17 +809,21 @@ def setup_payments_router(config: Config, db: Database) -> Router:
     @router.callback_query(F.data.startswith("pay:platega:"))
     async def cb_pay_platega(call: CallbackQuery, bot: Bot) -> None:
         parts = (call.data or "").split(":")
-        if len(parts) < 4 or not (parts[2].isdigit() and parts[3].isdigit()):
+        item_id = parse_pos_int(parts[2]) if len(parts) >= 4 else None
+        qty = parse_pos_int(parts[3]) if len(parts) >= 4 else None
+        if item_id is None or qty is None:
             await call.answer()
             return
 
-        item_id, qty = int(parts[2]), int(parts[3])
         item = await db.get_item(item_id)
-        if not item or not item.get("is_active"):
-            await call.answer("Товар недоступен", show_alert=True)
+        if not item or not item.get("is_active") or not item.get("is_paid"):
+            await call.answer("Товар недоступен для оплаты", show_alert=True)
             return
         if not allows_quantity(item):
             qty = 1
+        if not is_stock_based(item) and await db.has_access(call.from_user.id, item_id):
+            await call.answer("Этот товар уже куплен (смотрите в «Мои покупки»)", show_alert=True)
+            return
 
         settings = await db.get_all_settings()
         pricing = calculate_order_pricing(item, qty, settings)
@@ -670,14 +845,20 @@ def setup_payments_router(config: Config, db: Database) -> Router:
     @router.callback_query(F.data.startswith("pay:cryptobot:"))
     async def cb_pay_cryptobot(call: CallbackQuery) -> None:
         parts = (call.data or "").split(":")
-        if len(parts) < 4 or not (parts[2].isdigit() and parts[3].isdigit()):
+        item_id = parse_pos_int(parts[2]) if len(parts) >= 4 else None
+        qty = parse_pos_int(parts[3]) if len(parts) >= 4 else None
+        if item_id is None or qty is None or not call.message:
             await call.answer()
             return
 
-        item_id, qty = int(parts[2]), int(parts[3])
         item = await db.get_item(item_id)
-        if not item or not item.get("is_active"):
-            await call.answer("Товар недоступен", show_alert=True)
+        if not item or not item.get("is_active") or not item.get("is_paid"):
+            await call.answer("Товар недоступен для оплаты", show_alert=True)
+            return
+        if not allows_quantity(item):
+            qty = 1
+        if not is_stock_based(item) and await db.has_access(call.from_user.id, item_id):
+            await call.answer("Этот товар уже куплен (смотрите в «Мои покупки»)", show_alert=True)
             return
 
         settings = await db.get_all_settings()
@@ -709,6 +890,7 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             currency="USD_CENTS",
             status="pending",
             quantity=qty,
+            ttl_minutes=60,
         )
 
         client = CryptoBotClient(
@@ -758,11 +940,11 @@ def setup_payments_router(config: Config, db: Database) -> Router:
     @router.callback_query(F.data.startswith("pay:check:"))
     async def cb_pay_check(call: CallbackQuery, bot: Bot) -> None:
         raw_id = (call.data or "").split(":")[-1]
-        if not raw_id.isdigit() or not call.message:
+        order_id = parse_pos_int(raw_id)
+        if order_id is None or not call.message:
             await call.answer()
             return
 
-        order_id = int(raw_id)
         order = await db.get_order(order_id)
         if not order or order["user_id"] != call.from_user.id:
             await call.answer("Счёт не найден", show_alert=True)
@@ -827,6 +1009,10 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             )
             return
 
+        if order.get("payment_method") != "cryptobot":
+            await call.answer("Этот способ оплаты не поддерживает автопроверку", show_alert=True)
+            return
+
         settings = await db.get_all_settings()
         use_ce = settings.get("use_custom_emoji", "1") == "1"
         token = settings.get("cryptobot_token", "").strip()
@@ -844,6 +1030,12 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             await call.answer("Ошибка связи с CryptoBot, попробуйте через пару секунд", show_alert=True)
             return
 
+        if inv_status == "expired":
+            if hasattr(db, "mark_order_status_if_pending"):
+                await db.mark_order_status_if_pending(order_id, "expired")
+            await call.answer("⏳ Срок действия счёта CryptoBot истёк. Создайте новый!", show_alert=True)
+            return
+
         if inv_status != "paid":
             await call.answer(
                 "⏳ Оплата пока не поступила. Оплатите счёт и нажмите «Проверить оплату» ещё раз!",
@@ -851,7 +1043,14 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             )
             return
 
-        completed, keys = await db.complete_order_atomically(order_id)
+        if hasattr(db, "complete_order_with_tx"):
+            completed, keys = await db.complete_order_with_tx(
+                order_id,
+                f"cryptobot:{order['external_invoice_id']}",
+                "cryptobot",
+            )
+        else:
+            completed, keys = await db.complete_order_atomically(order_id)
         if not completed:
             await call.answer("Заказ уже обработан", show_alert=True)
             return
@@ -866,12 +1065,15 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             u = await db.get_user(call.from_user.id)
             amt_cents = int(completed["amount"])
             bal_cents = int(u["balance_cents"]) if u else amt_cents
-            await call.message.answer(
-                f"{ce('check_box', use_ce)} <b>Баланс успешно пополнен на {format_usd_with_rub(amt_cents, settings)}!</b>\n"
-                f"Счёт: <code>#{completed['order_code']}</code>\n"
-                f"{ce('money_bag', use_ce)} Текущий баланс: <b>{format_usd_with_rub(bal_cents, settings)}</b>",
-                parse_mode="HTML",
-            )
+            try:
+                await call.message.answer(
+                    f"{ce('check_box', use_ce)} <b>Баланс успешно пополнен на {format_usd_with_rub(amt_cents, settings)}!</b>\n"
+                    f"Счёт: <code>#{completed['order_code']}</code>\n"
+                    f"{ce('money_bag', use_ce)} Текущий баланс: <b>{format_usd_with_rub(bal_cents, settings)}</b>",
+                    parse_mode="HTML",
+                )
+            except Exception as exc:
+                logger.warning("CryptoBot topup msg failed for %s: %s", call.from_user.id, exc)
             return
 
         item = await db.get_item(int(completed["item_id"])) if completed.get("item_id") else None
@@ -881,19 +1083,22 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             bot, db, call.from_user.id, order_id=int(completed["id"])
         )
         if item:
-            await deliver_item_content(
-                bot,
-                call.message.chat.id,
-                item,
-                order_code=completed["order_code"],
-                delivered_keys=keys,
-                payment_kind="cryptobot",
-                bonus_earned=buyer_bonus,
-                use_ce=use_ce,
-                order_id=int(completed["id"]),
-                quantity=int(completed.get("quantity") or 1),
-                delivery_status=delivery_status,
-            )
+            try:
+                await deliver_item_content(
+                    bot,
+                    call.message.chat.id,
+                    item,
+                    order_code=completed["order_code"],
+                    delivered_keys=keys,
+                    payment_kind="cryptobot",
+                    bonus_earned=buyer_bonus,
+                    use_ce=use_ce,
+                    order_id=int(completed["id"]),
+                    quantity=int(completed.get("quantity") or 1),
+                    delivery_status=delivery_status,
+                )
+            except Exception as exc:
+                logger.warning("CryptoBot delivery failed for order #%s: %s", completed["id"], exc)
 
         user = call.from_user
         if item and delivery_status == "waiting_codes":
@@ -936,104 +1141,135 @@ def setup_payments_router(config: Config, db: Database) -> Router:
     @router.callback_query(F.data.startswith("pay:balance:"))
     async def cb_pay_balance(call: CallbackQuery, bot: Bot) -> None:
         parts = (call.data or "").split(":")
-        if len(parts) < 4 or not (parts[2].isdigit() and parts[3].isdigit()) or not call.message:
+        item_id = parse_pos_int(parts[2]) if len(parts) >= 4 else None
+        qty = parse_pos_int(parts[3]) if len(parts) >= 4 else None
+        if item_id is None or qty is None or not call.message:
             await call.answer()
             return
 
-        item_id, qty = int(parts[2]), int(parts[3])
-        item = await db.get_item(item_id)
-        if not item or not item.get("is_active"):
-            await call.answer("Товар недоступен", show_alert=True)
+        lock = _get_charge_lock(call.from_user.id)
+        if lock.locked():
+            await call.answer("⏳ Заказ уже обрабатывается...", show_alert=False)
             return
 
-        settings = await db.get_all_settings()
-        use_ce = settings.get("use_custom_emoji", "1") == "1"
-        max_tx_rub = get_max_tx_rub(settings)
-        pricing = calculate_order_pricing(item, qty, settings)
-        if pricing["total_rub"] > max_tx_rub:
-            await call.answer(
-                f"Сумма заказа превышает лимит одной транзакции ({format_rub(max_tx_rub)})!",
-                show_alert=True,
-            )
-            return
-        cost_cents = pricing["total_usd_cents"]
+        async with lock:
+            settings = await db.get_all_settings()
+            if settings.get("enable_balance", "1") != "1":
+                await call.answer("Оплата с внутреннего баланса отключена", show_alert=True)
+                return
 
-        ok, status, info = await db.pay_with_balance(
-            call.from_user.id, item_id, qty, cost_cents
-        )
-        if not ok or not info:
-            if status.startswith("insufficient:"):
-                _, bal, need = status.split(":")
-                need_rub = pricing["total_rub"] if pricing["total_rub"] > 0 else None
+            item = await db.get_item(item_id)
+            if not item or not item.get("is_active") or not item.get("is_paid"):
+                await call.answer("Товар недоступен для оплаты с баланса", show_alert=True)
+                return
+
+            if not allows_quantity(item):
+                qty = 1
+            else:
+                hard_cap = max(20, int(item.get("stock_count") or 0))
+                if qty > hard_cap:
+                    qty = hard_cap
+
+            if not is_stock_based(item) and await db.has_access(call.from_user.id, item_id):
+                await call.answer("Этот товар уже куплен (смотрите в «Мои покупки»)", show_alert=True)
+                return
+
+            use_ce = settings.get("use_custom_emoji", "1") == "1"
+            max_tx_rub = get_max_tx_rub(settings)
+            pricing = calculate_order_pricing(item, qty, settings)
+            cost_cents = int(pricing["total_usd_cents"])
+            if cost_cents <= 0:
+                await call.answer("Этот товар нельзя оплатить с баланса", show_alert=True)
+                return
+            if pricing["total_rub"] > max_tx_rub:
                 await call.answer(
-                    f"❌ Недостаточно средств на балансе!\n"
-                    f"У вас: {format_usd_with_rub(int(bal), settings)}, "
-                    f"нужно: {format_usd_with_rub(int(need), settings, rub_override=need_rub)}.\n"
-                    f"Пополните баланс в разделе «Профиль».",
+                    f"Сумма заказа превышает лимит одной транзакции ({format_rub(max_tx_rub)})!",
                     show_alert=True,
                 )
                 return
-            await call.answer("Не удалось оплатить с баланса", show_alert=True)
-            return
 
-        await call.answer("✅ Оплачено с баланса!")
-        try:
-            await call.message.delete()
-        except Exception:
-            pass
-
-        delivery_status = str(info.get("delivery_status") or "delivered")
-        missing_count = int(info.get("missing_count") or 0)
-        buyer_bonus = await notify_purchase_bonuses(
-            bot, db, call.from_user.id, order_id=int(info["order_id"])
-        )
-        await deliver_item_content(
-            bot,
-            call.message.chat.id,
-            item,
-            order_code=info["order_code"],
-            delivered_keys=info["keys"],
-            payment_kind="balance",
-            bonus_earned=buyer_bonus,
-            use_ce=use_ce,
-            order_id=int(info["order_id"]),
-            quantity=qty,
-            delivery_status=delivery_status,
-        )
-
-        user = call.from_user
-        if delivery_status == "waiting_codes":
-            await notify_admins_missing_codes(
-                bot,
-                config.admin_ids,
-                item_id=item_id,
-                order_id=int(info["order_id"]),
-                order_code=info["order_code"],
-                item_title=item["title"],
-                quantity=qty,
-                missing_count=missing_count,
-                payment_label="Внутренний баланс",
-                amount_str=fmt_usd(cost_cents),
-                buyer_id=user.id,
-                buyer_name=user.full_name,
-                buyer_username=user.username or "",
-                stock_mode=str(item.get("stock_mode") or "keys"),
+            ok, status, info = await db.pay_with_balance(
+                call.from_user.id, item_id, qty, cost_cents
             )
-        else:
-            uname = f"@{user.username}" if user.username else "без @username"
-            for admin_id in config.admin_ids:
-                try:
-                    await bot.send_message(
-                        admin_id,
-                        f"💰 <b>Продажа с внутреннего баланса!</b>\n"
-                        f"Заказ: <code>#{info['order_code']}</code>\n"
-                        f"Товар: <b>{html.escape(item['title'])}</b> (×{qty})\n"
-                        f"Сумма: <b>{fmt_usd(cost_cents)}</b>\n"
-                        f"Покупатель: <b>{html.escape(user.full_name)}</b> ({uname}, <code>{user.id}</code>)",
-                        parse_mode="HTML",
+            if not ok or not info:
+                if status == "already_owned":
+                    await call.answer("У вас уже открыт доступ!", show_alert=True)
+                    return
+                if status.startswith("insufficient:"):
+                    _, bal, need = status.split(":")
+                    need_rub = pricing["total_rub"] if pricing["total_rub"] > 0 else None
+                    await call.answer(
+                        f"❌ Недостаточно средств на балансе!\n"
+                        f"У вас: {format_usd_with_rub(int(bal), settings)}, "
+                        f"нужно: {format_usd_with_rub(int(need), settings, rub_override=need_rub)}.\n"
+                        f"Пополните баланс в разделе «Профиль».",
+                        show_alert=True,
                     )
-                except Exception:
-                    pass
+                    return
+                await call.answer("Не удалось оплатить с баланса", show_alert=True)
+                return
+
+            await call.answer("✅ Оплачено с баланса!")
+            try:
+                await call.message.delete()
+            except Exception:
+                pass
+
+            delivery_status = str(info.get("delivery_status") or "delivered")
+            missing_count = int(info.get("missing_count") or 0)
+            buyer_bonus = await notify_purchase_bonuses(
+                bot, db, call.from_user.id, order_id=int(info["order_id"])
+            )
+            try:
+                await deliver_item_content(
+                    bot,
+                    call.message.chat.id,
+                    item,
+                    order_code=info["order_code"],
+                    delivered_keys=info["keys"],
+                    payment_kind="balance",
+                    bonus_earned=buyer_bonus,
+                    use_ce=use_ce,
+                    order_id=int(info["order_id"]),
+                    quantity=qty,
+                    delivery_status=delivery_status,
+                )
+            except Exception as exc:
+                logger.warning("Balance delivery failed for order #%s: %s", info["order_id"], exc)
+
+            user = call.from_user
+            if delivery_status == "waiting_codes":
+                await notify_admins_missing_codes(
+                    bot,
+                    config.admin_ids,
+                    item_id=item_id,
+                    order_id=int(info["order_id"]),
+                    order_code=info["order_code"],
+                    item_title=item["title"],
+                    quantity=qty,
+                    missing_count=missing_count,
+                    payment_label="Внутренний баланс",
+                    amount_str=fmt_usd(cost_cents),
+                    buyer_id=user.id,
+                    buyer_name=user.full_name,
+                    buyer_username=user.username or "",
+                    stock_mode=str(item.get("stock_mode") or "keys"),
+                )
+            else:
+                uname = f"@{html.escape(user.username)}" if user.username else "без @username"
+                for admin_id in config.admin_ids:
+                    try:
+                        await bot.send_message(
+                            admin_id,
+                            f"💰 <b>Продажа с внутреннего баланса!</b>\n"
+                            f"Заказ: <code>#{info['order_code']}</code>\n"
+                            f"Товар: <b>{html.escape(item['title'])}</b> (×{qty})\n"
+                            f"Сумма: <b>{fmt_usd(cost_cents)}</b>\n"
+                            f"Покупатель: <b>{html.escape(user.full_name)}</b> ({uname}, <code>{user.id}</code>)",
+                            parse_mode="HTML",
+                        )
+                    except Exception:
+                        pass
 
     # ==========================================
     # 4. ОБМЕН ЗА БОНУСНЫЕ ЗВЁЗДЫ (С КРАСИВОЙ ВЫДАЧЕЙ)
@@ -1042,91 +1278,110 @@ def setup_payments_router(config: Config, db: Database) -> Router:
     @router.callback_query(F.data.startswith("pay:bonus:"))
     async def cb_pay_bonus(call: CallbackQuery, bot: Bot) -> None:
         parts = (call.data or "").split(":")
-        if len(parts) < 3 or not parts[2].isdigit() or not call.message:
+        item_id = parse_pos_int(parts[2]) if len(parts) >= 3 else None
+        if item_id is None or not call.message:
             await call.answer()
             return
 
-        item_id = int(parts[2])
-        qty = int(parts[3]) if len(parts) >= 4 and parts[3].isdigit() else 1
-        item = await db.get_item(item_id)
-        if not item or not item.get("is_active"):
-            await call.answer("Материал недоступен", show_alert=True)
+        qty = (parse_pos_int(parts[3]) if len(parts) >= 4 else None) or 1
+        lock = _get_charge_lock(call.from_user.id)
+        if lock.locked():
+            await call.answer("⏳ Обмен уже выполняется...", show_alert=False)
             return
 
-        settings = await db.get_all_settings()
-        use_ce = settings.get("use_custom_emoji", "1") == "1"
-
-        ok, status, info = await db.spend_bonus_for_item(call.from_user.id, item_id, qty)
-        if not ok or not info:
-            if status == "already_owned":
-                await call.answer("У вас уже открыт доступ!", show_alert=True)
-                await deliver_item_content(bot, call.message.chat.id, item, use_ce=use_ce)
+        async with lock:
+            item = await db.get_item(item_id)
+            if not item or not item.get("is_active"):
+                await call.answer("Материал недоступен", show_alert=True)
                 return
-            if status.startswith("insufficient:"):
-                _, bal, cost = status.split(":")
-                await call.answer(
-                    f"❌ Недостаточно бонусов!\nВаш баланс: {bal}, нужно: {cost}.\nПриглашайте друзей в разделе «Бонусная система»!",
-                    show_alert=True,
+
+            if not allows_quantity(item):
+                qty = 1
+            else:
+                hard_cap = max(20, int(item.get("stock_count") or 0))
+                if qty > hard_cap:
+                    qty = hard_cap
+
+            settings = await db.get_all_settings()
+            use_ce = settings.get("use_custom_emoji", "1") == "1"
+
+            ok, status, info = await db.spend_bonus_for_item(call.from_user.id, item_id, qty)
+            if not ok or not info:
+                if status == "already_owned":
+                    await call.answer("У вас уже открыт доступ!", show_alert=True)
+                    try:
+                        await deliver_item_content(bot, call.message.chat.id, item, use_ce=use_ce)
+                    except Exception:
+                        pass
+                    return
+                if status.startswith("insufficient:"):
+                    _, bal, cost = status.split(":")
+                    await call.answer(
+                        f"❌ Недостаточно бонусов!\nВаш баланс: {bal}, нужно: {cost}.\nПриглашайте друзей в разделе «Бонусная система»!",
+                        show_alert=True,
+                    )
+                    return
+                await call.answer("Этот товар нельзя обменять за бонусы", show_alert=True)
+                return
+
+            await call.answer("🎉 Обмен выполнен!")
+            try:
+                await call.message.delete()
+            except Exception:
+                pass
+
+            delivery_status = str(info.get("delivery_status") or "delivered")
+            missing_count = int(info.get("missing_count") or 0)
+            try:
+                await deliver_item_content(
+                    bot,
+                    call.message.chat.id,
+                    item,
+                    order_code=info["order_code"],
+                    delivered_keys=info["keys"],
+                    payment_kind="bonus",
+                    bonus_spent=info["total_cost"],
+                    use_ce=use_ce,
+                    order_id=int(info["order_id"]),
+                    quantity=qty,
+                    delivery_status=delivery_status,
                 )
-                return
-            await call.answer("Этот товар нельзя обменять за бонусы", show_alert=True)
-            return
+            except Exception as exc:
+                logger.warning("Bonus delivery failed for order #%s: %s", info["order_id"], exc)
 
-        await call.answer("🎉 Обмен выполнен!")
-        try:
-            await call.message.delete()
-        except Exception:
-            pass
-
-        delivery_status = str(info.get("delivery_status") or "delivered")
-        missing_count = int(info.get("missing_count") or 0)
-        await deliver_item_content(
-            bot,
-            call.message.chat.id,
-            item,
-            order_code=info["order_code"],
-            delivered_keys=info["keys"],
-            payment_kind="bonus",
-            bonus_spent=info["total_cost"],
-            use_ce=use_ce,
-            order_id=int(info["order_id"]),
-            quantity=qty,
-            delivery_status=delivery_status,
-        )
-
-        user = call.from_user
-        b_word = plural_ru(info["total_cost"], ("бонус", "бонуса", "бонусов"))
-        if delivery_status == "waiting_codes":
-            await notify_admins_missing_codes(
-                bot,
-                config.admin_ids,
-                item_id=item_id,
-                order_id=int(info["order_id"]),
-                order_code=info["order_code"],
-                item_title=item["title"],
-                quantity=qty,
-                missing_count=missing_count,
-                payment_label="Обмен бонусов",
-                amount_str=f"{info['total_cost']} {b_word}",
-                buyer_id=user.id,
-                buyer_name=user.full_name,
-                buyer_username=user.username or "",
-                stock_mode=str(item.get("stock_mode") or "keys"),
-            )
-        else:
-            uname = f"@{user.username}" if user.username else "без @username"
-            notify_text = (
-                f"🎁 <b>Обмен бонусов!</b>\n"
-                f"Заказ: <code>#{info['order_code']}</code>\n"
-                f"Товар: <b>{html.escape(item['title'])}</b> (×{qty})\n"
-                f"Списано: <b>{info['total_cost']} {b_word}</b>\n"
-                f"Пользователь: <b>{html.escape(user.full_name)}</b> ({uname}, <code>{user.id}</code>)"
-            )
-            for admin_id in config.admin_ids:
-                try:
-                    await bot.send_message(admin_id, notify_text, parse_mode="HTML")
-                except Exception:
-                    pass
+            user = call.from_user
+            b_word = plural_ru(info["total_cost"], ("бонус", "бонуса", "бонусов"))
+            if delivery_status == "waiting_codes":
+                await notify_admins_missing_codes(
+                    bot,
+                    config.admin_ids,
+                    item_id=item_id,
+                    order_id=int(info["order_id"]),
+                    order_code=info["order_code"],
+                    item_title=item["title"],
+                    quantity=qty,
+                    missing_count=missing_count,
+                    payment_label="Обмен бонусов",
+                    amount_str=f"{info['total_cost']} {b_word}",
+                    buyer_id=user.id,
+                    buyer_name=user.full_name,
+                    buyer_username=user.username or "",
+                    stock_mode=str(item.get("stock_mode") or "keys"),
+                )
+            else:
+                uname = f"@{html.escape(user.username)}" if user.username else "без @username"
+                notify_text = (
+                    f"🎁 <b>Обмен бонусов!</b>\n"
+                    f"Заказ: <code>#{info['order_code']}</code>\n"
+                    f"Товар: <b>{html.escape(item['title'])}</b> (×{qty})\n"
+                    f"Списано: <b>{info['total_cost']} {b_word}</b>\n"
+                    f"Пользователь: <b>{html.escape(user.full_name)}</b> ({uname}, <code>{user.id}</code>)"
+                )
+                for admin_id in config.admin_ids:
+                    try:
+                        await bot.send_message(admin_id, notify_text, parse_mode="HTML")
+                    except Exception:
+                        pass
 
     # ==========================================
     # 5. BINANCE AUTO-PAY (UID / BEP-20 / TRC-20) И СБП (СКРИНЫ 7 И 9)
@@ -1141,6 +1396,14 @@ def setup_payments_router(config: Config, db: Database) -> Router:
         order_type: str,
         settings: dict[str, str],
     ) -> None:
+        toggle_key_map = {
+            "trc20": "enable_trc20",
+            "bep20": "enable_bep20",
+            "binance_uid": "enable_binance_uid",
+        }
+        if settings.get(toggle_key_map.get(method, ""), "0") != "1":
+            await call.answer("Этот способ оплаты временно отключён", show_alert=True)
+            return
         use_ce = settings.get("use_custom_emoji", "1") == "1"
         api_key = settings.get("binance_api_key", "").strip()
         api_secret = settings.get("binance_api_secret", "").strip()
@@ -1235,18 +1498,24 @@ def setup_payments_router(config: Config, db: Database) -> Router:
     async def cb_pay_direct(call: CallbackQuery, state: FSMContext) -> None:
         await state.clear()
         parts = (call.data or "").split(":")
-        if len(parts) < 5 or not (parts[3].isdigit() and parts[4].isdigit()):
+        item_id = parse_pos_int(parts[3]) if len(parts) >= 5 else None
+        qty = parse_pos_int(parts[4]) if len(parts) >= 5 else None
+        if item_id is None or qty is None:
             await call.answer()
             return
 
-        method, item_id, qty = parts[2], int(parts[3]), int(parts[4])
+        method = parts[2]
         item = await db.get_item(item_id)
-        if not item or not item.get("is_active"):
-            await call.answer("Товар недоступен", show_alert=True)
+        if not item or not item.get("is_active") or not item.get("is_paid"):
+            await call.answer("Товар недоступен для оплаты", show_alert=True)
+            return
+        if not allows_quantity(item):
+            qty = 1
+        if not is_stock_based(item) and await db.has_access(call.from_user.id, item_id):
+            await call.answer("Этот товар уже куплен (смотрите в «Мои покупки»)", show_alert=True)
             return
 
         settings = await db.get_all_settings()
-        use_ce = settings.get("use_custom_emoji", "1") == "1"
         max_tx_rub = get_max_tx_rub(settings)
         pricing = calculate_order_pricing(item, qty, settings)
         if pricing["total_rub"] > max_tx_rub:
@@ -1278,8 +1547,9 @@ def setup_payments_router(config: Config, db: Database) -> Router:
     async def cb_pay_cancel(call: CallbackQuery, state: FSMContext) -> None:
         await state.clear()
         raw_id = (call.data or "").split(":")[-1]
-        if raw_id.isdigit():
-            await db.cancel_order(int(raw_id), call.from_user.id)
+        oid = parse_pos_int(raw_id)
+        if oid is not None:
+            await db.cancel_order(oid, call.from_user.id)
         await call.answer("Счёт отменён")
         settings = await db.get_all_settings()
         use_ce = settings.get("use_custom_emoji", "1") == "1"
@@ -1317,8 +1587,11 @@ def setup_payments_router(config: Config, db: Database) -> Router:
     @router.callback_query(F.data == "topup:start")
     async def cb_topup_start(call: CallbackQuery, state: FSMContext) -> None:
         await state.clear()
-        await call.answer()
         settings = await db.get_all_settings()
+        if settings.get("enable_balance", "1") != "1":
+            await call.answer("Внутренний баланс временно отключён", show_alert=True)
+            return
+        await call.answer()
         use_ce = settings.get("use_custom_emoji", "1") == "1"
         max_tx_rub = get_max_tx_rub(settings)
         max_cents = get_max_topup_usd_cents(settings)
@@ -1371,8 +1644,11 @@ def setup_payments_router(config: Config, db: Database) -> Router:
 
     @router.callback_query(F.data == "topup:custom")
     async def cb_topup_custom(call: CallbackQuery, state: FSMContext) -> None:
-        await call.answer()
         settings = await db.get_all_settings()
+        if settings.get("enable_balance", "1") != "1":
+            await call.answer("Внутренний баланс временно отключён", show_alert=True)
+            return
+        await call.answer()
         max_tx_rub = get_max_tx_rub(settings)
         max_cents = get_max_topup_usd_cents(settings)
         await state.set_state(PaymentStates.waiting_topup_amount)
@@ -1385,14 +1661,15 @@ def setup_payments_router(config: Config, db: Database) -> Router:
 
     @router.message(PaymentStates.waiting_topup_amount)
     async def process_topup_amount(message: Message, state: FSMContext) -> None:
-        raw = (message.text or "").strip().replace(",", ".")
-        try:
-            val = float(raw)
-        except ValueError:
+        settings = await db.get_all_settings()
+        if settings.get("enable_balance", "1") != "1":
+            await state.clear()
+            await message.answer("Внутренний баланс временно отключён.")
+            return
+        cents = parse_usd_to_cents_safe(message.text or "")
+        if cents is None:
             await message.answer("Введите корректное число в USD, например: <code>5</code>", parse_mode="HTML")
             return
-        cents = round(val * 100)
-        settings = await db.get_all_settings()
         max_tx_rub = get_max_tx_rub(settings)
         max_cents = get_max_topup_usd_cents(settings)
         if cents < 100 or cents > max_cents or rub_for_usd_cents(cents, settings) > max_tx_rub:
@@ -1407,16 +1684,32 @@ def setup_payments_router(config: Config, db: Database) -> Router:
 
     async def show_topup_methods(event: Message | CallbackQuery, usd_cents: int) -> None:
         settings = await db.get_all_settings()
+        if settings.get("enable_balance", "1") != "1":
+            err_dis = "Внутренний баланс временно отключён."
+            if isinstance(event, CallbackQuery):
+                await event.answer(err_dis, show_alert=True)
+            else:
+                await event.answer(err_dis)
+            return
         use_ce = settings.get("use_custom_emoji", "1") == "1"
         max_tx_rub = get_max_tx_rub(settings)
         rub_equiv = rub_for_usd_cents(usd_cents, settings)
-        if usd_cents < 100 or rub_equiv > max_tx_rub:
+        if usd_cents < 100:
+            err = "❌ Минимальная сумма пополнения — $1."
+            if isinstance(event, CallbackQuery):
+                await event.answer(err, show_alert=True)
+            else:
+                await event.answer(err)
+            return
+        if rub_equiv > max_tx_rub:
             err = f"❌ Сумма пополнения превышает лимит одной транзакции ({format_rub(max_tx_rub)})."
             if isinstance(event, CallbackQuery):
                 await event.answer(err, show_alert=True)
             else:
                 await event.answer(err)
             return
+        if isinstance(event, CallbackQuery):
+            await event.answer()
         try:
             stars_rate = max(1, int(settings.get("stars_per_usd", "77") or "77"))
         except ValueError:
@@ -1519,25 +1812,29 @@ def setup_payments_router(config: Config, db: Database) -> Router:
     @router.callback_query(F.data.startswith("topup:amt:"))
     async def cb_topup_amt(call: CallbackQuery) -> None:
         raw = (call.data or "").split(":")[-1]
-        if not raw.isdigit():
+        usd_cents = parse_pos_int(raw)
+        if usd_cents is None:
             await call.answer()
             return
-        await call.answer()
-        await show_topup_methods(call, int(raw))
+        await show_topup_methods(call, usd_cents)
 
     @router.callback_query(F.data.startswith("topup:pay:"))
     async def cb_topup_pay(call: CallbackQuery, bot: Bot) -> None:
         parts = (call.data or "").split(":")
-        if len(parts) != 4 or not parts[3].isdigit() or not call.message:
+        usd_cents = parse_pos_int(parts[3]) if len(parts) == 4 else None
+        if usd_cents is None or not call.message:
             await call.answer()
             return
-        method, usd_cents = parts[2], int(parts[3])
+        method = parts[2]
         settings = await db.get_all_settings()
+        if settings.get("enable_balance", "1") != "1":
+            await call.answer("Внутренний баланс временно отключён", show_alert=True)
+            return
         use_ce = settings.get("use_custom_emoji", "1") == "1"
         max_tx_rub = get_max_tx_rub(settings)
         if usd_cents < 100 or rub_for_usd_cents(usd_cents, settings) > max_tx_rub:
             await call.answer(
-                f"Сумма пополнения превышает лимит одной транзакции ({format_rub(max_tx_rub)})!",
+                f"Сумма пополнения должна быть от $1 и не превышать лимит ({format_rub(max_tx_rub)})!",
                 show_alert=True,
             )
             return
@@ -1569,24 +1866,34 @@ def setup_payments_router(config: Config, db: Database) -> Router:
             return
 
         if method == "stars":
+            if settings.get("enable_stars", "1") != "1":
+                await call.answer("Оплата через Telegram Stars отключена", show_alert=True)
+                return
             await call.answer()
-            stars_rate = max(1, int(settings.get("stars_per_usd", "77") or "77"))
+            try:
+                stars_rate = max(1, int(settings.get("stars_per_usd", "77") or "77"))
+            except ValueError:
+                stars_rate = 77
             stars_cost = max(1, round((usd_cents / 100.0) * stars_rate))
-            await bot.send_invoice(
-                chat_id=call.message.chat.id,
-                title=f"Пополнение баланса {fmt_usd(usd_cents)}",
-                description=f"Зачисление {fmt_usd(usd_cents)} на внутренний баланс бота",
-                payload=f"stars_topup:{usd_cents}:{call.from_user.id}",
-                provider_token="",
-                currency="XTR",
-                prices=[LabeledPrice(label=f"Баланс {fmt_usd(usd_cents)}", amount=stars_cost)],
-            )
+            try:
+                await bot.send_invoice(
+                    chat_id=call.message.chat.id,
+                    title=f"Пополнение баланса {fmt_usd(usd_cents)}"[:32],
+                    description=f"Зачисление {fmt_usd(usd_cents)} на внутренний баланс бота",
+                    payload=f"stars_topup:{usd_cents}:{call.from_user.id}",
+                    provider_token="",
+                    currency="XTR",
+                    prices=[LabeledPrice(label=f"Баланс {fmt_usd(usd_cents)}", amount=stars_cost)],
+                )
+            except Exception as exc:
+                logger.warning("send_invoice stars_topup error: %s", exc)
+                await call.message.answer("⚠️ Не удалось выставить счёт Telegram Stars.")
             return
 
         if method == "cryptobot":
             token = settings.get("cryptobot_token", "").strip()
-            if not token:
-                await call.answer("CryptoBot не настроен", show_alert=True)
+            if settings.get("enable_cryptobot") != "1" or not token:
+                await call.answer("Оплата через CryptoBot временно недоступна", show_alert=True)
                 return
             await call.answer("Создаю счёт...")
             order_id, code = await db.create_order(
@@ -1597,6 +1904,7 @@ def setup_payments_router(config: Config, db: Database) -> Router:
                 currency="USD_CENTS",
                 status="pending",
                 order_type="topup",
+                ttl_minutes=60,
             )
             client = CryptoBotClient(
                 token=token, testnet=(settings.get("cryptobot_testnet") == "1")

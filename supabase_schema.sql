@@ -74,7 +74,7 @@ CREATE TABLE IF NOT EXISTS orders (
     order_code TEXT NOT NULL DEFAULT '',
     order_type TEXT NOT NULL DEFAULT 'item', -- 'item' | 'topup'
     user_id BIGINT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
-    item_id INTEGER REFERENCES items(id) ON DELETE CASCADE,
+    item_id INTEGER REFERENCES items(id) ON DELETE SET NULL,
     quantity INTEGER NOT NULL DEFAULT 1,
     payment_method TEXT NOT NULL,            -- 'stars' | 'cryptobot' | 'balance' | 'bonus' | 'manual' | 'trc20' | 'bep20' | 'binance_uid'
     amount INTEGER NOT NULL,
@@ -98,7 +98,7 @@ CREATE TABLE IF NOT EXISTS orders (
 CREATE TABLE IF NOT EXISTS used_payment_txs (
     tx_id TEXT PRIMARY KEY,
     provider TEXT NOT NULL,
-    order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+    order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE RESTRICT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -142,6 +142,9 @@ CREATE INDEX IF NOT EXISTS idx_orders_item_id ON orders(item_id);
 CREATE INDEX IF NOT EXISTS idx_orders_code ON orders(order_code);
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_orders_waiting_codes ON orders(item_id, created_at ASC, id ASC) WHERE status = 'paid' AND delivery_status = 'waiting_codes';
+CREATE INDEX IF NOT EXISTS idx_orders_ext_invoice ON orders(external_invoice_id) WHERE external_invoice_id != '';
+CREATE INDEX IF NOT EXISTS idx_orders_pending_exp ON orders(expires_at) WHERE status = 'pending' AND expires_at IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_pending_usdt_milli ON orders(payment_method, expected_amount_milli) WHERE status = 'pending' AND expected_amount_milli > 0;
 CREATE INDEX IF NOT EXISTS idx_bonus_tx_user_id ON bonus_transactions(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_bonus_tx_order_id ON bonus_transactions(order_id) WHERE order_id IS NOT NULL;
 

@@ -176,20 +176,30 @@ async def check_and_finalize_binance_orders(
 
     client = BinanceClient(api_key=api_key, api_secret=api_secret, proxy=proxy)
     txs_by_method: dict[str, list[dict[str, Any]]] = {}
+    endpoint_errors: list[str] = []
+
+    async def _poll(method_key: str, coro: Any) -> None:
+        try:
+            txs_by_method[method_key] = await coro
+        except BinanceGeoBlockError:
+            raise
+        except Exception as exc:
+            logger.warning("Binance poll error (%s): %s", method_key, exc)
+            endpoint_errors.append(f"{method_key}:{exc}")
 
     try:
         if "binance_uid" in methods_needed:
-            txs_by_method["binance_uid"] = await client.get_pay_incoming_usdt(start_ms)
+            await _poll("binance_uid", client.get_pay_incoming_usdt(start_ms))
         if "bep20" in methods_needed:
-            txs_by_method["bep20"] = await client.get_deposit_usdt("BSC", start_ms)
+            await _poll("bep20", client.get_deposit_usdt("BSC", start_ms))
         if "trc20" in methods_needed:
-            txs_by_method["trc20"] = await client.get_deposit_usdt("TRX", start_ms)
+            await _poll("trc20", client.get_deposit_usdt("TRX", start_ms))
     except BinanceGeoBlockError as exc:
         logger.error("Binance Geo-Block (451): %s", exc)
         return 0, "geo_451"
-    except Exception as exc:
-        logger.warning("Binance poll error: %s", exc)
-        return 0, f"api_error:{exc}"
+
+    if not txs_by_method and endpoint_errors:
+        return 0, f"api_error:{endpoint_errors[0]}"
 
     all_tx_ids = [
         tx["tx_id"]
@@ -222,11 +232,19 @@ async def check_and_finalize_binance_orders(
         if not matched_tx:
             continue
 
-        completed, keys = await db.complete_order_with_tx(
-            order_id=int(order["id"]),
-            tx_id=matched_tx["tx_id"],
-            provider=matched_tx["provider"],
-        )
+        try:
+            completed, keys = await db.complete_order_with_tx(
+                order_id=int(order["id"]),
+                tx_id=matched_tx["tx_id"],
+                provider=matched_tx["provider"],
+            )
+        except Exception as exc:
+            logger.warning(
+                "Binance complete_order_with_tx error for order #%s: %s",
+                order["id"],
+                exc,
+            )
+            continue
         if not completed:
             continue
 
@@ -234,7 +252,14 @@ async def check_and_finalize_binance_orders(
         paid_count += 1
         # Сохраняем title для уведомления админу
         completed["item_title"] = order.get("item_title", "")
-        await _deliver_completed_binance_order(bot, db, config, completed, keys)
+        try:
+            await _deliver_completed_binance_order(bot, db, config, completed, keys)
+        except Exception as exc:
+            logger.warning(
+                "Binance delivery error for order #%s: %s",
+                order["id"],
+                exc,
+            )
 
     return paid_count, "ok"
 

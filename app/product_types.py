@@ -91,6 +91,39 @@ def is_digital(item: Mapping[str, Any] | str | None) -> bool:
     return mode_of(item) == "digital"
 
 
+SKILL_TITLE_KEYWORDS: tuple[str, ...] = (
+    "скилл",
+    "skill",
+    "reels",
+    "blender",
+    "voxel",
+    "vox",
+    "documentary",
+    "montage",
+    "parallax",
+    "cartoon",
+)
+
+
+def is_skill_item(item: Mapping[str, Any] | None) -> bool:
+    """Определяет, относится ли товар к категории/типу «ИИ-Скиллы»."""
+    if not item:
+        return False
+    try:
+        cat_title = str(item["category_title"] or "").strip().lower()
+    except (KeyError, TypeError):
+        cat_title = ""
+    if cat_title == "скиллы":
+        return True
+    try:
+        title_l = str(item["title"] or "").strip().lower()
+    except (KeyError, TypeError):
+        title_l = ""
+    if is_digital(item) and any(kw in title_l for kw in SKILL_TITLE_KEYWORDS):
+        return True
+    return False
+
+
 def allows_quantity(item: Mapping[str, Any] | str | None) -> bool:
     return is_stock_based(item)
 

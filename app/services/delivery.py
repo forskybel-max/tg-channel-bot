@@ -1,17 +1,20 @@
+import asyncio
 import html
 import json
 import logging
+import re
 from collections.abc import Mapping
 from typing import Any
 
 from aiogram import Bot
 from aiogram.enums import ButtonStyle
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup
 
 from app.config import SUPPORT_URL, TWOFA_SITE_URL
 from app.emojis import ce, ce_id, plural_ru, strip_custom_emoji_from_markup
 from app.product_types import PRODUCT_TYPES, mode_of
+from app.validators import is_valid_tg_url
 
 logger = logging.getLogger(__name__)
 
@@ -115,27 +118,66 @@ def format_attachment_label(att: Mapping[str, Any], index: int | None = None) ->
     return f"{prefix}{icon} {name}"
 
 
+_OPEN_TAG_RE = re.compile(r"<(/?)([a-zA-Z][a-zA-Z0-9-]*)(\s+[^<>]*)?>")
+
+
+def _balance_html_chunk(chunk: str, open_stack: list[tuple[str, str]]) -> tuple[str, list[tuple[str, str]]]:
+    """Закрывает незакрытые HTML-теги в конце чанка и возвращает стек тегов для открытия в следующем чанке."""
+    prefix = "".join(full_tag for _, full_tag in open_stack)
+    stack = list(open_stack)
+    for m in _OPEN_TAG_RE.finditer(chunk):
+        is_close = m.group(1) == "/"
+        tag_name = m.group(2).lower()
+        full_tag = m.group(0)
+        if not is_close:
+            stack.append((tag_name, full_tag))
+        else:
+            for idx in range(len(stack) - 1, -1, -1):
+                if stack[idx][0] == tag_name:
+                    stack.pop(idx)
+                    break
+    suffix = "".join(f"</{t}>" for t, _ in reversed(stack))
+    return prefix + chunk + suffix, stack
+
+
 def split_html_text(text: str, limit: int = 4096) -> list[str]:
-    """Разбивает длинный текст на части <= limit символов по переносам строк (без обрезки)."""
+    """
+    Разбивает длинный HTML-текст на части <= limit символов по переносам строк,
+    не разрывая HTML-теги и корректно закрывая/переоткрывая открытые теги между частями.
+    """
     if not text:
         return [""]
     if len(text) <= limit:
         return [text]
-    chunks: list[str] = []
+
+    # Оставляем небольшой запас на закрытие/открытие тегов между частями
+    safe_limit = max(64, limit - 96)
+    raw_chunks: list[str] = []
     remaining = text
-    while len(remaining) > limit:
-        cut = remaining.rfind("\n\n", 0, limit)
-        if cut < limit // 3:
-            cut = remaining.rfind("\n", 0, limit)
-        if cut < limit // 3:
-            cut = remaining.rfind(" ", 0, limit)
+    while len(remaining) > safe_limit:
+        cut = remaining.rfind("\n\n", 0, safe_limit)
+        if cut < safe_limit // 3:
+            cut = remaining.rfind("\n", 0, safe_limit)
+        if cut < safe_limit // 3:
+            cut = remaining.rfind(" ", 0, safe_limit)
         if cut <= 0:
-            cut = limit
-        chunks.append(remaining[:cut].rstrip())
+            cut = safe_limit
+        # Не режем прямо внутри <tag ...> или &entity;
+        last_lt = remaining.rfind("<", 0, cut)
+        last_gt = remaining.rfind(">", 0, cut)
+        if last_lt > last_gt and last_lt > 0:
+            cut = last_lt
+        raw_chunks.append(remaining[:cut].rstrip())
         remaining = remaining[cut:].lstrip()
     if remaining:
-        chunks.append(remaining)
-    return chunks
+        raw_chunks.append(remaining)
+
+    balanced: list[str] = []
+    open_stack: list[tuple[str, str]] = []
+    for ch in raw_chunks:
+        fixed, open_stack = _balance_html_chunk(ch, open_stack)
+        balanced.append(fixed)
+    return balanced
 
 
 def _deliv_btn(
@@ -189,7 +231,7 @@ def build_delivery_keyboard(
             ]
         )
 
-    if mode == "links" and len(keys_list) == 1 and keys_list[0].startswith(("http://", "https://")):
+    if mode == "links" and len(keys_list) == 1 and is_valid_tg_url(keys_list[0]):
         rows.append(
             [
                 _deliv_btn(
@@ -221,7 +263,7 @@ def build_delivery_keyboard(
         )
 
     activation_url = (item.get("activation_url") or "").strip()
-    if activation_url and activation_url.startswith(("http://", "https://")):
+    if is_valid_tg_url(activation_url):
         rows.append(
             [
                 _deliv_btn(
@@ -236,7 +278,7 @@ def build_delivery_keyboard(
         )
 
     guide_url = (item.get("guide_url") or "").strip()
-    if guide_url and guide_url.startswith(("http://", "https://")):
+    if is_valid_tg_url(guide_url):
         rows.append(
             [
                 _deliv_btn(
@@ -471,7 +513,7 @@ async def deliver_item_content(
         )
         rows_w: list[list[InlineKeyboardButton]] = []
         guide_url = (item.get("guide_url") or "").strip()
-        if guide_url and guide_url.startswith(("http://", "https://")):
+        if is_valid_tg_url(guide_url):
             rows_w.append(
                 [
                     InlineKeyboardButton(
@@ -549,7 +591,8 @@ async def deliver_item_content(
     copy_target = ""
     if keys_list:
         joined = "\n".join(keys_list)
-        copy_target = keys_list[0] if len(keys_list) == 1 else joined[:256]
+        # Не обрезаем ключи молча: CopyTextButton показываем только если всё содержимое помещается в 256 симв.
+        copy_target = joined if len(joined) <= 256 else ""
         tinfo = PRODUCT_TYPES[mode]
         heading = (
             tinfo["heading_one"]
@@ -765,27 +808,60 @@ async def deliver_fulfilled_waiting_orders(
                     oid,
                     exc,
                 )
-        try:
-            await deliver_item_content(
-                bot,
-                uid,
-                item,
-                order_code=code,
-                delivered_keys=keys,
-                payment_kind="restock_fulfill",
-                bonus_earned=buyer_bonus,
-                use_ce=use_ce,
-                order_id=oid,
-                quantity=int(order.get("quantity") or 1),
-                delivery_status="delivered",
-            )
+        delivered_ok = False
+        for attempt in range(4):
+            try:
+                await deliver_item_content(
+                    bot,
+                    uid,
+                    item,
+                    order_code=code,
+                    delivered_keys=keys,
+                    payment_kind="restock_fulfill",
+                    bonus_earned=buyer_bonus,
+                    use_ce=use_ce,
+                    order_id=oid,
+                    quantity=int(order.get("quantity") or 1),
+                    delivery_status="delivered",
+                )
+                delivered_ok = True
+                break
+            except TelegramRetryAfter as exc:
+                wait_s = max(0.05, float(getattr(exc, "retry_after", 1.0))) + 0.1
+                if attempt < 3:
+                    await asyncio.sleep(wait_s)
+                    continue
+                logger.warning(
+                    "RetryAfter исчерпан при доставке заказа #%s пользователю %s: %s",
+                    order["id"],
+                    uid,
+                    exc,
+                )
+            except TelegramForbiddenError as exc:
+                logger.warning(
+                    "Пользователь %s заблокировал бота (заказ #%s сохранён в «Мои покупки»): %s",
+                    uid,
+                    order["id"],
+                    exc,
+                )
+                if db is not None and hasattr(db, "set_user_blocked"):
+                    try:
+                        await db.set_user_blocked(uid, True)
+                    except Exception:
+                        pass
+                break
+            except Exception as exc:
+                logger.warning(
+                    "Не удалось отправить коды по ожидающему заказу #%s пользователю %s: %s",
+                    order["id"],
+                    uid,
+                    exc,
+                )
+                break
+        if delivered_ok:
             sent += 1
-        except Exception as exc:
-            logger.warning(
-                "Не удалось отправить коды по ожидающему заказу #%s пользователю %s: %s",
-                order["id"],
-                uid,
-                exc,
-            )
+        else:
             errors.append(f"#{code} (ID {uid})")
+        if len(fulfilled_entries) > 1:
+            await asyncio.sleep(0.05)
     return sent, errors
